@@ -295,6 +295,11 @@ class ElevenLabsService:
                     "conversation_incognito",
                     "Browser voice calls are unavailable in incognito chats.",
                 )
+            if conversation.get("is_scratchpad"):
+                return unavailable(
+                    "conversation_scratchpad",
+                    "Browser voice calls are unavailable in the scratchpad.",
+                )
             if not self.is_configured():
                 return unavailable(
                     "elevenlabs_integration_disabled",
@@ -373,6 +378,10 @@ class ElevenLabsService:
             if not conversation or conversation["user_id"] != user_id:
                 raise ElevenLabsSessionBindingError(
                     "Conversation does not match the session owner"
+                )
+            if conversation.get("is_scratchpad"):
+                raise ElevenLabsSessionBindingError(
+                    "Voice calls are not available in the scratchpad"
                 )
             await _reject_application_hosted_voice(conn, conversation_id, user_id)
             agent_info = await self._resolve_agent(conn, conversation.get("role_id"))
@@ -822,8 +831,6 @@ class ElevenLabsService:
                     continue
                 turn = reconciled[turn_index]
                 provider_message = self._extract_transcript_text(turn)
-                if len(provider_message) > MAX_CONTEXT_CHARACTERS:
-                    provider_message = provider_message[:MAX_CONTEXT_CHARACTERS]
                 if provider_message not in {original_message, corrected_message}:
                     continue
                 candidates.append((turn_index, self._source_event_id(turn)))
@@ -918,15 +925,25 @@ class ElevenLabsService:
                         conn,
                         "ELEVENLABS_MESSAGE_METADATA",
                     )
+                    if not metadata_table_available and any(
+                        self._metadata_text(turn.get("original_message"))
+                        for turn in transcript
+                    ):
+                        raise RuntimeError(
+                            "ElevenLabs transcript metadata migration is required "
+                            "before storing interrupted originals"
+                        )
 
                     for index, turn in enumerate(transcript):
                         message_text = self._extract_transcript_text(turn)
-                        if not message_text:
+                        if not message_text and not (
+                            self._map_transcript_role(turn.get("role")) == "bot"
+                            and self._metadata_text(turn.get("original_message"))
+                        ):
                             continue
 
-                        if len(message_text) > MAX_CONTEXT_CHARACTERS:
-                            message_text = message_text[:MAX_CONTEXT_CHARACTERS]
-
+                        # Model context limits must never truncate the source
+                        # transcript persisted in the conversation.
                         message_role = self._map_transcript_role(turn.get("role"))
                         timestamp = (base_time + timedelta(seconds=index)).strftime("%Y-%m-%d %H:%M:%S.%f")
 
@@ -1303,7 +1320,13 @@ class ElevenLabsService:
             (conversation_id,),
         )
         row = await cursor.fetchone()
-        return dict(row) if row else None
+        if not row:
+            return None
+        data = dict(row)
+        from chat.services.scratchpad import is_scratchpad_conversation
+
+        data["is_scratchpad"] = await is_scratchpad_conversation(conn, conversation_id)
+        return data
 
     async def _resolve_agent(
         self,
@@ -1532,7 +1555,7 @@ class ElevenLabsService:
         text = custom_unescape(str(value).strip())
         if not text:
             return None
-        return text[:MAX_CONTEXT_CHARACTERS]
+        return text
 
     @staticmethod
     def _source_event_id(turn: Dict[str, Any]) -> Optional[str]:

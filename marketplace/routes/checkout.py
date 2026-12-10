@@ -13,6 +13,11 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from auth import get_current_user
+from billing.amounts import (
+    STRIPE_MIN_AMOUNT_CENTS,
+    format_usd_cents,
+    usd_to_cents,
+)
 from billing.discounts import (
     DiscountError,
     claim_discount_usage_for_checkout,
@@ -208,7 +213,7 @@ async def api_purchase_prompt(prompt_id: int, request: Request, current_user: Us
         if not is_public:
             raise HTTPException(status_code=404, detail=translator.t("marketplace.checkout.prompt_not_found"))
 
-        if purchase_price is None or purchase_price == 0:
+        if purchase_price is None or float(purchase_price) <= 0:
             raise HTTPException(status_code=400, detail=translator.t("marketplace.checkout.prompt_not_individual"))
 
         # Self-purchase prevention
@@ -218,7 +223,11 @@ async def api_purchase_prompt(prompt_id: int, request: Request, current_user: Us
         if await user_has_prompt_entitlement_access(cursor, user_id=current_user.id, prompt_id=prompt_id):
             return JSONResponse({"message": translator.t("marketplace.checkout.prompt_owned"), "redirect": "/chat"})
 
-    original_price = float(purchase_price)
+    original_price_cents = usd_to_cents(purchase_price)
+    if original_price_cents <= 0:
+        raise HTTPException(status_code=400, detail=translator.t("marketplace.checkout.prompt_not_individual"))
+    original_price = original_price_cents / 100
+    final_amount_cents = original_price_cents
     final_amount = original_price
     discount_value = 0
 
@@ -229,10 +238,11 @@ async def api_purchase_prompt(prompt_id: int, request: Request, current_user: Us
         except DiscountError as exc:
             raise HTTPException(status_code=exc.status_code, detail=discount_error_message(exc, translator)) from exc
         discount_value = discount.discount_value
+        final_amount_cents = discount.final_amount_cents
         final_amount = discount.final_amount
 
     # Reject amounts between $0.01-$0.49 (below Stripe minimum)
-    if 0 < final_amount < 0.50:
+    if 0 < final_amount_cents < STRIPE_MIN_AMOUNT_CENTS:
         raise HTTPException(
             status_code=400,
             detail=translator.t("marketplace.checkout.minimum_amount", amount=translator.format_currency(final_amount), minimum=translator.format_currency(0.50))
@@ -242,7 +252,7 @@ async def api_purchase_prompt(prompt_id: int, request: Request, current_user: Us
     prompt_slug = slugify(prompt_name) if prompt_name else ""
 
     # 100% discount: immediate grant without Stripe
-    if final_amount == 0:
+    if final_amount_cents == 0:
         async with get_db_connection() as conn:
             await conn.execute("BEGIN IMMEDIATE")
             try:
@@ -251,7 +261,7 @@ async def api_purchase_prompt(prompt_id: int, request: Request, current_user: Us
                         discount = await validate_discount_code(discount_code, original_price, conn=conn)
                     except DiscountError as exc:
                         raise HTTPException(status_code=exc.status_code, detail=discount_error_message(exc, translator)) from exc
-                    if discount.final_amount != 0:
+                    if discount.final_amount_cents != 0:
                         raise HTTPException(status_code=400, detail=translator.t("marketplace.checkout.discount_incomplete"))
 
                 # Record purchase
@@ -359,13 +369,14 @@ async def api_purchase_prompt(prompt_id: int, request: Request, current_user: Us
                 raise HTTPException(status_code=exc.status_code, detail=discount_error_message(exc, translator)) from exc
             discount_claimed = True
             discount_value = discount.discount_value
+            final_amount_cents = discount.final_amount_cents
             final_amount = discount.final_amount
-            if final_amount == 0:
+            if final_amount_cents == 0:
                 raise HTTPException(
                     status_code=400,
                     detail=translator.t("marketplace.checkout.discount_now_full"),
                 )
-            if 0 < final_amount < 0.50:
+            if 0 < final_amount_cents < STRIPE_MIN_AMOUNT_CENTS:
                 raise HTTPException(
                     status_code=400,
                     detail=translator.t("marketplace.checkout.minimum_amount", amount=translator.format_currency(final_amount), minimum=translator.format_currency(0.50))
@@ -377,7 +388,7 @@ async def api_purchase_prompt(prompt_id: int, request: Request, current_user: Us
             line_items=[{
                 'price_data': {
                     'currency': 'usd',
-                    'unit_amount': int(final_amount * 100),
+                    'unit_amount': final_amount_cents,
                     'product_data': {
                         'name': prompt_name or translator.t("marketplace.purchase.ai_prompt"),
                         'description': ((prompt_description or translator.t("marketplace.purchase.ai_prompt"))[:500]),
@@ -393,8 +404,8 @@ async def api_purchase_prompt(prompt_id: int, request: Request, current_user: Us
                 'type': 'prompt_purchase',
                 'prompt_id': str(prompt_id),
                 'buyer_user_id': str(current_user.id),
-                'original_price': str(original_price),
-                'final_amount': str(final_amount),
+                'original_price': format_usd_cents(original_price_cents),
+                'final_amount': format_usd_cents(final_amount_cents),
                 'discount_code': discount_code,
                 'discount_value': str(discount_value),
                 'discount_claimed': '1' if discount_claimed else '0',

@@ -60,6 +60,9 @@ async def report_content(
     if current_user is None:
         return unauthenticated_response()
 
+    from rate_limiter import require_user_action_limit
+    require_user_action_limit(current_user, "content_report", (20, 60))
+
     async with get_db_connection() as conn:
         await ensure_content_reports_schema(conn)
         target = await resolve_report_target(

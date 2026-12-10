@@ -41,6 +41,7 @@ server {
         proxy_set_header Host {{EMBED_HOST}};
         proxy_set_header X-Forwarded-Proto https;
         proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header CF-Connecting-IP $remote_addr;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Original-Host "";
         proxy_set_header X-Forwarded-Host "";

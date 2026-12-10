@@ -1,4 +1,4 @@
-"""Bound an application tool roundtrip while retaining provider-native items."""
+"""Bound a tool roundtrip while retaining provider-native items."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -84,8 +84,22 @@ async def prepare_application_tool_budget(messages, tool_call, *, machine, full_
     prepared = ApplicationToolBudget(list(messages), tool_call, machine, budget)
     # Keep useful result room in addition to the complete opaque tool roundtrip.
     probe = "x " * 512
-    while allow_history_trim and len(prepared.prefix) > 1 and _tokens(prepared._messages(probe)) > budget:
-        prepared.prefix.pop(0)
+    if _tokens(prepared._messages(probe)) <= budget:
+        return prepared
+    original_prefix = prepared.prefix
+    if not allow_history_trim or len(original_prefix) <= 1:
+        raise EmbedError("tool_context_too_large", 413)
+    # The tool roundtrip is independent of the prefix, and the estimator is
+    # monotone in serialized length. Find the smallest old-history removal.
+    low, high = 1, len(original_prefix) - 1
+    while low < high:
+        middle = (low + high) // 2
+        prepared.prefix = original_prefix[middle:]
+        if _tokens(prepared._messages(probe)) <= budget:
+            high = middle
+        else:
+            low = middle + 1
+    prepared.prefix = original_prefix[low:]
     if _tokens(prepared._messages(probe)) > budget:
         raise EmbedError("tool_context_too_large", 413)
     return prepared

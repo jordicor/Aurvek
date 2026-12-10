@@ -145,7 +145,14 @@ class EmbedStore:
         return get_db_connection(readonly=readonly)
 
     @asynccontextmanager
-    async def transaction(self):
+    async def transaction(self, connection=None):
+        # A caller owning a durable operation can include its receipt in the
+        # same transaction. The caller retains commit/rollback ownership.
+        if connection is not None:
+            if not connection.in_transaction:
+                raise RuntimeError("An active transaction is required")
+            yield connection
+            return
         async with self.connection() as connection:
             await connection.execute("BEGIN IMMEDIATE")
             try:
@@ -394,6 +401,8 @@ class EmbedStore:
         if user["session_version"] != session["session_version"] or member["version"] != session["membership_version"]:
             raise EmbedError("unauthenticated")
         if check_prompt:
+            if config.prompt_id is None:
+                raise EmbedError("assistant_unavailable", 403)
             live_user = await self._load_user(session["user_id"])
             if self._permission_checker:
                 permitted = await self._permission_checker(live_user, config.prompt_id, connection)
@@ -405,7 +414,7 @@ class EmbedStore:
                 raise EmbedError("membership_inactive", 403)
         requested = json.loads(member["capabilities_json"])
         # Only proven pilot paths are enabled. These cannot be enabled by config alone.
-        capabilities = {"text": bool(config.capabilities.get("text") and requested.get("text")),
+        capabilities = {"text": bool(config.prompt_id is not None and config.capabilities.get("text") and requested.get("text")),
                         "voice": False, "attachments": False, "memory": False,
                         "image_generation": False, "multi_ai": False}
         return EmbedPrincipal(app_id=config.app_id, issuer=config.issuer, subject=session["subject"],

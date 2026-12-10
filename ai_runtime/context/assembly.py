@@ -24,7 +24,7 @@ async def apply_rate_limit(user_id: int) -> tuple[bool, str | None]:
 
 
 async def update_chat_name_if_empty(conversation_id: int, user_message: str) -> None:
-    """If the conversation has no chat_name, set it from the first 25 chars of the message.
+    """If the conversation has no chat_name, set it from the first 120 chars of the message.
     Pure DB operation, no Request needed.
     """
     async with get_db_connection(readonly=True) as conn:
@@ -32,18 +32,21 @@ async def update_chat_name_if_empty(conversation_id: int, user_message: str) -> 
             "SELECT chat_name FROM CONVERSATIONS WHERE id = ?", (conversation_id,)
         )
         row = await cursor.fetchone()
+        if not row or row[0]:
+            return  # Already has a name or conversation not found
+        from chat.services.scratchpad import is_scratchpad_conversation
 
-    if not row or row[0]:
-        return  # Already has a name or conversation not found
+        if await is_scratchpad_conversation(conn, conversation_id):
+            return  # Scratchpad keeps its fixed name
 
-    # Extract text, clean HTML tags, limit to 25 chars
+    # Keep enough of the first request to distinguish similar conversations.
     try:
         message_list = orjson.loads(user_message)
         text = next((m['text'] for m in message_list if m.get('type') == 'text'), '')
     except (orjson.JSONDecodeError, TypeError, ValueError):
         text = user_message
 
-    text = re.sub(r'<[^>]+>', '', text)[:25].strip()
+    text = re.sub(r'<[^>]+>', '', text)[:120].strip()
     if not text:
         return
 

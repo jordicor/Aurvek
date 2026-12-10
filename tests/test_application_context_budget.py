@@ -1,4 +1,5 @@
 """Long local history remains bounded when scoped memory fails or is partial."""
+from copy import deepcopy
 from unittest.mock import AsyncMock
 
 import pytest
@@ -50,6 +51,20 @@ async def test_tool_continuation_fits_without_losing_current_turn_or_provider_ro
         call["response_output_items"] = [
             {"type": "reasoning", "id": "opaque", "encrypted_content": "SIGNED_OPAQUE_VALUE", "summary": []},
             {"type": "function_call", "call_id": "call_progress", "name": "app_http_lookup", "arguments": '{"q":"progress"}'}]
+    elif machine == "Claude":
+        call["claude_content_blocks"] = [
+            {"type": "thinking", "thinking": "opaque thought", "signature": "SIGNED_CLAUDE_VALUE"},
+            {"type": "tool_use", "id": "call_progress", "name": "app_http_lookup", "input": {"q": "progress"}}]
+    elif machine == "Gemini":
+        from google.genai import types
+        native = types.Content(role="model", parts=[
+            types.Part.from_function_call(name=call["name"], args={"q": "progress"})])
+        native.parts[0].thought_signature = b"SIGNED_GEMINI_VALUE"
+        call["gemini_content"] = native
+    elif machine == "OpenRouter":
+        call["reasoning_content"] = "opaque thought"
+        call["reasoning_details"] = [{"type": "reasoning.encrypted", "data": "SIGNED_COMPAT_VALUE"}]
+    original_prefix, original_call = deepcopy(prefix), deepcopy(call)
     prepared = await budget.prepare_application_tool_budget(prefix, call, machine=machine,
         full_prompt="The original assistant prompt.", llm_id=1, max_tokens=300)
     messages = prepared.result_messages("A synthetic record. " * 5000)
@@ -57,8 +72,93 @@ async def test_tool_continuation_fits_without_losing_current_turn_or_provider_ro
     assert "Current question" in str(messages) and "app_http_lookup" in str(messages)
     assert "truncated by Aurvek" in str(messages)
     assert len(prepared.prefix) < len(prefix)
+    assert prepared.prefix[-1] is prefix[-1]
+    assert prefix == original_prefix and call == original_call
     if machine == "GPT":
-        assert any(item.get("encrypted_content") == "SIGNED_OPAQUE_VALUE" for item in messages)
+        assert messages[-3] is call["response_output_items"][0]
+        assert messages[-2] is call["response_output_items"][1]
+    elif machine == "Claude":
+        assert messages[-2]["content"] is call["claude_content_blocks"]
+    elif machine == "Gemini":
+        assert messages[-2] is call["gemini_content"]
+    elif machine == "OpenRouter":
+        assert messages[-2]["reasoning_content"] == call["reasoning_content"]
+        assert messages[-2]["reasoning_details"] is call["reasoning_details"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop,margin", [(0, 0), (2, 0), (2, -1), (5, 0)])
+async def test_tool_history_retains_maximal_fitting_suffix(monkeypatch, drop, margin):
+    from ai_runtime.tooling import context_budget as budget
+
+    prefix = [{"role": "user", "content": f"Turn {i}: " + "history " * 30} for i in range(6)]
+    original = deepcopy(prefix)
+    call = {"name": "app_http_lookup", "arguments": {}, "id": "lookup"}
+    probe = "x " * 512
+    message_budget = budget._tokens(budget.ApplicationToolBudget(prefix[drop:], call, "GPT", 0)._messages(probe)) + margin
+    monkeypatch.setattr(budget, "model_input_token_limit", AsyncMock(return_value=message_budget + 256))
+
+    prepared = await budget.prepare_application_tool_budget(prefix, call, machine="GPT", full_prompt="", llm_id=1)
+
+    expected_drop = drop + (1 if margin < 0 else 0)
+    assert prepared.message_budget == message_budget
+    assert prepared.prefix == prefix[expected_drop:]
+    assert prepared.prefix is not prefix
+    assert all(retained is source for retained, source in zip(prepared.prefix, prefix[expected_drop:]))
+    assert prefix == original
+    assert budget._tokens(prepared._messages(probe)) <= message_budget
+    if expected_drop:
+        previous = budget.ApplicationToolBudget(prefix[expected_drop - 1:], call, "GPT", message_budget)
+        assert budget._tokens(previous._messages(probe)) > message_budget
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [0, 1])
+@pytest.mark.parametrize("margin", [0, -1])
+async def test_tool_history_empty_or_current_only_at_budget_boundary(monkeypatch, count, margin):
+    from ai_runtime.tooling import context_budget as budget
+    from integrations.embed.models import EmbedError
+
+    prefix = [{"role": "user", "content": "Current question"}] * count
+    call = {"name": "app_http_lookup", "arguments": {}, "id": "lookup"}
+    message_budget = budget._tokens(budget.ApplicationToolBudget(prefix, call, "GPT", 0)._messages("x " * 512)) + margin
+    monkeypatch.setattr(budget, "model_input_token_limit", AsyncMock(return_value=message_budget + 256))
+    if margin < 0:
+        with pytest.raises(EmbedError, match="tool_context_too_large"):
+            await budget.prepare_application_tool_budget(prefix, call, machine="GPT", full_prompt="", llm_id=1)
+    else:
+        prepared = await budget.prepare_application_tool_budget(prefix, call, machine="GPT", full_prompt="", llm_id=1)
+        assert prepared.prefix == prefix
+    assert len(prefix) == count
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("machine", ["GPT", "Claude", "Gemini", "OpenRouter"])
+@pytest.mark.parametrize("shortfall", [0, 1])
+async def test_locked_history_counts_tool_schemas_for_every_provider(monkeypatch, machine, shortfall):
+    from ai_runtime.tooling import context_budget as budget
+    from integrations.embed.models import EmbedError
+
+    prefix = [{"role": "user", "content": text} for text in ("Old history " * 30, "Current question")]
+    original = deepcopy(prefix)
+    call = {"name": "app_http_lookup", "arguments": {}, "id": "lookup"}
+    tools = [{"name": call["name"], "description": "Read permitted information " * 30}]
+    required = budget._tokens(budget.ApplicationToolBudget(prefix, call, machine, 0)._messages("x " * 512))
+    limit = required + budget._tokens(tools) + budget.estimate_message_tokens("Prompt") + 128 + 256
+    monkeypatch.setattr(budget, "model_input_token_limit", AsyncMock(return_value=limit - shortfall))
+    kwargs = dict(machine=machine, full_prompt="Prompt", llm_id=1, max_tokens=128, provider_tools=tools)
+
+    if shortfall:
+        with pytest.raises(EmbedError, match="tool_context_too_large"):
+            await budget.prepare_application_tool_budget(prefix, call, allow_history_trim=False, **kwargs)
+        prepared = await budget.prepare_application_tool_budget(prefix, call, **kwargs)
+        assert prepared.prefix == prefix[1:]
+    else:
+        prepared = await budget.prepare_application_tool_budget(prefix, call, allow_history_trim=False, **kwargs)
+        assert prepared.prefix == prefix
+    assert prepared.message_budget == required - shortfall
+    assert prepared.prefix[-1] is prefix[-1]
+    assert prefix == original
 
 
 @pytest.mark.asyncio

@@ -1,4 +1,6 @@
 {
+  "execution_budget_exceeded": "È stato raggiunto il limite di spesa approvato. Controlla il budget prima di continuare.",
+  "managed_budget_exceeded": "È stato raggiunto il limite di spesa approvato. Controlla il budget prima di continuare.",
   "request_failed": "Non è stato possibile completare la richiesta. Riprova.",
   "invalid_request": "Richiesta non valida. Controlla i dati inseriti e riprova.",
   "unauthenticated": "Non autenticato",
@@ -36,6 +38,9 @@
   "bookmark_access_denied": "Non hai l’autorizzazione per contrassegnare questa conversazione",
   "application_branch_unavailable": "Non è possibile creare una diramazione da questa conversazione dell’applicazione.",
   "incognito_branch_unavailable": "Non è possibile creare diramazioni dalle conversazioni in incognito",
+  "scratchpad_operation_unavailable": "Questa azione non è disponibile nel blocco appunti.",
+  "scratchpad_thread_not_found": "Thread del blocco appunti non trovato.",
+  "scratchpad_thread_extracted": "Questo thread è stato spostato in una chat dedicata e non può più essere continuato qui.",
   "subscription_branch_required": "Questa conversazione usa un modello dell’abbonamento ChatGPT. Collega il tuo abbonamento ChatGPT per creare una diramazione.",
   "branch_message_not_found": "Messaggio non trovato in questa conversazione",
   "branch_failed": "Impossibile creare la diramazione della conversazione",

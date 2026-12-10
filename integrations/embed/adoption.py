@@ -14,6 +14,7 @@ from pathlib import Path
 
 from pydantic import Field
 
+from chat.services.scratchpad import is_scratchpad_conversation
 from integrations.applications.models import AssistantConfig
 from integrations.applications.schema import legacy_context_id
 from integrations.applications.service import ApplicationService
@@ -63,7 +64,8 @@ async def adopt_existing_interview(
                     or native["role_id"] != request.prompt_id):
                 raise EmbedError("conversation_conflict", 409)
             if any(native[key] for key in (
-                    "is_incognito", "hidden_from_history", "purge_on_close")):
+                    "is_incognito", "hidden_from_history", "purge_on_close")) \
+                    or await is_scratchpad_conversation(connection, request.conversation_id):
                 raise EmbedError("conversation_private", 409)
             if native["locked"]:
                 raise EmbedError("conversation_locked", 409)

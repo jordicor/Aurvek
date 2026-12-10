@@ -8,6 +8,7 @@ from models import User
 
 from chat.services.message_rendering import process_message
 from chat.services.privacy import ensure_conversation_privacy_schema
+from chat.services.scratchpad import scratchpad_column_exists
 from integrations.applications.listing import blocked_application_conversation_ids
 from integrations.applications.web import require_application_access
 from integrations.messaging_voice_notes.service import load_message_channel_provenance
@@ -60,12 +61,18 @@ async def get_bookmarked_messages(
     async with get_db_connection(readonly=True) as conn:
         blocked_ids = await blocked_application_conversation_ids(conn, current_user.id)
         application_filter = ("AND c.id NOT IN (" + ",".join("?" for _ in blocked_ids) + ")") if blocked_ids else ""
+        scratchpad_select = (
+            "COALESCE(c.is_scratchpad, 0) AS is_scratchpad"
+            if await scratchpad_column_exists(conn)
+            else "0 AS is_scratchpad"
+        )
         cursor = await conn.cursor()
         await cursor.execute(
             f"""
             SELECT m.id, m.conversation_id, m.user_id, u.username, m.message, m.type,
                    strftime('%Y-%m-%d %H:%M:%S', m.date) as date_utc,
-                   c.chat_name
+                   c.chat_name,
+                   {scratchpad_select}
             FROM MESSAGES m
             JOIN USERS u ON m.user_id = u.id
             JOIN CONVERSATIONS c ON m.conversation_id = c.id
@@ -81,6 +88,7 @@ async def get_bookmarked_messages(
             [int(message["id"]) for message in messages]
         )
 
+        translator = chat_translator(current_user)
         messages_list = []
         for msg in messages:
             processed_message = await process_message(
@@ -88,6 +96,12 @@ async def get_bookmarked_messages(
                 request,
                 current_user,
                 media_owner_username=msg["username"],
+            )
+            is_scratchpad = bool(msg["is_scratchpad"])
+            chat_name = (
+                translator.t("chat_ui.scratchpad.title")
+                if is_scratchpad
+                else (msg["chat_name"] or translator.t("chat.chat_id", id=msg["conversation_id"]))
             )
             message_data = {
                 "id": msg["id"],
@@ -98,7 +112,8 @@ async def get_bookmarked_messages(
                 "type": msg["type"],
                 "date": msg["date_utc"],
                 "is_bookmarked": True,
-                "chat_name": msg["chat_name"] or chat_translator(current_user).t("chat.chat_id", id=msg["conversation_id"]),
+                "chat_name": chat_name,
+                "is_scratchpad": is_scratchpad,
             }
             message_data.update(channel_provenance.get(int(msg["id"]), {}))
             messages_list.append(message_data)

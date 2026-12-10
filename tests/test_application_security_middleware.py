@@ -15,14 +15,14 @@ from tests.test_embed_native_creation import native_pilot
 
 
 @pytest.mark.asyncio
-async def test_proven_backend_domain_denials_skip_scoring_but_unknown_and_invalid_requests_do_not(native_pilot, monkeypatch):
+async def test_loopback_is_never_banned_and_remote_ingress_is_still_rejected(native_pilot, monkeypatch):
     tracker = security.InMemorySecurityBackend()
     reputation = Mock(return_value=None)
     monkeypatch.setattr(security, "_tracker", tracker)
     monkeypatch.setattr(security, "reputation_manager", SimpleNamespace(
         check_reputation_ban=lambda _ip: None, record_request=reputation))
     monkeypatch.setattr(security, "nginx_blocklist_manager", SimpleNamespace(maybe_reload=AsyncMock()))
-    monkeypatch.setattr(security.SecurityConfig, "get_admin_ips", classmethod(lambda cls: set()))
+    monkeypatch.setattr(security.SecurityConfig, "get_admin_ips_async", AsyncMock(return_value=set()))
     monkeypatch.setattr(security.SecurityConfig, "NORMAL_THRESHOLD", (2, 3))
     for module in (api, embed_api):
         monkeypatch.setattr(module, "get_embed_store", lambda: native_pilot.store)
@@ -44,22 +44,23 @@ async def test_proven_backend_domain_denials_skip_scoring_but_unknown_and_invali
 
         response = await client.post(path, json=body, headers={"Authorization": bad})
         assert response.status_code == 401
-        assert reputation.call_args.args[1] == 401
+        reputation.assert_not_called()
         # Valid credentials alone, or a forged header, cannot authenticate an
         # unmatched route because the application dependency never runs there.
         for _ in range(2):
             response = await client.post("/api/applications/v1/unknown-resource", json=body,
                 headers={"Authorization": good, "X-Aurvek-Application-Backend-Authenticated": "true"})
             assert response.status_code == 404
-        assert await tracker.get_404_count("127.0.0.1", 3) == 2
-        assert reputation.call_count == 3 and await tracker.is_blocked("127.0.0.1")
+        assert await tracker.get_404_count("127.0.0.1", 3) == 0
+        assert not await tracker.is_blocked("127.0.0.1")
+        reputation.assert_not_called()
         response = await client.post(path, json=body, headers={"Authorization": good})
-        assert response.status_code == 403
+        assert response.status_code == 404
 
         await tracker.unblock_ip("127.0.0.1")
         response = await client.get("/.git/config", headers={"Authorization": good})
-        assert response.status_code == 403
-        assert reputation.call_args.kwargs["is_pattern_hit"] is True
+        assert response.status_code == 404
+        reputation.assert_not_called()
 
     # Correct credentials with disallowed remote ingress remain anonymous too.
     reputation.reset_mock()

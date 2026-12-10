@@ -20,8 +20,13 @@ def validate_address(channel, provider, receiver_key, provider_identity=None):
     if (channel == "telegram" and provider != "telegram") or (channel != "telegram" and provider != "twilio"):
         raise ValueError("Channel provider mismatch")
     pattern = r"[1-9][0-9]{0,19}" if channel == "telegram" else r"\+[1-9][0-9]{7,14}"
-    for value in (receiver_key, provider_identity):
-        if value is not None and not re.fullmatch(pattern, value):
+    for index, value in enumerate((receiver_key, provider_identity)):
+        # A WhatsApp BSUID is a provider identity, not proof of an E.164 phone.
+        # Existing phone-contact linking still requires its own phone proof.
+        identity_pattern = (r"[A-Za-z0-9][A-Za-z0-9._:-]{0,159}"
+            if channel == "whatsapp" and index == 1 and value is not None
+            and not value.startswith("+") else pattern)
+        if value is not None and not re.fullmatch(identity_pattern, value):
             raise ValueError("Channel address is not canonical")
 
 
@@ -35,6 +40,7 @@ class ReceiverConfig(StrictModel):
     provider_account_id: str = Field(default="", max_length=128)
     enabled: bool = Field(default=True, strict=True)
     allow_outbound: bool = Field(default=False, strict=True)
+    whatsapp_durable: bool = Field(default=False, strict=True)
     phone_auth: Literal["pin", "linked_caller"] = "pin"
     phone_language: Literal["en", "es", "ja", "fr", "pt", "it", "de"] = "en"
     telegram_token_env: str | None = Field(default=None, pattern=r"^[A-Z][A-Z0-9_]{0,127}$")
@@ -46,6 +52,8 @@ class ReceiverConfig(StrictModel):
     @model_validator(mode="after")
     def validate_provider(self):
         validate_address(self.channel, self.provider, self.receiver_key)
+        if self.whatsapp_durable and self.channel != "whatsapp":
+            raise ValueError("Durable WhatsApp ingress requires a WhatsApp receiver")
         if self.provider == "twilio" and not self.provider_account_id:
             raise ValueError("Twilio receiver requires its verified AccountSid")
         if self.twilio_integration_id and (self.provider != "twilio" or self.twilio_auth_token_env):

@@ -310,6 +310,9 @@ async def purchase_slot(
                     tr.t('landing_builder.response.insufficient_balance_required_value1_available_value2', value1=tr.format_currency(SLOT_PRICE, 'USD', fraction_digits=2), value2=tr.format_currency(balance, 'USD', fraction_digits=2))
                 )
 
+            from billing.earnings_ledger import spend_funding
+            await spend_funding(conn, current_user.id, SLOT_PRICE)
+
             # Add slot
             await conn.execute("""
                 UPDATE USER_DETAILS

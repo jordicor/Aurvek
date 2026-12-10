@@ -133,7 +133,7 @@ async def test_only_acknowledged_output_is_persisted_and_new_input_is_not_lost_d
     entered, release = asyncio.Event(), asyncio.Event()
     saved = []
     saved_audio = []
-    async def persist(text, role, *, audio):
+    async def persist(text, role, *, audio=b""):
         saved.append((text, role))
         saved_audio.append(bytes(audio))
         if text == "first":
@@ -143,7 +143,7 @@ async def test_only_acknowledged_output_is_persisted_and_new_input_is_not_lost_d
     session.fragments["user"] = ["first"]
     session.audio["user"].extend(b"first-pcm")
     flushing = asyncio.create_task(session._flush())
-    await entered.wait()
+    await asyncio.wait_for(entered.wait(), 1)
     session.fragments["user"].append("second")
     session.audio["user"].extend(b"second-pcm")
     release.set()
@@ -157,7 +157,12 @@ async def test_only_acknowledged_output_is_persisted_and_new_input_is_not_lost_d
     session.confirmed = 4
     await session._flush()
     assert saved == [("first", "user"), ("second", "user"), ("unheard answer", "bot")]
-    assert saved_audio == [b"first-pcm", b"second-pcm", b""]
+    assert saved_audio == [b"", b"", b""]
+    # Original capture is independent of transcript timing and is not consumed
+    # by either delayed text checkpoint.
+    assert session.audio["user"].prefix(20) == b"first-pcmsecond-pcm"
+    for spool in session.audio.values():
+        spool.close()
 
 
 @pytest.mark.asyncio

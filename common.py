@@ -333,19 +333,21 @@ def compute_static_hashes():
     hashes = {}
     skip_dirs = {"files", "video", "audio"}
 
-    for file_path in static_dir.rglob("*"):
-        if not file_path.is_file():
-            continue
-        relative = file_path.relative_to(static_dir)
-        if relative.parts and relative.parts[0] in skip_dirs:
-            continue
-        if file_path.suffix.lower() not in _HASHABLE_EXTENSIONS:
-            continue
-
-        content = file_path.read_bytes()
-        digest = hashlib.sha256(content).hexdigest()[:8]
-        url_path = "/static/" + relative.as_posix()
-        hashes[url_path] = digest
+    for directory, subdirs, filenames in os.walk(static_dir):
+        directory = Path(directory)
+        if directory == static_dir:
+            # Skip media trees before walking them; nested asset folders with
+            # the same names still belong to the static asset map.
+            subdirs[:] = [name for name in subdirs if name not in skip_dirs]
+        for filename in filenames:
+            file_path = directory / filename
+            if file_path.suffix.lower() not in _HASHABLE_EXTENSIONS or not file_path.is_file():
+                continue
+            relative = file_path.relative_to(static_dir)
+            content = file_path.read_bytes()
+            digest = hashlib.sha256(content).hexdigest()[:8]
+            url_path = "/static/" + relative.as_posix()
+            hashes[url_path] = digest
 
     _static_hashes = hashes
 
@@ -425,6 +427,7 @@ templates.env.globals['marketplace'] = MARKETPLACE_TEMPLATE_FLAGS_DISABLED
 
 async def get_template_context(request, current_user, branding_context=None):
     """Generate base context for templates that include navbar.html"""
+    from request_security import ensure_csrf_token
     get_translator(request, current_user)
     is_user = await current_user.is_user if current_user else False
     is_admin = await current_user.is_admin if current_user else False
@@ -471,6 +474,7 @@ async def get_template_context(request, current_user, branding_context=None):
     return {
         "request": request,
         "username": current_user.username if current_user else "",
+        "csrf_token": ensure_csrf_token(request) if current_user else "",
         "is_user": is_user,
         "is_admin": is_admin,
         "navbar_avatar_url": navbar_avatar_url,
@@ -668,17 +672,17 @@ async def cost_tts(
     user_id: int,
     characters_used: int,
     provider: str | None = None,
-) -> bool:
+) -> int | None:
     """Charge user for TTS usage in a single atomic transaction.
-    Returns True on success, False on failure (insufficient balance or DB error)."""
+    Returns the charge ID on success, None on failure (insufficient balance or DB error)."""
     try:
         rate, service_id = Cost.get_tts_service(provider)
     except ValueError as exc:
         logger.error("TTS billing configuration error: %s", exc)
-        return False
+        return None
     if service_id is None:
         logger.error("TTS billing service is not configured for provider=%s", provider)
-        return False
+        return None
     total_tts_cost = rate * characters_used
     last_lock_error = None
     for attempt in range(DB_MAX_RETRIES):
@@ -701,12 +705,16 @@ async def cost_tts(
 
                 if new_balance is None:
                     await conn.rollback()
-                    return False  # Insufficient balance
+                    return None  # Insufficient balance
 
-                await conn.execute('''
+                usage_cursor = await conn.execute('''
                     INSERT INTO SERVICE_USAGE (user_id, service_id, usage_quantity, cost)
                     VALUES (?, ?, ?, ?)
                 ''', (user_id, service_id, characters_used, total_tts_cost))
+
+                from billing.earnings_ledger import spend_funding
+                charge_id = usage_cursor.lastrowid
+                await spend_funding(conn, user_id, total_tts_cost, operation_ref=f"tts:{charge_id}")
 
                 await conn.execute('''
                     UPDATE USER_DETAILS
@@ -725,7 +733,7 @@ async def cost_tts(
                     logger.warning("Daily usage record failed for cost_tts user_id=%s, proceeding with commit", user_id)
 
                 await conn.commit()
-                return True
+                return charge_id
             except sqlite3.OperationalError as exc:
                 if transaction_started:
                     try:
@@ -745,7 +753,7 @@ async def cost_tts(
                     retry_needed = True
                 else:
                     logger.error(f"Error in cost_tts: {exc}")
-                    return False
+                    return None
             except Exception as e:
                 if transaction_started:
                     try:
@@ -753,7 +761,7 @@ async def cost_tts(
                     except Exception:
                         pass
                 logger.error(f"Error in cost_tts: {e}")
-                return False
+                return None
 
         if retry_needed:
             await asyncio.sleep(wait_time)
@@ -767,13 +775,14 @@ async def cost_tts(
             DB_MAX_RETRIES,
             last_lock_error,
         )
-    return False
+    return None
 
 
 async def refund_tts(
     user_id: int,
     characters_used: int,
     provider: str | None = None,
+    *, charge_id: int,
 ) -> bool:
     """Reverse a cost_tts charge when TTS generation fails after billing.
     Returns True on success, False on failure."""
@@ -795,6 +804,9 @@ async def refund_tts(
             try:
                 await conn.execute('BEGIN IMMEDIATE')
                 transaction_started = True
+
+                from billing.earnings_ledger import refund_funding
+                await refund_funding(conn, user_id, f"tts:{charge_id}", total_tts_cost)
 
                 # Restore balance
                 await conn.execute('''
@@ -900,6 +912,8 @@ async def deduct_balance(user_id: int, amount: float):
                 new_balance = await result.fetchone()
 
                 if new_balance is not None:
+                    from billing.earnings_ledger import spend_funding
+                    await spend_funding(conn, user_id, amount)
                     await conn.commit()
                     return True
 
@@ -1140,6 +1154,8 @@ def estimate_message_tokens(text: str, token_ratio: float = 4.0, margin: float =
 
 
 def custom_unescape(text):
+    if '&' not in text:
+        return text
     replacements = {
         "&amp;": "&",
         "&lt;": "<",
@@ -1849,150 +1865,29 @@ async def set_subscription_auth_enabled(value: bool) -> None:
     _subscription_auth_enabled_cache_time = 0.0
 
 
-async def add_pending_earnings(user_id: int, amount: float, conn=None, cursor=None) -> bool:
-    """
-    Increment pending_earnings for a user (creator or referral).
-    If conn/cursor provided, uses them (for transaction). Otherwise creates new connection.
-    """
-    if amount <= 0:
-        return True
-
-    if conn and cursor:
-        # Use provided connection (within transaction)
-        await cursor.execute('''
-            UPDATE USER_DETAILS
-            SET pending_earnings = COALESCE(pending_earnings, 0) + ?
-            WHERE user_id = ?
-        ''', (amount, user_id))
-        return True
-
-    # Create new connection
-    last_lock_error = None
-    for attempt in range(DB_MAX_RETRIES):
-        retry_needed = False
-        wait_time = 0.0
-        async with get_db_connection() as new_conn:
-            try:
-                await new_conn.execute('BEGIN IMMEDIATE')
-                await new_conn.execute('''
-                    UPDATE USER_DETAILS
-                    SET pending_earnings = COALESCE(pending_earnings, 0) + ?
-                    WHERE user_id = ?
-                ''', (amount, user_id))
-                await new_conn.commit()
-                return True
-            except sqlite3.OperationalError as exc:
-                try:
-                    await new_conn.rollback()
-                except Exception:
-                    pass
-                if is_lock_error(exc) and attempt < DB_MAX_RETRIES - 1:
-                    wait_time = DB_RETRY_DELAY_BASE * (attempt + 1)
-                    last_lock_error = exc
-                    retry_needed = True
-                else:
-                    logger.error(f"[add_pending_earnings] Error: {exc}")
-                    return False
-            except Exception as e:
-                try:
-                    await new_conn.rollback()
-                except Exception:
-                    pass
-                logger.error(f"[add_pending_earnings] Error: {e}")
-                return False
-
-        if retry_needed:
-            await asyncio.sleep(wait_time)
-            continue
-        break
-
-    if last_lock_error:
-        logger.error(f"[add_pending_earnings] Failed after retries: {last_lock_error}")
-    return False
-
-
 async def record_creator_earnings(
-    creator_id: int,
-    prompt_id: int,
-    consumer_id: int,
-    tokens_consumed: int,
-    gross_amount: float,
-    platform_commission: float,
-    net_earnings: float,
-    referral_id: int = None,
-    conn=None,
-    cursor=None,
-    earning_type: str = 'markup',
-    source_ref: str = None,
-    pack_id: int = None
-) -> bool:
-    """
-    Record a creator earnings transaction in CREATOR_EARNINGS table.
-    If conn/cursor provided, uses them (for transaction). Otherwise creates new connection.
-
-    earning_type distinguishes per-token 'markup' from one-time 'prompt_purchase'
-    / 'pack_purchase' sales. source_ref holds the Stripe session id for purchases
-    (NULL for markup) and is protected by a partial UNIQUE index so a retried
-    webhook cannot double-record. pack_id names the pack for 'pack_purchase' rows.
-    """
+    creator_id, prompt_id, consumer_id, tokens_consumed, gross_amount,
+    platform_commission, net_earnings, referral_id=None, conn=None, cursor=None,
+    earning_type="markup", source_ref=None, pack_id=None, funding=None,
+):
+    """Record reporting and withdrawal entries in the caller's transaction."""
+    if conn is None or cursor is None:
+        raise ValueError("Creator earnings require the charge transaction")
     if net_earnings <= 0:
         return True
-
-    insert_sql = '''
-        INSERT INTO CREATOR_EARNINGS
-        (creator_id, prompt_id, consumer_id, referral_id, tokens_consumed,
-         gross_amount, platform_commission, net_earnings,
-         earning_type, source_ref, pack_id, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-    '''
-    params = (creator_id, prompt_id, consumer_id, referral_id, tokens_consumed,
-              gross_amount, platform_commission, net_earnings,
-              earning_type, source_ref, pack_id)
-
-    if conn and cursor:
-        # Use provided connection (within transaction)
-        await cursor.execute(insert_sql, params)
-        return True
-
-    # Create new connection
-    last_lock_error = None
-    for attempt in range(DB_MAX_RETRIES):
-        retry_needed = False
-        wait_time = 0.0
-        async with get_db_connection() as new_conn:
-            try:
-                await new_conn.execute('BEGIN IMMEDIATE')
-                await new_conn.execute(insert_sql, params)
-                await new_conn.commit()
-                return True
-            except sqlite3.OperationalError as exc:
-                try:
-                    await new_conn.rollback()
-                except Exception:
-                    pass
-                if is_lock_error(exc) and attempt < DB_MAX_RETRIES - 1:
-                    wait_time = DB_RETRY_DELAY_BASE * (attempt + 1)
-                    last_lock_error = exc
-                    retry_needed = True
-                else:
-                    logger.error(f"[record_creator_earnings] Error: {exc}")
-                    return False
-            except Exception as e:
-                try:
-                    await new_conn.rollback()
-                except Exception:
-                    pass
-                logger.error(f"[record_creator_earnings] Error: {e}")
-                return False
-
-        if retry_needed:
-            await asyncio.sleep(wait_time)
-            continue
-        break
-
-    if last_lock_error:
-        logger.error(f"[record_creator_earnings] Failed after retries: {last_lock_error}")
-    return False
+    from billing.earnings_ledger import record_earning, units
+    if funding is None:
+        if not source_ref:
+            raise ValueError("Creator earnings require their payment source")
+        funding = [(source_ref, units(gross_amount), 0)]
+    await cursor.execute("""INSERT INTO CREATOR_EARNINGS
+        (creator_id,prompt_id,consumer_id,referral_id,tokens_consumed,gross_amount,
+         platform_commission,net_earnings,earning_type,source_ref,pack_id)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)""", (creator_id,prompt_id,consumer_id,referral_id,
+        tokens_consumed,gross_amount,platform_commission,net_earnings,earning_type,source_ref,pack_id))
+    await record_earning(conn, creator_id=creator_id, earning_id=cursor.lastrowid,
+                         amount=net_earnings, funding=funding)
+    return True
 
 
 async def get_prompt_pricing_info(prompt_id: int, conn=None) -> dict:
@@ -2017,9 +1912,12 @@ async def get_prompt_pricing_info(prompt_id: int, conn=None) -> dict:
     if not row:
         return {'is_paid': False, 'markup_per_mtokens': 0.0, 'created_by_user_id': None}
 
+    markup = float(row[1] or 0)
+    if not math.isfinite(markup) or not 0 <= markup <= 100:
+        raise ValueError("Prompt markup must be finite and between 0 and 100")
     return {
         'is_paid': bool(row[0]),
-        'markup_per_mtokens': float(row[1] or 0),
+        'markup_per_mtokens': markup,
         'created_by_user_id': row[2]
     }
 
@@ -2288,6 +2186,7 @@ async def consume_token(
     billing_account_id_override=None,
     application_billing_reservation_id=None,
     pricing_margin_override=None,
+    application_wallet=False,
 ):
     """
     Consume tokens and apply pricing logic based on prompt configuration.
@@ -2303,8 +2202,12 @@ async def consume_token(
     if operation is not None:
         from integrations.applications.billing import verify_operation
         await verify_operation(conn, operation, user_id)
-        return await record_daily_usage(user_id=user_id, usage_type="ai_tokens", cost=0.0,
-            tokens_in=input_tokens, tokens_out=output_tokens + reasoning_tokens, conn=conn, cursor=cursor)
+        if application_billing_reservation_id is None:
+            from integrations.applications.external_execution import local_v2_turn
+            if local_v2_turn() is not None:
+                return True  # The executor ledger owns the definitive usage statistics.
+            return await record_daily_usage(user_id=user_id, usage_type="ai_tokens", cost=0.0,
+                tokens_in=input_tokens, tokens_out=output_tokens + reasoning_tokens, conn=conn, cursor=cursor)
     try:
         # Convert to float and calculate API cost
         input_token_cost_per_million = float(input_token_cost_per_million)
@@ -2387,29 +2290,10 @@ async def consume_token(
                     platform_commission = creator_markup * commission_rate
                     creator_earnings = creator_markup - platform_commission
 
-                    # Record creator earnings
-                    await record_creator_earnings(
-                        creator_id=creator_id,
-                        prompt_id=prompt_id,
-                        consumer_id=user_id,
-                        tokens_consumed=total_tokens,
-                        gross_amount=creator_markup,
-                        platform_commission=platform_commission,
-                        net_earnings=creator_earnings,
-                        referral_id=referral_id,
-                        conn=conn,
-                        cursor=cursor
-                    )
-
-                    # Add to creator's pending earnings
-                    await add_pending_earnings(creator_id, creator_earnings, conn, cursor)
-
                 if referral_markup > 0 and referral_id:
                     referral_platform_commission = referral_markup * commission_rate
                     referral_earnings = referral_markup - referral_platform_commission
 
-                    # Add to referral's pending earnings
-                    await add_pending_earnings(referral_id, referral_earnings, conn, cursor)
 
                 logger.debug(
                     f"[consume_token] Scenario B/D (PAID): API={api_cost:.6f}, base={base_cost:.6f}, "
@@ -2420,6 +2304,22 @@ async def consume_token(
             # No prompt_id - fallback to free pricing (shouldn't happen normally)
             total_cost = api_cost * (1 + margin_free)
             logger.debug(f"[consume_token] No prompt_id - using free margin: API={api_cost:.6f}, total={total_cost:.6f}")
+
+        async def record_funded_usage(payer_id):
+            if application_wallet:
+                if creator_earnings or referral_earnings:
+                    raise ValueError("Application wallet settlement cannot fund native creator earnings")
+                return  # Application payment and execution ledgers own these funds.
+            from billing.earnings_ledger import spend_funding
+            funding = await spend_funding(conn, payer_id, total_cost)
+            if creator_earnings:
+                await record_creator_earnings(creator_id, prompt_id, user_id, total_tokens,
+                    creator_markup, platform_commission, creator_earnings,
+                    referral_id=referral_id, conn=conn, cursor=cursor, funding=funding)
+            if referral_earnings:
+                await record_creator_earnings(referral_id, prompt_id, user_id, total_tokens,
+                    referral_markup, referral_platform_commission, referral_earnings,
+                    conn=conn, cursor=cursor, earning_type="referral", funding=funding)
 
         # Sponsored charges use the reservation's frozen payer, retaining native
         # pricing and usage statistics without borrowing the user's team limit.
@@ -2446,7 +2346,12 @@ async def consume_token(
             return False
         if application_operation is None and total_cost == 0:
             application_operation = ambient_operation
-        if application_operation is not None and application_operation.mode == 'sponsored':
+        if application_operation is not None and application_operation.mode == 'external':
+            from integrations.applications.billing import verify_execution_reservation
+            await verify_execution_reservation(conn, application_operation, application_billing_reservation_id)
+            if operation is not None and application_operation != operation:
+                return False
+        if application_operation is not None and application_operation.mode in {'sponsored', 'external'}:
             await cursor.execute('''UPDATE USER_DETAILS SET balance=COALESCE(balance,0)-?
                 WHERE user_id=? AND COALESCE(balance,0)>=? RETURNING balance''',
                 (total_cost, application_operation.payer_user_id, total_cost))
@@ -2459,6 +2364,8 @@ async def consume_token(
                 WHERE user_id=?''',
                 (input_tokens, output_tokens+reasoning_tokens, input_cost_total,
                  output_cost_total, total_cost, total_tokens, user_id))
+            if application_operation.mode != "external":
+                await record_funded_usage(application_operation.payer_user_id)
             return await record_daily_usage(
                 user_id=user_id, usage_type='ai_tokens', cost=total_cost,
                 tokens_in=input_tokens, tokens_out=output_tokens+reasoning_tokens,
@@ -2637,7 +2544,8 @@ async def consume_token(
                 cursor=cursor
             )
 
-        # Don't commit here since transaction is managed by caller's transaction
+        await record_funded_usage(billing_account_id or user_id)
+        # The caller commits the charge and its attributed earnings together.
         return True
     except Exception:
         logger.exception("[consume_token] - Error executing balance update query")

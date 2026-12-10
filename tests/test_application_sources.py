@@ -255,3 +255,125 @@ async def test_backend_routes_require_both_credentials_and_context(application_f
         assert response.status_code == 404
         response = await client.post("/api/applications/v1/conversation-sources", json={**body, "delegated_credential": "invalid" * 10}, headers=headers)
         assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_native_capture_export_preserves_authorized_audio_without_private_urls(
+    application_files, application_frames,
+):
+    import json
+    from tests.test_application_browser_voice import recording
+
+    pilot, first, _, user = application_files
+    principal = application_frames[2]
+    cid = first["conversation_id"]
+    await enable(pilot, "voice", "stt", "tts")
+    pending = await file_storage.create_pending_audio_attachment(
+        user_id=user.id, conversation_id=cid, data=recording(),
+        filename="Live microphone capture.wav", mime_detected="audio/wav")
+    metadata = {"session_id": "synthetic-session", "role": "user", "sequence": 1,
+                "start_sample": 0, "end_sample": 3200, "sample_rate": 16000,
+                "transcript_alignment": "unavailable"}
+    pending.block["audio_file"]["live_capture"] = metadata
+    original = json.dumps([pending.block])
+    async with pilot.connect() as connection:
+        cursor = await connection.execute(
+            "INSERT INTO MESSAGES(conversation_id,user_id,message,type) VALUES(?,?,?,'user')",
+            (cid, user.id, original))
+        mid = cursor.lastrowid
+        await file_storage.finalize_pending_attachment(connection, public_id=pending.public_id,
+            message_id=mid, conversation_id=cid, user_id=user.id, require_kind="audio")
+        await connection.commit()
+    sources = ApplicationSourceService(pilot.store)
+    value = await sources.conversation_snapshot(principal, cid, "practice")
+    item = next(row for row in value["items"] if row["message_id"] == mid)
+    capture = item["content"][0]["audio_file"]
+    assert capture["source_ref"] == "attachment:" + pending.public_id
+    assert capture["live_capture"] == metadata
+    assert "url" not in capture and "attachment_ref" not in capture
+    assert item["files"][0]["source_ref"] == capture["source_ref"]
+    response = await sources.source_content(principal, cid, "practice", capture["source_ref"])
+    assert Path(response.path).read_bytes() == recording()
+    async with pilot.connect() as connection:
+        await connection.execute("UPDATE APPLICATION_PARTICIPANTS SET capabilities_json="
+                                 "json_set(capabilities_json,'$.voice',json('false'))")
+        await connection.commit()
+    hidden = await sources.conversation_snapshot(principal, cid, "practice")
+    item = next(row for row in hidden["items"] if row["message_id"] == mid)
+    assert item["content"] == [{"type": "audio_file", "audio_file": {"unavailable": True}}]
+    assert item["files"] == []
+    with pytest.raises(EmbedError, match="not_found"):
+        await sources.source_content(principal, cid, "practice", capture["source_ref"])
+    async with pilot.connect() as connection:
+        row = await (await connection.execute("SELECT message FROM MESSAGES WHERE id=?", (mid,))).fetchone()
+        assert row[0] == original
+
+
+@pytest.mark.asyncio
+async def test_snapshot_preserves_literal_json_until_a_native_block_list(application_files, application_frames):
+    import json
+
+    pilot, first, _, user = application_files
+    principal = application_frames[2]
+    cid = first["conversation_id"]
+    literals = ['{"type":"audio_file","text":"Literal quoted JSON"}', '["uno","dos"]',
+                '[{"type":"text","text":4}]', '[{"type":"unknown","text":"quoted"}]', '[]']
+    native = [{"type": "text", "text": "Literal native text"}]
+    async with pilot.connect() as connection:
+        await connection.execute("DELETE FROM MESSAGES WHERE conversation_id=?", (cid,))
+        await connection.executemany(
+            "INSERT INTO MESSAGES(conversation_id,user_id,message,type) VALUES(?,?,?,'user')",
+            [(cid, user.id, item) for item in [*literals, json.dumps(native)]])
+        await connection.commit()
+    snapshot = await ApplicationSourceService(pilot.store).conversation_snapshot(principal, cid, "practice")
+    assert [row["content"] for row in snapshot["items"]] == [*literals, native]
+
+
+@pytest.mark.asyncio
+async def test_native_pdf_snapshot_projects_authorized_reference_and_keeps_companion_text(
+    application_files, application_frames,
+):
+    import json
+
+    pilot, first, _, user = application_files
+    principal = application_frames[2]
+    cid = first["conversation_id"]
+    # Synthetic bytes exercise storage/authorization; no document is opened.
+    data = b"%PDF-1.4 synthetic source metadata test\n%%EOF"
+    pending = await file_storage.create_pending_pdf_attachment(user_id=user.id,
+        conversation_id=cid, data=data, filename="Synthetic source.pdf", page_count=1)
+    assert pending.block["type"] == "document_url"
+    text = {"type": "text", "text": "Literal companion testimony"}
+    original = json.dumps([pending.block, text])
+    async with pilot.connect() as connection:
+        await connection.execute("DELETE FROM MESSAGES WHERE conversation_id=?", (cid,))
+        cursor = await connection.execute(
+            "INSERT INTO MESSAGES(conversation_id,user_id,message,type) VALUES(?,?,?,'user')",
+            (cid, user.id, original))
+        mid = cursor.lastrowid
+        await file_storage.finalize_pending_attachment(connection, public_id=pending.public_id,
+            message_id=mid, conversation_id=cid, user_id=user.id, require_kind="pdf")
+        await connection.commit()
+    sources = ApplicationSourceService(pilot.store)
+    snapshot = await sources.conversation_snapshot(principal, cid, "practice")
+    item = snapshot["items"][0]
+    exported = item["content"][0]["document_url"]
+    assert item["content"][1] == text
+    assert exported == item["files"][0]
+    assert exported["source_ref"] == "attachment:" + pending.public_id
+    assert "url" not in exported and "attachment_ref" not in exported
+    response = await sources.source_content(principal, cid, "practice", exported["source_ref"])
+    assert Path(response.path).read_bytes() == data
+    async with pilot.connect() as connection:
+        await connection.execute("UPDATE APPLICATION_PARTICIPANTS SET capabilities_json="
+                                 "json_set(capabilities_json,'$.attachments',json('false'))")
+        await connection.commit()
+    hidden = await sources.conversation_snapshot(principal, cid, "practice")
+    assert hidden["items"][0]["content"] == [
+        {"type": "document_url", "document_url": {"unavailable": True}}, text]
+    assert hidden["items"][0]["files"] == []
+    with pytest.raises(EmbedError, match="not_found"):
+        await sources.source_content(principal, cid, "practice", exported["source_ref"])
+    async with pilot.connect() as connection:
+        row = await (await connection.execute("SELECT message FROM MESSAGES WHERE id=?", (mid,))).fetchone()
+        assert row[0] == original

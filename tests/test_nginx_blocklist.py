@@ -1,6 +1,7 @@
 import asyncio
 import threading
 import time
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -13,6 +14,7 @@ from nginx.systemd import aurvek_nginx_blocklist_sync as privileged_sync
 @pytest.fixture
 def no_admin_ips(monkeypatch):
     monkeypatch.setattr(SecurityConfig, "get_admin_ips", classmethod(lambda cls: set()))
+    monkeypatch.setattr(SecurityConfig, "get_admin_ips_async", AsyncMock(return_value=set()))
 
 
 @pytest.mark.asyncio

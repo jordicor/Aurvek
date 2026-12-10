@@ -131,5 +131,9 @@
   "payout_review": "新しい送金をリクエストするには、以前の送金試行について担当者による確認が必要です。",
   "payout_minimum": "最低出金額は{minimum}です。現在の未出金額は{pending}です。",
   "tier.vip": "VIP",
-  "tier.premium": "プレミアム"
+  "tier.premium": "プレミアム",
+  "hold_policy": "新しい収益は30日後に引き出せます。チャージバック分は引き出し前に差し引かれます。",
+  "pending_total": "未払い合計：{amount}",
+  "offset_debt": "相殺が必要な残高：{amount}",
+  "review_balance": "照合待ち：{amount}"
 }

@@ -98,7 +98,8 @@ class ApplicationInterviewCopyService:
         source = await _one(connection, """SELECT c.*,u.username FROM CONVERSATIONS c JOIN USERS u ON u.id=c.user_id
             WHERE c.id=? AND c.user_id=?""", (request.source_conversation_id, request.source_user_id))
         if (not source or source["role_id"] != config.prompt_id
-                or any(source.get(key) for key in ("is_incognito", "hidden_from_history", "purge_on_close", "locked"))):
+                or any(source.get(key) for key in (
+                    "is_incognito", "hidden_from_history", "purge_on_close", "locked", "is_scratchpad"))):
             raise EmbedError("import_source_mismatch", 409)
         if await _one(connection, "SELECT 1 FROM APPLICATION_CONVERSATIONS WHERE app_id=? AND subject=? AND context_id=?",
                       (request.app_id, request.expected_subject, request.expected_context_id)):

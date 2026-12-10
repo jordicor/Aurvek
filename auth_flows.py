@@ -2,6 +2,7 @@ import asyncio
 import math
 import re
 import secrets
+import sqlite3
 from datetime import datetime, timedelta
 from typing import Optional
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -10,6 +11,7 @@ from fastapi import Request, status
 from fastapi.responses import RedirectResponse
 
 from auth import (
+    bump_session_version,
     create_login_response,
     create_user_info,
     get_user_by_id,
@@ -20,6 +22,7 @@ from captcha_service import get_captcha_config, verify_captcha
 from common import GOOGLE_CLIENT_ID, templates
 from database import get_db_connection
 from i18n import get_translator
+from log_config import logger
 from marketplace.config import marketplace_discovery_enabled
 from rate_limiter import (
     RateLimitConfig as RLC,
@@ -165,7 +168,7 @@ async def handle_login_request(
             async with get_db_connection(readonly=False) as conn:
                 cursor = await conn.cursor()
                 await cursor.execute(
-                    "SELECT user_id, expires_at FROM magic_links WHERE token = ?",
+                    "SELECT user_id, expires_at, emailed_to FROM magic_links WHERE token = ?",
                     (magic_token,),
                 )
                 magic_link = await cursor.fetchone()
@@ -183,7 +186,6 @@ async def handle_login_request(
                     if expires_at >= datetime.now():
                         user_obj = await get_user_by_id(magic_link["user_id"])
                         if user_obj and user_obj.is_enabled:
-                            user_info = await create_user_info(user_obj, True)
                             default_redirect = await get_after_login_redirect(user_obj.id)
 
                             await cursor.execute(
@@ -191,7 +193,27 @@ async def handle_login_request(
                                 (magic_token,),
                             )
                             if cursor.rowcount == 1:
+                                user_obj.session_version = await bump_session_version(conn, user_obj.id)
+                                emailed_to = (magic_link["emailed_to"] or "").strip()
+                                if emailed_to:
+                                    try:
+                                        await cursor.execute(
+                                            """
+                                            UPDATE USERS
+                                            SET email_verified_at = CURRENT_TIMESTAMP
+                                            WHERE id = ?
+                                              AND email_verified_at IS NULL
+                                              AND lower(email) = lower(?)
+                                            """,
+                                            (user_obj.id, emailed_to),
+                                        )
+                                    except sqlite3.IntegrityError:
+                                        logger.warning(
+                                            "Could not mark email verified via magic link for user %s due to unique verified email conflict",
+                                            user_obj.id,
+                                        )
                                 await conn.commit()
+                                user_info = await create_user_info(user_obj, True)
                                 remaining = math.ceil(
                                     (expires_at - datetime.now()).total_seconds()
                                 )
@@ -267,7 +289,7 @@ async def handle_login_request(
             )
 
         if user_result and user_result.password and user_result.can_use_password():
-            if verify_password(user_result.password, password):
+            if await asyncio.to_thread(verify_password, user_result.password, password):
                 clear_login_failures(request, username)
                 user_info = await create_user_info(user_result, False)
                 default_redirect = await get_after_login_redirect(user_result.id)

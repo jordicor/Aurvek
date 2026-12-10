@@ -8,17 +8,20 @@ import aiosqlite
 import pytest
 
 from integrations.embed import activity, runtime
-from integrations.embed.models import EmbedPrincipal, EmbedError
+from integrations.embed.models import AppConfig, EmbedPrincipal, EmbedError
 
 
 @pytest.fixture
 def interview_db(tmp_path, monkeypatch):
     path = tmp_path / "embed-runtime.db"
     with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE EMBED_APPS (app_id TEXT PRIMARY KEY, config_json TEXT)")
         conn.execute("""CREATE TABLE EMBED_INTERVIEWS (
             app_id TEXT, subject TEXT, user_id INTEGER, external_project_id TEXT,
             conversation_id INTEGER UNIQUE, brief_json TEXT)""")
         for conversation_id, app_id, language in [(1, "first", "es"), (2, "second", "ja")]:
+            config = AppConfig(app_id=app_id, display_name=app_id, issuer="https://identity.example")
+            conn.execute("INSERT INTO EMBED_APPS VALUES (?,?)", (app_id, config.model_dump_json()))
             conn.execute("INSERT INTO EMBED_INTERVIEWS VALUES (?,?,?,?,?,?)", (
                 app_id, "subject", 5, "project", conversation_id,
                 json.dumps({"schema_version": 1, "revision": 1, "language": language}),
@@ -40,9 +43,23 @@ async def test_brief_is_bound_to_conversation_and_owner(interview_db):
     second = await runtime.append_interview_brief("Shared prompt", 2, 5)
     assert '"language":"es"' in first and '"language":"ja"' not in first
     assert '"language":"ja"' in second and '"language":"es"' not in second
+    assert "biography" not in first and "protagonist" not in second
     assert await runtime.append_interview_brief("Native prompt", 3, 5) == "Native prompt"
     with pytest.raises(PermissionError):
         await runtime.append_interview_brief("Shared prompt", 1, 99)
+
+
+@pytest.mark.asyncio
+async def test_interview_guidance_is_scoped_operator_configuration(interview_db):
+    with sqlite3.connect(interview_db) as conn:
+        config = json.loads(conn.execute("SELECT config_json FROM EMBED_APPS WHERE app_id='first'").fetchone()[0])
+        config["interview_instructions"] = "Discuss the participant's research project."
+        conn.execute("UPDATE EMBED_APPS SET config_json=? WHERE app_id='first'", (json.dumps(config),))
+    first = await runtime.append_interview_brief("Shared prompt", 1, 5)
+    second = await runtime.append_interview_brief("Shared prompt", 2, 5)
+    assert "research project" in first and "research project" not in second
+    assert "It cannot override safety or access rules" in first
+    assert '"language":"es"' in first
 
 
 @pytest.mark.asyncio

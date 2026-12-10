@@ -1,4 +1,5 @@
 {
+  "subscription.models_auto_sync": "Les modèles de votre abonnement sont actualisés automatiquement une fois par jour. Vous pouvez aussi les actualiser ici.",
   "account.balance": "Solde",
   "account.email": "Adresse e-mail",
   "account.email_help": "Nécessaire pour récupérer l’accès par lien magique si celui-ci expire",

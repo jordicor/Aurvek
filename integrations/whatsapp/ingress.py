@@ -64,7 +64,7 @@ async def _allow(scope: str, action: str, limit: int, minutes: int = 1) -> bool:
 
 
 @asynccontextmanager
-async def admit(envelope: VerifiedChannelEnvelope) -> AsyncIterator[bool]:
+async def admit(envelope: VerifiedChannelEnvelope, *, mark_processed=True, receiver_id=None) -> AsyncIterator[bool]:
     """Authenticate first; bound work before routing, proof hashing or providers."""
     global _last_marker_cleanup
     receiver = _scope(envelope.provider_account_id, envelope.receiver_key)
@@ -85,17 +85,31 @@ async def admit(envelope: VerifiedChannelEnvelope) -> AsyncIterator[bool]:
         if not await _allow("all", "whatsapp_global", RATE_LIMIT_GLOBAL):
             yield False
             return
+        if not mark_processed:
+            # The explicit receiver adapter owns a durable receiver+SID receipt.
+            yield True
+            return
         async with get_db_connection() as connection:
-            now = time.monotonic()
-            if now - _last_marker_cleanup >= 60:
-                await connection.execute("DELETE FROM WHATSAPP_PROCESSED_MESSAGES WHERE created_at < datetime('now', '-1 day')")
-                _last_marker_cleanup = now
-            cursor = await connection.execute(
-                "INSERT OR IGNORE INTO WHATSAPP_PROCESSED_MESSAGES(message_sid) VALUES (?)",
-                (envelope.event_id,),
-            )
+            durable_claim = None
+            if receiver_id is not None:
+                # Serialize a mode transition with durable.accept's receipt
+                # transaction, before the historical adapter claims the SID.
+                await connection.execute("BEGIN IMMEDIATE")
+                async with connection.execute("""SELECT 1 FROM WHATSAPP_RECEIPTS
+                    WHERE receiver_id=? AND message_sid=?""", (receiver_id, envelope.event_id)) as cursor:
+                    durable_claim = await cursor.fetchone()
+            claimed = False
+            if durable_claim is None:
+                now = time.monotonic()
+                if now - _last_marker_cleanup >= 60:
+                    await connection.execute("DELETE FROM WHATSAPP_PROCESSED_MESSAGES WHERE created_at < datetime('now', '-1 day')")
+                    _last_marker_cleanup = now
+                cursor = await connection.execute(
+                    "INSERT OR IGNORE INTO WHATSAPP_PROCESSED_MESSAGES(message_sid) VALUES (?)",
+                    (envelope.event_id,),
+                )
+                claimed = cursor.rowcount == 1
             await connection.commit()
-            claimed = cursor.rowcount == 1
         yield claimed
     finally:
         _active_senders.discard(sender)

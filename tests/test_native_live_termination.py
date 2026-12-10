@@ -53,6 +53,7 @@ def session(kind="gemini_live", channel="web"):
     live.foreground = SimpleNamespace(context=ChannelContext(channel=channel), decision=SimpleNamespace(action="generate"))
     live.check_access = AsyncMock(return_value=(live.settings, None))
     live._persist = AsyncMock()
+    live._persist_capture = AsyncMock()
     live._active = True
     return live
 
@@ -448,7 +449,8 @@ async def test_transcript_commit_failure_is_reported_instead_of_confirming_false
     from ai_runtime.persistence import messages as persistence
     live = session()
     monkeypatch.setattr(persistence, "_save_content_to_db_immediate", AsyncMock(return_value=(None, None)))
-    with pytest.raises(RuntimeError, match="transcript could not be saved"):
+    from integrations.live.errors import LiveCaptureRetentionError
+    with pytest.raises(LiveCaptureRetentionError, match="transcript transaction failed"):
         await LiveMediaSession._persist(live, "Heard farewell.", "bot")
 
 
@@ -606,7 +608,7 @@ function element(id) {
         showModal() {this.open = true;}, close() {this.open = false;}});
     return elements.get(id);
 }
-let socket, audioContext, worklet, tracks, mediaConstraints, mediaError, connectFailure, moduleUrl, moduleFailure;
+let socket, audioContext, worklet, tracks, mediaConstraints, mediaError, connectFailure, moduleUrl, moduleFailure, stopError;
 let configuration = {model_id: 3, camera: true};
 let configResponse = {ok: true, json: async () => configuration};
 class AudioNode {
@@ -633,7 +635,10 @@ class Socket {
     constructor() {socket = this; this.readyState = 1; this.bufferedAmount = 0; this.sent = []; this.closeListeners = [];
         setImmediate(() => {this.onopen(); if (connectFailure) this.close(); else this.emit({event: 'ready'});});}
     send(value) {this.sent.push(typeof value === 'string' ? JSON.parse(value) : value);
-        if (this.sent.at(-1).event === 'stop') setImmediate(() => this.close());}
+        if (this.sent.at(-1).event === 'stop') setImmediate(() => {
+            if (stopError) this.emit({event: 'error', message: stopError});
+            this.close();
+        });}
     emit(value) {this.onmessage({data: JSON.stringify(value)});}
     addEventListener(name, fn) {if (name === 'close') this.closeListeners.push(fn);}
     close() {if (this.readyState === 3) return; this.readyState = 3; this.onclose(); this.closeListeners.forEach(fn => fn());}
@@ -683,6 +688,15 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
     assert.equal(element('native-live-mute').attributes['aria-pressed'], 'true');
     element('native-live-mute').listeners.click();
     assert.equal(tracks[0].enabled, true);
+    const activeSocket = socket;
+    socket.emit({event: 'renewing'});
+    assert.equal(element('native-live-status').textContent, 'Reconnecting voice...');
+    worklet.port.onmessage({data: new ArrayBuffer(640)});
+    assert.ok(socket.sent.at(-1) instanceof ArrayBuffer);
+    assert.ok(tracks.every(track => !track.stopped));
+    socket.emit({event: 'resumed'});
+    assert.equal(socket, activeSocket);
+    assert.equal(element('native-live-status').textContent, 'Listening.');
     socket.emit({event: 'transcript', role: 'user', text: 'Hello.'});
     assert.equal(element('native-live-captions').hidden, false);
     socket.emit({event: 'backend', active: true});
@@ -720,6 +734,12 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
     assert.ok(tracks.every(track => track.stopped));
     assert.equal(socket.sent.filter(value => value.event === 'played').length, 0);
     assert.equal(socket.sent.filter(value => value.event === 'stop').length, 1);
+    await element('native-live-start').listeners.click();
+    stopError = 'Your saved conversation is still here; you may need to repeat your last words.';
+    await element('native-live-start').listeners.click();
+    assert.equal(element('native-live-status').textContent, stopError);
+    assert.equal(element('native-live-status').dataset.error, 'true');
+    stopError = null;
     await element('native-live-close').listeners.click();
     configuration = {model_id: 4, camera: false};
     element('voice-native-open').listeners.click(); await tick();

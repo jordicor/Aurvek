@@ -180,6 +180,8 @@ async def apply_initial_balance(
                 reference_id,
             ),
         )
+        from billing.earnings_ledger import credit_funding
+        await credit_funding(conn, user_id, balance, reference_id, review_required=True)
         return balance
 
     debit_cursor = await conn.execute(
@@ -242,4 +244,6 @@ async def apply_initial_balance(
             reference_id,
         ),
     )
+    from billing.earnings_ledger import transfer_funding
+    await transfer_funding(conn, funder_user_id, user_id, balance)
     return balance

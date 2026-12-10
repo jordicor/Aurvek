@@ -11,6 +11,7 @@ from billing.connect import (
 from billing.creator_payouts import request_creator_payout_response
 from marketplace.config import require_creator_tools_enabled
 from models import User
+from request_security import validate_mutation_request
 
 
 router = APIRouter()
@@ -28,6 +29,10 @@ async def request_creator_payout(request: Request, current_user: User = Depends(
     if current_user is None:
         return unauthenticated_response()
 
+    rejected = validate_mutation_request(request)
+    if rejected:
+        return rejected
+
     if not await _can_use_creator_billing(current_user):
         return JSONResponse(content={"success": False, "message": translator.t('marketplace_earnings.access_denied')}, status_code=403)
 
@@ -41,6 +46,10 @@ async def stripe_connect_onboard(request: Request, current_user: User = Depends(
 
     if current_user is None:
         return unauthenticated_response()
+
+    rejected = validate_mutation_request(request)
+    if rejected:
+        return rejected
 
     if not await _can_use_creator_billing(current_user):
         return JSONResponse(content={"success": False, "message": translator.t('marketplace_earnings.access_denied')}, status_code=403)

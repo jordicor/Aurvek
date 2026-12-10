@@ -214,8 +214,12 @@ class NginxBlocklistManager:
         if not ENABLED:
             return
 
-        from middleware.security import get_active_security_block_ips_snapshot_async
+        from middleware.security import (
+            SecurityConfig,
+            get_active_security_block_ips_snapshot_async,
+        )
 
+        await SecurityConfig.get_admin_ips_async()
         generation_before_snapshot = self._generation
         snapshot = await get_active_security_block_ips_snapshot_async(limit=MAX_ENTRIES)
         self.reconcile_ips(

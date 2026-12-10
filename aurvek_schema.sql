@@ -110,7 +110,7 @@ CREATE TABLE USERS (
     phone_number TEXT,
     phone_verified BOOLEAN DEFAULT FALSE,
     role_id INTEGER,
-    is_enabled BOOLEAN, user_info TEXT, profile_picture TEXT, email TEXT,
+    is_enabled BOOLEAN, user_info TEXT, profile_picture TEXT, email TEXT, email_verified_at TEXT,
     google_id TEXT,
     auth_provider TEXT DEFAULT 'local',
     session_version INTEGER NOT NULL DEFAULT 1,
@@ -245,6 +245,7 @@ CREATE TABLE CONVERSATIONS (
     active_extension_id INTEGER DEFAULT NULL,
     branched_from_id INTEGER DEFAULT NULL,
     branched_at_message_id INTEGER DEFAULT NULL,
+    is_scratchpad INTEGER NOT NULL DEFAULT 0 CHECK(is_scratchpad IN (0, 1)),
     FOREIGN KEY (user_id) REFERENCES USERS(id),
     FOREIGN KEY (role_id) REFERENCES PROMPTS(id),
     FOREIGN KEY (llm_id) REFERENCES LLM(id),
@@ -263,9 +264,36 @@ CREATE TABLE MESSAGES (
     output_tokens_used INTEGER DEFAULT 0, is_bookmarked INTEGER DEFAULT (0),
     llm_id INTEGER DEFAULT NULL REFERENCES LLM(id),
     citations_json TEXT,
+    thread_id INTEGER DEFAULT NULL REFERENCES SCRATCHPAD_THREADS(id) ON DELETE SET NULL,
     FOREIGN KEY (conversation_id) REFERENCES CONVERSATIONS(id),
     FOREIGN KEY (user_id) REFERENCES USERS(id)
 );
+
+-- One-level threads inside a user's single scratchpad conversation.
+CREATE TABLE SCRATCHPAD_THREADS (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id INTEGER NOT NULL
+        REFERENCES CONVERSATIONS(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL
+        REFERENCES USERS(id) ON DELETE CASCADE,
+    title_preview TEXT,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    last_activity TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    extracted_to_conversation_id INTEGER DEFAULT NULL
+        REFERENCES CONVERSATIONS(id) ON DELETE SET NULL,
+    extracted_at TIMESTAMP DEFAULT NULL,
+    extracted_chat_name TEXT DEFAULT NULL
+);
+
+CREATE INDEX idx_scratchpad_threads_activity
+    ON SCRATCHPAD_THREADS(conversation_id, last_activity DESC, id DESC);
+CREATE INDEX idx_scratchpad_threads_created
+    ON SCRATCHPAD_THREADS(conversation_id, created_at DESC, id DESC);
+CREATE INDEX idx_scratchpad_threads_extracted_to
+    ON SCRATCHPAD_THREADS(extracted_to_conversation_id)
+    WHERE extracted_to_conversation_id IS NOT NULL;
+CREATE INDEX idx_messages_thread
+    ON MESSAGES(thread_id, id) WHERE thread_id IS NOT NULL;
 
 CREATE TABLE MESSAGE_CHANNEL_PROVENANCE (
     message_id INTEGER PRIMARY KEY,
@@ -524,6 +552,7 @@ CREATE TABLE MAGIC_LINKS (
     user_id INTEGER,
     token TEXT NOT NULL,
     expires_at TIMESTAMP NOT NULL,
+    emailed_to TEXT,
     FOREIGN KEY (user_id) REFERENCES USERS(id)
 );
 
@@ -801,8 +830,7 @@ CREATE TABLE PENDING_REGISTRATIONS (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     email TEXT NOT NULL,
     username TEXT NOT NULL,
-    password_hash BLOB,
-    token TEXT UNIQUE NOT NULL,
+    token_hash TEXT UNIQUE NOT NULL,
     target_role TEXT NOT NULL DEFAULT 'user',
     ui_language TEXT NOT NULL DEFAULT 'en',
     prompt_id INTEGER,
@@ -813,7 +841,7 @@ CREATE TABLE PENDING_REGISTRATIONS (
     FOREIGN KEY (pack_id) REFERENCES PACKS(id)
 );
 
-CREATE UNIQUE INDEX idx_pending_token ON PENDING_REGISTRATIONS(token);
+CREATE UNIQUE INDEX idx_pending_token ON PENDING_REGISTRATIONS(token_hash);
 CREATE INDEX idx_pending_email ON PENDING_REGISTRATIONS(email);
 CREATE INDEX idx_pending_expires ON PENDING_REGISTRATIONS(expires_at);
 
@@ -2213,5 +2241,73 @@ INSERT OR IGNORE INTO SYSTEM_CONFIG(key, value, description) VALUES
 CREATE INDEX idx_conversations_user_id ON CONVERSATIONS(user_id);
 CREATE INDEX idx_conversations_role_id ON CONVERSATIONS(role_id);
 CREATE INDEX idx_conversations_last_activity ON CONVERSATIONS(user_id, last_activity DESC);
+CREATE UNIQUE INDEX idx_conversations_single_scratchpad ON CONVERSATIONS(user_id) WHERE is_scratchpad = 1;
 CREATE INDEX idx_prompts_public_feed ON PROMPTS(public, is_unlisted, created_at DESC);
 CREATE INDEX idx_prompts_landing_candidates ON PROMPTS(public, is_unlisted, has_landing_page);
+
+CREATE UNIQUE INDEX idx_users_verified_email ON USERS(lower(email)) WHERE email_verified_at IS NOT NULL;
+CREATE TRIGGER users_email_unverify AFTER UPDATE OF email ON USERS
+WHEN lower(COALESCE(OLD.email,'')) != lower(COALESCE(NEW.email,''))
+BEGIN UPDATE USERS SET email_verified_at=NULL WHERE id=NEW.id; END;
+
+
+
+CREATE TABLE IF NOT EXISTS REVERSED_FUNDING_SOURCES (
+    source_ref TEXT PRIMARY KEY,
+    disputed_units INTEGER NOT NULL DEFAULT 1 CHECK(disputed_units>0),
+    paid_units INTEGER NOT NULL DEFAULT 1 CHECK(paid_units>=disputed_units),
+    resolution TEXT NOT NULL DEFAULT 'open' CHECK(resolution IN ('open','lost','won')),
+    disabled_user_id INTEGER REFERENCES USERS(id),
+    disabled_session_version INTEGER,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS WALLET_FUNDS (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES USERS(id),
+    source_ref TEXT NOT NULL,
+    amount_units INTEGER NOT NULL CHECK(amount_units > 0),
+    remaining_units INTEGER NOT NULL CHECK(remaining_units >= 0 AND remaining_units <= amount_units),
+    review_required INTEGER NOT NULL DEFAULT 0 CHECK(review_required IN (0,1)),
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_wallet_funds_user ON WALLET_FUNDS(user_id,id);
+CREATE INDEX IF NOT EXISTS idx_wallet_funds_source ON WALLET_FUNDS(source_ref);
+CREATE TABLE IF NOT EXISTS WALLET_FUNDING_SPENDS (
+    id INTEGER PRIMARY KEY,
+    operation_ref TEXT NOT NULL,
+    user_id INTEGER NOT NULL REFERENCES USERS(id),
+    source_ref TEXT NOT NULL,
+    amount_units INTEGER NOT NULL CHECK(amount_units>0),
+    review_required INTEGER NOT NULL,
+    refunded_at TEXT
+);
+CREATE TABLE IF NOT EXISTS CREATOR_LEDGER (
+    id INTEGER PRIMARY KEY,
+    creator_id INTEGER NOT NULL REFERENCES USERS(id),
+    earning_id INTEGER REFERENCES CREATOR_EARNINGS(id),
+    source_ref TEXT NOT NULL,
+    amount_units INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('earning','opening','reversal','reinstatement','payout','release')),
+    available_at TEXT NOT NULL,
+    review_required INTEGER NOT NULL DEFAULT 0 CHECK(review_required IN (0,1)),
+    reverses_id INTEGER UNIQUE REFERENCES CREATOR_LEDGER(id),
+    payout_tx_id INTEGER REFERENCES TRANSACTIONS(id),
+    attempted_at TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_creator_ledger_user ON CREATOR_LEDGER(creator_id,available_at);
+CREATE INDEX IF NOT EXISTS idx_creator_ledger_source ON CREATOR_LEDGER(source_ref);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_creator_ledger_payout
+    ON CREATOR_LEDGER(payout_tx_id,kind) WHERE payout_tx_id IS NOT NULL;
+CREATE TRIGGER IF NOT EXISTS creator_ledger_balance AFTER INSERT ON CREATOR_LEDGER
+BEGIN
+    UPDATE USER_DETAILS SET pending_earnings=(
+        SELECT COALESCE(SUM(amount_units),0)/1000000000.0 FROM CREATOR_LEDGER
+        WHERE creator_id=NEW.creator_id) WHERE user_id=NEW.creator_id;
+END;
+
+CREATE TABLE NATIVE_SESSION_REVOCATIONS (
+    session_id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES USERS(id),
+    expires_at INTEGER NOT NULL
+);

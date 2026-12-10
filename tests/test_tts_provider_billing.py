@@ -44,6 +44,8 @@ def billing_db(tmp_path, monkeypatch):
         conn.execute(
             "INSERT INTO USER_DETAILS (user_id, balance) VALUES (1, 1.0)"
         )
+        from tests.financial_fixtures import fund_existing_wallets
+        fund_existing_wallets(conn)
         conn.commit()
 
     @asynccontextmanager
@@ -75,7 +77,8 @@ def billing_db(tmp_path, monkeypatch):
 async def test_tts_charge_and_refund_use_provider_service_and_rate(
     billing_db, provider, service_id, expected_cost
 ):
-    assert await common.cost_tts(1, 10, provider=provider) is True
+    charge_id = await common.cost_tts(1, 10, provider=provider)
+    assert charge_id is not None
 
     with sqlite3.connect(billing_db) as conn:
         balance, total_cost, total_tts = conn.execute(
@@ -95,7 +98,7 @@ async def test_tts_charge_and_refund_use_provider_service_and_rate(
     assert charge == pytest.approx((service_id, 10, expected_cost))
     assert daily_charge == pytest.approx((1, 10, expected_cost))
 
-    assert await common.refund_tts(1, 10, provider=provider) is True
+    assert await common.refund_tts(1, 10, provider=provider, charge_id=charge_id) is True
 
     with sqlite3.connect(billing_db) as conn:
         balance, total_cost, total_tts = conn.execute(
@@ -118,7 +121,7 @@ async def test_tts_charge_and_refund_use_provider_service_and_rate(
 
 @pytest.mark.asyncio
 async def test_tts_charge_never_makes_balance_negative(billing_db):
-    assert await common.cost_tts(1, 101, provider="elevenlabs") is False
+    assert await common.cost_tts(1, 101, provider="elevenlabs") is None
 
     with sqlite3.connect(billing_db) as conn:
         balance = conn.execute(

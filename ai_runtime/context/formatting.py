@@ -49,6 +49,8 @@ def _flatten_multi_ai_bot_message(raw_message: str) -> Optional[str]:
     """Flatten a stored Multi-AI JSON bot message into plain text context."""
     if not isinstance(raw_message, str):
         return None
+    if not raw_message.lstrip().startswith("{"):
+        return None
 
     try:
         parsed = orjson.loads(raw_message)

@@ -132,5 +132,9 @@
   "payout_review": "Un precedente tentativo di pagamento richiede una verifica manuale prima di poter richiedere un altro pagamento.",
   "payout_minimum": "Il prelievo minimo è di {minimum}. Hai {pending} in sospeso.",
   "tier.vip": "VIP",
-  "tier.premium": "Premium"
+  "tier.premium": "Premium",
+  "hold_policy": "I nuovi ricavi sono disponibili dopo 30 giorni. Gli storni vengono detratti prima del prelievo.",
+  "pending_total": "Totale in sospeso: {amount}",
+  "offset_debt": "Saldo da compensare: {amount}",
+  "review_balance": "In attesa di riconciliazione: {amount}"
 }

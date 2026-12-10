@@ -36,14 +36,16 @@ class ApplicationMessagingState:
     tts_adapter: object | None = None
     require_current_route: bool = True
 
-    async def check(self, capability=None, *, delivery=False):
+    async def check(self, capability=None, *, delivery=False, connection=None):
         from .billing import revalidate_application_operation
-        async with self.service.store.connection(readonly=True) as connection:
-            scope = await self.service.revalidate(connection, self.admission,
-                require_current_route=self.require_current_route and not delivery,
-                require_current_identity=delivery, capability=capability)
-            if self.operation is not None:
-                await revalidate_application_operation(self.operation, connection=connection)
+        if connection is None:
+            async with self.service.store.connection(readonly=True) as connection:
+                return await self.check(capability, delivery=delivery, connection=connection)
+        scope = await self.service.revalidate(connection, self.admission,
+            require_current_route=self.require_current_route and not delivery,
+            require_current_identity=delivery, capability=capability)
+        if self.operation is not None:
+            await revalidate_application_operation(self.operation, connection=connection)
         return scope
 
     def attach(self, context):
@@ -67,7 +69,7 @@ class ApplicationMessagingState:
             recover_stale_context=recover if original_recovery else None)
 
 
-async def resolve_messaging(envelope, text, *, contact=None):
+async def resolve_messaging(envelope, text, *, contact=None, connection=None, private_context_labels=True):
     """Resolve only a provider-authenticated identity; no native identity fallback."""
     from .channels import get_application_channel_service
     service = get_application_channel_service()
@@ -76,7 +78,7 @@ async def resolve_messaging(envelope, text, *, contact=None):
         if resolution.status == 'admitted':
             return ApplicationMessagingState(service, resolution.admission), chat_translator().t('channel_notices.application_connected')
     else:
-        resolution = await service.resolve_inbound(envelope)
+        resolution = await service.resolve_inbound(envelope, connection=connection)
     if resolution.status == "native":
         return None, None
     if resolution.status == "admitted":
@@ -90,16 +92,20 @@ async def resolve_messaging(envelope, text, *, contact=None):
     if (resolution.status == "proof_required" and len(parts) == 2
             and parts[0].lower() in {"link", "!link", "/start"}):
         resolution = await service.consume_proof(envelope, parts[1],
-            challenge_id=resolution.challenge_id)
+            challenge_id=resolution.challenge_id, connection=connection)
         handled = True
     elif (resolution.status == "context_required" and len(parts) == 3
             and parts[0].lower() == "!context"):
-        resolution = await service.select_context(envelope, parts[1], parts[2])
+        resolution = await service.select_context(envelope, parts[1], parts[2], connection=connection)
         handled = True
     tr = chat_translator()
     if resolution.status == "proof_required":
         return None, tr.t("channel_notices.application_link")
     if resolution.status == "context_required":
+        if not private_context_labels:
+            # A queued notice has no admission to revalidate. Do not retain
+            # private labels or a challenge that may expire before delivery.
+            return None, tr.t("channel_notices.application_context_in_app")
         choices = []
         for choice in resolution.choices:
             choice_id = choice.get("choice_id")
@@ -116,15 +122,20 @@ async def resolve_messaging(envelope, text, *, contact=None):
     return state, None
 
 
-async def application_command(state, text, event_id, *, translator=None):
-    """Commands use the application's existing conversation/assistant services."""
-    from .models import OpenConversationRequest
+def normalize_application_command(text):
+    """Normalize the existing literal command grammar, not natural-language intent."""
     text = text.strip()
     aliases = {"text_mode": "!text", "text mode": "!text", "voice_mode": "!voice", "voice mode": "!voice"}
-    text = aliases.get(text.lower(), text)
+    return aliases.get(text.lower(), text)
+
+
+async def application_command(state, text, event_id, *, translator=None, allow_voice=True, connection=None):
+    """Commands use the application's existing conversation/assistant services."""
+    from .models import OpenConversationRequest
+    text = normalize_application_command(text)
     if not text.startswith("!"):
         return None
-    await state.check()
+    await state.check(connection=connection)
     tr = chat_translator(translator)
     parts = text.split()
     command = parts[0].lower()
@@ -134,8 +145,10 @@ async def application_command(state, text, event_id, *, translator=None):
     if command in {"!text", "!voice"} and len(parts) == 1:
         mode = "voice" if command == "!voice" else "text"
         if mode == "voice":
-            await state.check("tts")
-        state.admission = await state.service.set_response_mode(state.admission, mode)
+            if not allow_voice:
+                return tr.t("channel_notices.application_command_unavailable")
+            await state.check("tts", connection=connection)
+        state.admission = await state.service.set_response_mode(state.admission, mode, connection=connection)
         return tr.t("channel_notices.application_mode", mode=tr.t("channel_notices.mode_" + mode))
     if command == "!chats" and len(parts) == 1:
         rows = await state.service.list_conversations(state.admission)
@@ -144,17 +157,17 @@ async def application_command(state, text, event_id, *, translator=None):
         rows = await state.service.list_assistants(state.admission)
         return "\n".join(f"{row['assistant_id']}: {row.get('display_name') or row['assistant_id']}" for row in rows) or tr.t("channel_notices.application_no_assistants")
     if command == "!entry" and len(parts) == 1:
-        state.admission = await state.service.reset_entry(state.admission, operation_id)
+        state.admission = await state.service.reset_entry(state.admission, operation_id, connection=connection)
     elif command == "!new" and len(parts) == 1:
         state.admission = await state.service.open_conversation(state.admission,
             OpenConversationRequest(operation_id=operation_id, mode="new",
-                assistant_id=state.admission.scope.assistant_id))
+                assistant_id=state.admission.scope.assistant_id), connection=connection)
     elif command == "!set" and len(parts) == 2 and parts[1].lstrip("#").isdigit():
         state.admission = await state.service.open_conversation(state.admission,
-            OpenConversationRequest(operation_id=operation_id, conversation_id=int(parts[1].lstrip("#"))))
+            OpenConversationRequest(operation_id=operation_id, conversation_id=int(parts[1].lstrip("#"))), connection=connection)
     elif command == "!prompt" and len(parts) == 2:
         state.admission = await state.service.open_conversation(state.admission,
-            OpenConversationRequest(operation_id=operation_id, assistant_id=parts[1]))
+            OpenConversationRequest(operation_id=operation_id, assistant_id=parts[1]), connection=connection)
     else:
         return tr.t("channel_notices.application_command_unavailable")
     return tr.t("channel_notices.application_selected", id=state.admission.scope.conversation_id)

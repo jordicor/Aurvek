@@ -235,6 +235,20 @@ class RateLimiter:
 rate_limiter = RateLimiter()
 
 
+def require_user_action_limit(user, action: str, limit: tuple[int, int]) -> None:
+    """Bound authenticated actions by user, independently of client IP."""
+    from fastapi import HTTPException
+    from i18n import Translator
+
+    key = f"user_action:{action}:{user.id}"
+    if not rate_limiter.is_allowed(key, *limit)[0]:
+        raise HTTPException(
+            status_code=429,
+            detail=Translator(getattr(user, "ui_language", "en")).t("common.rate.attempts"),
+            headers={"Retry-After": str(rate_limiter.get_retry_after(key, limit[1]))},
+        )
+
+
 # =============================================================================
 # Configuration
 # =============================================================================

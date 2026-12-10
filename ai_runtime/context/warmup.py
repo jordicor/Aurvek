@@ -120,7 +120,20 @@ async def _load_warmup_conversation_state(conversation_id: int, user_id: int) ->
             (conversation_id, user_id),
         )
         row = await cursor.fetchone()
-    return dict(row) if row else None
+        if not row:
+            return None
+        state = dict(row)
+        from chat.services.scratchpad import is_scratchpad_conversation
+
+        state["is_scratchpad"] = await is_scratchpad_conversation(conn_ro, conversation_id)
+        if state["is_scratchpad"] and state.get("role_id") is None:
+            state["effective_prompt_id"] = None
+            state["enable_moderation"] = 0
+            state["prompt_is_paid"] = 0
+            state["gransabio_enabled"] = 0
+            state["disable_web_search"] = 0
+            state["force_web_search"] = 0
+        return state
 
 
 async def _load_warmup_context_messages(conversation_id: int, start_date: datetime) -> list[dict[str, Any]]:
@@ -408,17 +421,31 @@ async def _build_chat_warmup_snapshot(
         datetime.now(timezone.utc) - timedelta(days=context_months * 30)
     ).strftime("%Y-%m-%d %H:%M:%S.%f")
     effective_prompt_id = state.get("effective_prompt_id")
+    is_scratchpad = bool(state.get("is_scratchpad"))
 
-    context_messages, prompt_runtime, memory_sidecar = await asyncio.gather(
-        _load_warmup_context_messages(conversation_id, start_date),
-        _load_warmup_prompt_runtime_snapshot(conversation_id, current_user, effective_prompt_id),
-        _warmup_memory_provider(
-            current_user.id,
-            conversation_id,
-            prompt_id=effective_prompt_id,
-            incognito=bool(state.get("is_incognito")),
-        ),
-    )
+    if is_scratchpad:
+        prompt_runtime = await _load_warmup_prompt_runtime_snapshot(
+            conversation_id, current_user, effective_prompt_id
+        )
+        context_messages = []
+        memory_sidecar = {
+            "provider": "none",
+            "ready": False,
+            "atagia_ready": False,
+            "reason": "scratchpad_disabled",
+        }
+    else:
+        context_messages, prompt_runtime, memory_sidecar = await asyncio.gather(
+            _load_warmup_context_messages(conversation_id, start_date),
+            _load_warmup_prompt_runtime_snapshot(conversation_id, current_user, effective_prompt_id),
+            _warmup_memory_provider(
+                current_user.id,
+                conversation_id,
+                prompt_id=effective_prompt_id,
+                incognito=bool(state.get("is_incognito")),
+                skip_memory=False,
+            ),
+        )
 
     return {
         "cache_key": cache_key,
@@ -441,6 +468,7 @@ async def _build_chat_warmup_snapshot(
                 "web_search_mode": state.get("web_search_mode") or "native",
             },
             "is_incognito": bool(state.get("is_incognito")),
+            "is_scratchpad": is_scratchpad,
         },
         "context_messages": context_messages,
         "context_count": len(context_messages),

@@ -152,7 +152,7 @@ async def test_reserved_payout_keeps_amount_idempotency_and_failure_state(monkey
     class Connection:
         async def execute(self, query, params=()):
             queries.append((query, params))
-            return SimpleNamespace(rowcount=1)
+            return SimpleNamespace(rowcount=1, fetchone=AsyncMock(return_value=(None,)))
 
         async def commit(self):
             pass
@@ -167,6 +167,9 @@ async def test_reserved_payout_keeps_amount_idempotency_and_failure_state(monkey
     elif outcome == 'ambiguous':
         transfer.side_effect = creator_payouts.stripe.error.APIConnectionError('PROVIDER_SECRET')
     monkeypatch.setattr(creator_payouts, 'get_db_connection', connection)
+    monkeypatch.setattr(creator_payouts, 'balances', AsyncMock(return_value={'debt': 0}))
+    release = AsyncMock()
+    monkeypatch.setattr(creator_payouts, 'release_payout', release)
     monkeypatch.setattr(creator_payouts.stripe.Transfer, 'create', transfer)
     tr = Translator(language)
     response = await creator_payouts._complete_reserved_payout(
@@ -186,12 +189,13 @@ async def test_reserved_payout_keeps_amount_idempotency_and_failure_state(monkey
     elif outcome == 'failed':
         assert response.status_code == 400 and body['success'] is False
         assert body['message'] == tr.t('marketplace_earnings.payout_preserved')
-        assert any('pending_earnings = pending_earnings + ?' in sql and params == (1234.50, 1) for sql, params in queries)
+        assert release.await_args.args[1] == 9
+        release.assert_awaited_once()
     else:
         assert response.status_code == 503 and body['success'] is False
         assert body['message'] == tr.t('marketplace_earnings.payout_confirming')
         assert any("type = 'payout_pending'" in sql for sql, params in queries)
-        assert not any('pending_earnings = pending_earnings + ?' in sql for sql, params in queries)
+        release.assert_not_awaited()
 
 
 @pytest.mark.parametrize('language', LANGUAGES)

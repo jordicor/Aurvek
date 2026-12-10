@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 
-from auth import get_current_user, hash_password
+from auth import get_current_user
 from auth_flows import generate_unique_username
 from common import get_auth_base_url, templates
 from database import get_db_connection
@@ -234,8 +234,6 @@ async def register_pack_submit(request: Request):
         return JSONResponse({"status": "error", "message": translator.t("account.language.invalid")}, status_code=400)
 
     email = (body.get("email") or "").strip().lower()
-    password = body.get("password") or ""
-    password_confirm = body.get("password_confirm") or ""
     pack_id = body.get("pack_id")
     public_id = body.get("public_id")
 
@@ -253,7 +251,7 @@ async def register_pack_submit(request: Request):
     if fail_error:
         return JSONResponse(fail_error, status_code=429)
 
-    if not email or not password or not password_confirm:
+    if not email:
         record_failure(request, "register", email)
         return JSONResponse({"status": "error", "message": t("account.registration.fields_required")}, status_code=400)
 
@@ -261,15 +259,7 @@ async def register_pack_submit(request: Request):
         record_failure(request, "register", email)
         return JSONResponse({"status": "error", "message": t("account.registration.pack_invalid")}, status_code=400)
 
-    if password != password_confirm:
-        record_failure(request, "register", email)
-        return JSONResponse({"status": "error", "message": t("account.password.error.no_match")}, status_code=400)
-
-    if len(password) < 8:
-        record_failure(request, "register", email)
-        return JSONResponse({"status": "error", "message": t("account.password.error.min_length", count=8)}, status_code=400)
-
-    is_valid_email, email_error = validate_email_robust(email)
+    is_valid_email, email_error = await asyncio.to_thread(validate_email_robust, email)
     if not is_valid_email:
         record_failure(request, "register", email)
         return JSONResponse({"status": "error", "message": t("account.registration.email_invalid")}, status_code=400)
@@ -332,14 +322,12 @@ async def register_pack_submit(request: Request):
         )
 
     username = await generate_unique_username(email)
-    password_hash = hash_password(password)
     token = secrets.token_urlsafe(32)
     expires_at = datetime.now() + timedelta(hours=24)
 
     success = await create_pending_registration(
         email=email,
         username=username,
-        password_hash=password_hash,
         token=token,
         target_role="customer",
         prompt_id=first_prompt_id,

@@ -13,9 +13,9 @@ keywords:
 required_role: public
 tool_visible: true
 approval_status: approved
-last_reviewed: 2026-09-07
+last_reviewed: 2026-12-09
 locale: fr
-base_source_hash: 02baffbd08f98546ad0e1a55b4f8f034ba5276a03ce6f5e973f031c288f6420a
+base_source_hash: 969d9ff6474247c95830185682eb1492017641d0af1f852cb5cbe7fd072ba986
 ---
 
 ## Réponse courte
@@ -35,8 +35,10 @@ Les discussions privées n’apparaissent pas dans l’historique et sont suppri
 - Enregistrer conserve titre, assistant, modèle, messages et fichiers ; la conversation rejoint l’historique et peut aller dans un dossier. Les réglages mémoire habituels s’appliquent et peuvent inclure ses anciens messages.
 - Une discussion privée ne figure pas dans la liste, ne lit pas les souvenirs inter-discussions et ne peut être déplacée, bifurquée ni affectée à WhatsApp, Telegram ou au téléphone.
 - Après une fermeture inattendue du navigateur, les données restantes sont nettoyées à la prochaine ouverture du chat.
+- Pour garder des questions rapides hors de la liste sans suppression, utilisez le **Bloc-notes**.
 
 ## Articles associés
 
+- chat_scratchpad
 - chat_branching
 - chat_folders

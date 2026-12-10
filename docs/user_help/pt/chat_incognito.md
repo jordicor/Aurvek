@@ -13,9 +13,9 @@ keywords:
 required_role: public
 tool_visible: true
 approval_status: approved
-last_reviewed: 2026-09-07
+last_reviewed: 2026-12-09
 locale: pt
-base_source_hash: 02baffbd08f98546ad0e1a55b4f8f034ba5276a03ce6f5e973f031c288f6420a
+base_source_hash: 969d9ff6474247c95830185682eb1492017641d0af1f852cb5cbe7fd072ba986
 ---
 
 ## Resposta breve
@@ -37,8 +37,10 @@ Conversas anónimas não aparecem no histórico e são removidas ao fechar. Para
 - Não aparece na lista enquanto anónima e não pode ser movida, ramificada ou atribuída a WhatsApp, Telegram ou telefone.
 - Dados restantes após fecho inesperado são limpos na próxima abertura.
 - Não lê memórias entre conversas.
+- Para perguntas rápidas persistentes fora da lista de chats, utilize o **Rascunho**.
 
 ## Relacionado
 
+- chat_scratchpad
 - chat_branching
 - chat_folders

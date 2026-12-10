@@ -1,7 +1,10 @@
 import inspect
 import math
 import re
-from typing import Awaitable, Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable
 
 from ai_runtime.channel_turns import (
     AudibleConfirmation,
@@ -23,7 +26,57 @@ from billing.usage_reservations import (
     settle_fixed_usage_in_transaction,
 )
 
+from chat.services.scratchpad import (
+    ScratchpadError,
+    build_thread_title_preview,
+    is_scratchpad_conversation,
+    validate_scratchpad_thread,
+)
+
 _get_post_watchdog_config = extract_post_watchdog_config
+
+
+@dataclass(slots=True)
+class ScratchpadTurnContext:
+    """Turn-scoped scratchpad thread state shared across provider adapters."""
+
+    conversation_id: int
+    is_scratchpad: bool
+    requested_thread_id: int | None = None
+    resolved_thread: dict[str, Any] | None = None
+    error_code: str | None = None
+
+
+_current_scratchpad_turn: ContextVar[ScratchpadTurnContext | None] = ContextVar(
+    "current_scratchpad_turn", default=None
+)
+
+
+def current_scratchpad_turn() -> ScratchpadTurnContext | None:
+    return _current_scratchpad_turn.get()
+
+
+@contextmanager
+def bind_scratchpad_turn(
+    *,
+    conversation_id: int,
+    is_scratchpad: bool,
+    thread_id: int | None = None,
+):
+    """Bind scratchpad turn metadata for provider-agnostic message persistence."""
+    ctx = ScratchpadTurnContext(
+        conversation_id=int(conversation_id),
+        is_scratchpad=bool(is_scratchpad),
+        requested_thread_id=int(thread_id) if thread_id is not None else None,
+    )
+    token = _current_scratchpad_turn.set(ctx)
+    try:
+        yield ctx
+    finally:
+        try:
+            _current_scratchpad_turn.reset(token)
+        except ValueError:
+            _current_scratchpad_turn.set(None)
 
 AURVEK_ACTION_BLOCK_RE = re.compile(
     r"(?:\[AURVEK_ACTIONS\].*?\[/AURVEK_ACTIONS\]|```aurvek-actions\s*.*?```)",
@@ -45,13 +98,21 @@ def persistence_error_payload() -> dict:
 
 def persistence_result_payload(user_message_id, bot_message_id) -> dict:
     """Report durable messages or a successfully billed voice delegation."""
+    turn = current_scratchpad_turn()
     if user_message_id and bot_message_id:
-        return {"message_ids": {"user": user_message_id, "bot": bot_message_id}}
+        payload: dict[str, Any] = {"message_ids": {"user": user_message_id, "bot": bot_message_id}}
+        if turn is not None and turn.resolved_thread is not None:
+            payload["thread_id"] = turn.resolved_thread["id"]
+            payload["thread"] = dict(turn.resolved_thread)
+        return payload
     bound = current_channel_turn()
     if (bound is not None and bound.context.persistence == "delegation"
             and bound.context.delegation_result.committed):
         return {"delegation_complete": True}
-    return persistence_error_payload()
+    payload = persistence_error_payload()
+    if turn is not None and turn.error_code:
+        payload["error_code"] = turn.error_code
+    return payload
 
 
 def strip_aurvek_action_blocks(content: str | None) -> str:
@@ -144,6 +205,12 @@ async def _save_content_to_db_immediate(
     logger.info(f"Tokens usados:\ninput_tokens: {input_tokens}\noutput_tokens: {output_tokens}\ntotal_tokens: {total_tokens}")
 
     last_lock_error = None
+    turn_ctx = current_scratchpad_turn()
+    active_scratchpad_turn = (
+        turn_ctx
+        if turn_ctx is not None and turn_ctx.conversation_id == int(conversation_id)
+        else None
+    )
     conversation_incognito = False
     try:
         from chat.services.privacy import is_incognito_conversation
@@ -174,6 +241,67 @@ async def _save_content_to_db_immediate(
                             channel_context, conn
                         )
                     current_time = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")
+                    conversation_scratchpad = await is_scratchpad_conversation(conn, conversation_id)
+                    resolved_thread_id: int | None = None
+                    resolved_thread_info: dict[str, Any] | None = None
+                    if conversation_scratchpad and (user_message is not None or save_assistant_message):
+                        requested_thread_id = (
+                            active_scratchpad_turn.requested_thread_id
+                            if active_scratchpad_turn is not None
+                            else None
+                        )
+                        if requested_thread_id is None:
+                            title_preview = build_thread_title_preview(user_message)
+                            thread_cursor = await conn.execute(
+                                """
+                                INSERT INTO SCRATCHPAD_THREADS
+                                    (conversation_id, user_id, title_preview, created_at, last_activity)
+                                VALUES (?, ?, ?, ?, ?)
+                                RETURNING id, created_at, last_activity, title_preview
+                                """,
+                                (conversation_id, user_id, title_preview, current_time, current_time),
+                            )
+                            thread_row = await thread_cursor.fetchone()
+                            resolved_thread_id = int(thread_row[0])
+                            resolved_thread_info = {
+                                "id": resolved_thread_id,
+                                "created_at": thread_row[1],
+                                "last_activity": thread_row[2],
+                                "title_preview": thread_row[3],
+                            }
+                        else:
+                            try:
+                                existing_thread = await validate_scratchpad_thread(
+                                    conn,
+                                    thread_id=requested_thread_id,
+                                    conversation_id=conversation_id,
+                                    user_id=user_id,
+                                )
+                            except ScratchpadError as exc:
+                                if active_scratchpad_turn is not None:
+                                    active_scratchpad_turn.error_code = exc.code
+                                    active_scratchpad_turn.resolved_thread = None
+                                await conn.rollback()
+                                await discard_pending_attachments(
+                                    pending_attachment_refs, "scratchpad_thread_invalid"
+                                )
+                                return (None, None)
+                            await conn.execute(
+                                """
+                                UPDATE SCRATCHPAD_THREADS
+                                SET last_activity = ?
+                                WHERE id = ? AND conversation_id = ?
+                                """,
+                                (current_time, requested_thread_id, conversation_id),
+                            )
+                            resolved_thread_id = int(existing_thread["id"])
+                            resolved_thread_info = {
+                                "id": resolved_thread_id,
+                                "created_at": existing_thread["created_at"],
+                                "last_activity": current_time,
+                                "title_preview": existing_thread["title_preview"],
+                            }
+
                     ai_credit = None
                     billable_input_tokens = 0
                     billable_output_tokens = 0
@@ -222,15 +350,25 @@ async def _save_content_to_db_immediate(
 
                     user_message_id = None
                     if user_message is not None:
-                        user_insert_query = '''
-                            INSERT INTO messages (conversation_id, user_id, message, type, date)
-                            VALUES (?, ?, ?, ?, ?)
-                            RETURNING id
-                        '''
-                        cursor = await conn.execute(
-                            user_insert_query,
-                            (conversation_id, user_id, user_message, 'user', current_time)
-                        )
+                        if resolved_thread_id is not None:
+                            user_insert_query = '''
+                                INSERT INTO messages (conversation_id, user_id, message, type, date, thread_id)
+                                VALUES (?, ?, ?, ?, ?, ?)
+                                RETURNING id
+                            '''
+                            user_insert_params = (
+                                conversation_id, user_id, user_message, 'user', current_time, resolved_thread_id
+                            )
+                        else:
+                            user_insert_query = '''
+                                INSERT INTO messages (conversation_id, user_id, message, type, date)
+                                VALUES (?, ?, ?, ?, ?)
+                                RETURNING id
+                            '''
+                            user_insert_params = (
+                                conversation_id, user_id, user_message, 'user', current_time
+                            )
+                        cursor = await conn.execute(user_insert_query, user_insert_params)
                         user_row = await cursor.fetchone()
                         user_message_id = user_row[0] if user_row else None
                         if user_message_id is not None and pending_attachment_refs:
@@ -244,16 +382,31 @@ async def _save_content_to_db_immediate(
 
                     message_id = None
                     if save_assistant_message:
-                        bot_insert_query = '''
-                            INSERT INTO messages
-                            (conversation_id, user_id, message, type, input_tokens_used, output_tokens_used, date, llm_id, citations_json)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            RETURNING id
-                        '''
-                        cursor = await conn.execute(
-                            bot_insert_query,
-                            (conversation_id, user_id, stored_assistant_content, 'bot', billable_input_tokens, billable_output_tokens, current_time, llm_id, citations_json)
-                        )
+                        if resolved_thread_id is not None:
+                            bot_insert_query = '''
+                                INSERT INTO messages
+                                (conversation_id, user_id, message, type, input_tokens_used, output_tokens_used, date, llm_id, citations_json, thread_id)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                RETURNING id
+                            '''
+                            bot_insert_params = (
+                                conversation_id, user_id, stored_assistant_content, 'bot',
+                                billable_input_tokens, billable_output_tokens, current_time,
+                                llm_id, citations_json, resolved_thread_id,
+                            )
+                        else:
+                            bot_insert_query = '''
+                                INSERT INTO messages
+                                (conversation_id, user_id, message, type, input_tokens_used, output_tokens_used, date, llm_id, citations_json)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                RETURNING id
+                            '''
+                            bot_insert_params = (
+                                conversation_id, user_id, stored_assistant_content, 'bot',
+                                billable_input_tokens, billable_output_tokens, current_time,
+                                llm_id, citations_json,
+                            )
+                        cursor = await conn.execute(bot_insert_query, bot_insert_params)
                         row = await cursor.fetchone()
                         message_id = row[0] if row else None
 
@@ -364,7 +517,7 @@ async def _save_content_to_db_immediate(
                         if inspect.isawaitable(hook_result):
                             await hook_result
 
-                    if load_watchdog_config and prompt_id is not None:
+                    if load_watchdog_config and prompt_id is not None and not conversation_scratchpad:
                         cursor = await conn.execute(
                             "SELECT watchdog_config FROM PROMPTS WHERE id = ?",
                             (prompt_id,),
@@ -380,6 +533,9 @@ async def _save_content_to_db_immediate(
                             watchdog_config = None
 
                     await conn.commit()
+                    if active_scratchpad_turn is not None and resolved_thread_info is not None:
+                        active_scratchpad_turn.resolved_thread = resolved_thread_info
+                        active_scratchpad_turn.error_code = None
 
                     if on_database_commit is not None:
                         database_commit_result = on_database_commit(
@@ -389,7 +545,7 @@ async def _save_content_to_db_immediate(
                             await database_commit_result
 
                     # --- Hint consumption: post-commit, best-effort, fail-open ---
-                    if (not persistence_only and watchdog_hint_active
+                    if (not persistence_only and not conversation_scratchpad and watchdog_hint_active
                             and watchdog_hint_eval_id is not None):
                         try:
                             async with get_db_connection() as wconn:
@@ -407,7 +563,7 @@ async def _save_content_to_db_immediate(
 
                     # --- Watchdog enqueue: fire-and-forget, non-blocking ---
                     post_watchdog_config = (
-                        None if persistence_only
+                        None if (persistence_only or conversation_scratchpad)
                         else _get_post_watchdog_config(watchdog_config)
                     )
                     if (prompt_id and post_watchdog_config and post_watchdog_config.get("enabled")
@@ -432,6 +588,7 @@ async def _save_content_to_db_immediate(
                             assistant_message_id=message_id,
                             occurred_at=current_time,
                             incognito=conversation_incognito,
+                            skip_memory=conversation_scratchpad,
                         )
 
                     if message_id is not None:
@@ -740,6 +897,7 @@ async def save_multi_ai_to_db(
                             conn,
                         )
                     current_time = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")
+                    conversation_scratchpad = await is_scratchpad_conversation(conn, conversation_id)
 
                     # INSERT user message (type='user', no llm_id)
                     user_msg_id = None
@@ -878,6 +1036,7 @@ async def save_multi_ai_to_db(
                             assistant_message_id=bot_msg_id,
                             occurred_at=current_time,
                             incognito=incognito,
+                            skip_memory=conversation_scratchpad,
                         )
 
                     try:

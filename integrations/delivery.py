@@ -1,11 +1,12 @@
+from datetime import timedelta
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
+from auth import create_access_token
 from clients import async_telegram, async_twilio
 from chat.services.localization import chat_error, chat_translator
-from common import cache_directory, get_auth_base_url, get_runtime_request_url
+from common import MEDIA_TOKEN_EXPIRE_HOURS, cache_directory, get_auth_base_url, get_runtime_request_url
 from log_config import logger
-from save_images import get_or_generate_img_token
 from tools.tts import handle_tts_request
 
 
@@ -30,6 +31,16 @@ def chunk_telegram_response(text: str, max_len: int = 3800) -> list[str]:
     return chunks
 
 
+def parse_structured_whatsapp_content(payload):
+    """Only typed native blocks are structured; ordinary JSON remains text."""
+    if isinstance(payload, dict):
+        return payload if isinstance(payload.get("type"), str) else None
+    if isinstance(payload, list) and payload:
+        if all(isinstance(item, dict) and isinstance(item.get("type"), str) for item in payload):
+            return payload
+    return None
+
+
 async def chunk_whatsapp_response(text: str) -> list[str]:
     """Split text and voice fallbacks without applying TTS markup cleanup."""
     return chunk_telegram_response(text, max_len=900)
@@ -47,7 +58,11 @@ async def whatsapp_audio_url(audio_path, user, *, request=None) -> str:
         if request is not None
         else get_runtime_request_url().rstrip("/")
     )
-    token = await get_or_generate_img_token(user)
+    token = create_access_token(
+        {"username": user.username, "purpose": "tts_audio", "path": relative_path,
+         "session_version": user.session_version},
+        expires_delta=timedelta(hours=MEDIA_TOKEN_EXPIRE_HOURS),
+    )
     return f"{base_url}/get-audio/{quote(relative_path)}?{urlencode({'token': token})}"
 
 

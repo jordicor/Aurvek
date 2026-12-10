@@ -1,4 +1,5 @@
 {
+  "deletion.reauthenticate": "Accedi di nuovo prima di eliminare il tuo account.",
   "alter_ego.create_failed": "Impossibile creare l’alter ego",
   "alter_ego.created": "Alter ego creato",
   "alter_ego.delete_failed": "Si è verificato un errore imprevisto durante l’eliminazione dell’alter ego",
@@ -81,6 +82,7 @@
   },
   "password.error.must_differ": "La nuova password deve essere diversa dalla password attuale",
   "password.error.no_match": "Le password non coincidono.",
+  "password.error.too_long": "La password è troppo lunga.",
   "password.error.reauthenticate_to_set": "Accedi di nuovo prima di impostare una password",
   "password.error.set_failed": "Errore durante l'impostazione della password. Riprova.",
   "password.error.set_forbidden": "Non sei autorizzato a impostare una password",

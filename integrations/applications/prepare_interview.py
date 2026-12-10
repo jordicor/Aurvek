@@ -53,7 +53,8 @@ async def prepare_interview(store, request: PrepareInterviewRequest, *, apply=Fa
         source = await _one(db, "SELECT * FROM CONVERSATIONS WHERE id=?", (request.source_conversation_id,))
         if not source or source["user_id"] != request.source_user_id or source["role_id"] != app.prompt_id:
             raise EmbedError("source_conflict", 409)
-        if any(source.get(key) for key in ("is_incognito", "hidden_from_history", "purge_on_close", "locked")):
+        if any(source.get(key) for key in (
+                "is_incognito", "hidden_from_history", "purge_on_close", "locked", "is_scratchpad")):
             raise EmbedError("source_unavailable", 409)
         row = await _one(db, "SELECT config_json FROM APPLICATION_ACCOUNT_POLICIES WHERE app_id=?", (request.app_id,))
         policy = AccountPolicy.model_validate_json(row["config_json"]) if row else AccountPolicy()

@@ -1,4 +1,5 @@
 {
+  "deletion.reauthenticate": "Please sign in again before deleting your account.",
   "alter_ego.create_failed": "Failed to create alter-ego",
   "alter_ego.created": "Alter-ego created successfully",
   "alter_ego.delete_failed": "An unexpected error occurred while deleting the alter-ego",
@@ -81,6 +82,7 @@
   },
   "password.error.must_differ": "New password must be different from the current password",
   "password.error.no_match": "Passwords do not match.",
+  "password.error.too_long": "Password is too long.",
   "password.error.reauthenticate_to_set": "Please sign in again before setting a password",
   "password.error.set_failed": "Error setting password. Please try again.",
   "password.error.set_forbidden": "You don't have permission to set a password",

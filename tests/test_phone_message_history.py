@@ -462,13 +462,14 @@ async def test_messages_route_preserves_non_phone_contract_and_owner_gate(
         CREATE TABLE CONVERSATIONS(
             id INTEGER PRIMARY KEY,user_id INTEGER,role_id INTEGER,llm_id INTEGER,
             active_extension_id INTEGER,is_incognito INTEGER,hidden_from_history INTEGER,
-            purge_on_close INTEGER,locked INTEGER,locked_reason TEXT
+            purge_on_close INTEGER,locked INTEGER,locked_reason TEXT,
+            is_scratchpad INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE MESSAGES(
             id INTEGER PRIMARY KEY,conversation_id INTEGER,user_id INTEGER,
             message TEXT,type TEXT,date TEXT,is_bookmarked INTEGER,llm_id INTEGER,
             citations_json TEXT,input_tokens_used INTEGER DEFAULT 0,
-            output_tokens_used INTEGER DEFAULT 0
+            output_tokens_used INTEGER DEFAULT 0,thread_id INTEGER
         );
         CREATE TABLE PHONE_CALL_JOBS(id TEXT PRIMARY KEY,last_error_code TEXT);
         CREATE TABLE PHONE_CALLS(
@@ -497,13 +498,13 @@ async def test_messages_route_preserves_non_phone_contract_and_owner_gate(
         INSERT INTO PROMPTS VALUES(1,'Prompt',NULL,'Description',0,1,0);
         INSERT INTO LLM(id,machine,model) VALUES(1,'OpenAI','model');
         INSERT INTO CONVERSATIONS VALUES
-            (10,1,1,1,NULL,0,0,0,0,NULL),
-            (11,1,1,1,NULL,0,0,0,0,NULL),
-            (20,2,1,1,NULL,0,0,0,0,NULL);
+            (10,1,1,1,NULL,0,0,0,0,NULL,0),
+            (11,1,1,1,NULL,0,0,0,0,NULL,0),
+            (20,2,1,1,NULL,0,0,0,0,NULL,0);
         INSERT INTO MESSAGES VALUES
-            (100,10,1,'phone text','user','2030-01-01 10:00:00',0,1,NULL,0,0),
-            (110,11,1,'web text','user','2030-01-01 10:01:00',0,1,NULL,0,0),
-            (200,20,2,'private text','user','2030-01-01 10:02:00',0,1,NULL,0,0);
+            (100,10,1,'phone text','user','2030-01-01 10:00:00',0,1,NULL,0,0,NULL),
+            (110,11,1,'web text','user','2030-01-01 10:01:00',0,1,NULL,0,0,NULL),
+            (200,20,2,'private text','user','2030-01-01 10:02:00',0,1,NULL,0,0,NULL);
         INSERT INTO PHONE_CALLS VALUES(
             'call-route',NULL,1,10,'inbound','completed','human',
             '2030-01-01 09:59:00',NULL,'2030-01-01 09:59:05',
@@ -615,7 +616,7 @@ async def test_messages_route_preserves_non_phone_contract_and_owner_gate(
     monkeypatch.setattr(messages_module, "log_admin_action", audit)
     async with route_factory() as db:
         await db.execute("""INSERT INTO MESSAGES VALUES
-            (201,20,2,'','bot','2030-01-01 10:03:00',0,1,NULL,0,0)""")
+            (201,20,2,'','bot','2030-01-01 10:03:00',0,1,NULL,0,0,NULL)""")
         await db.commit()
 
     FakeUser.admin = True

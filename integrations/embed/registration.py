@@ -77,7 +77,9 @@ async def create_scoped_account(context: SignupContext, native_add_user, *,
                                 username: str, email: str, llm_id: int,
                                 authentication_mode: str,
                                 initial_password: str | None = None,
-                                ui_language: str | None = None) -> int:
+                                ui_language: str | None = None,
+                                email_verified: bool = False,
+                                registration_token: str | None = None) -> int:
     """Create through the native factory with fixed pilot defaults, no payer swap."""
     store = get_embed_store()
     config = await store.get_app(context.app_id)
@@ -91,7 +93,8 @@ async def create_scoped_account(context: SignupContext, native_add_user, *,
         initial_password=initial_password, can_change_password=True,
         company_id=None, current_user=None, billing_account_id=None,
         initial_balance_funder_id=None,
-        ui_language=ui_language,
+        ui_language=ui_language, email_verified=email_verified,
+        registration_token=registration_token,
     )
     if not user_id:
         raise EmbedError("service_unavailable", 503)

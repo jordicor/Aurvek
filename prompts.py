@@ -650,7 +650,7 @@ async def create_prompt_post(
     category_ids: str = Form(""),
     # Pricing fields
     is_paid: int = Form(0),
-    markup_per_mtokens: float = Form(0.0),
+    markup_per_mtokens: float = Form(0.0, ge=0, le=100, allow_inf_nan=False),
     llm_mode: str = Form("any"),
     forced_llm_id: Optional[int] = Form(None),
     forced_reasoning_mode: str = Form("default"),
@@ -1092,7 +1092,7 @@ async def update_prompt(
     category_ids: Optional[str] = Form(""),
     # Pricing fields
     is_paid: int = Form(0),
-    markup_per_mtokens: float = Form(0.0),
+    markup_per_mtokens: float = Form(0.0, ge=0, le=100, allow_inf_nan=False),
     llm_mode: str = Form("any"),
     forced_llm_id: Optional[int] = Form(None),
     forced_reasoning_mode: str = Form("default"),

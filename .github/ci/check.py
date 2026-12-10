@@ -1,4 +1,4 @@
-"""The full public CI sequence, shared by pre-push validation and Actions."""
+"""The full public CI sequence executed by GitHub Actions."""
 
 import glob
 import os

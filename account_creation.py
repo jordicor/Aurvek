@@ -1,6 +1,10 @@
 """Shared native account factory; an existing transaction keeps app signup atomic."""
 from __future__ import annotations
 
+import asyncio
+import hashlib
+from datetime import datetime
+
 import logging
 import sqlite3
 from contextlib import asynccontextmanager
@@ -66,6 +70,8 @@ async def create_user(
     connection=None,
     dependencies=None,
     ui_language=None,
+    email_verified=False,
+    registration_token=None,
 ):
     if ui_language is None:
         ui_language = "en"
@@ -81,6 +87,7 @@ async def create_user(
     consume_phone_verification = dependencies.get("consume_phone_verification", globals()["consume_phone_verification"])
     apply_initial_balance = dependencies.get("apply_initial_balance", globals()["apply_initial_balance"])
     upsert_creator_relationship = dependencies.get("upsert_creator_relationship", globals()["upsert_creator_relationship"])
+    hashed_password = await asyncio.to_thread(hash_password, initial_password) if initial_password else None
     try:
         async with _connection(connection, get_db_connection) as conn:
             if connection is None:
@@ -106,10 +113,13 @@ async def create_user(
                         logger.info("User does not have permission to create this type of user")
                         return None
 
-                # Hash password if provided
-                hashed_password = None
-                if initial_password:
-                    hashed_password = hash_password(initial_password)
+                if registration_token:
+                    consumed = await c.execute("""DELETE FROM PENDING_REGISTRATIONS
+                        WHERE token_hash=? AND lower(email)=lower(?) AND expires_at>?
+                        RETURNING id""", (hashlib.sha256(registration_token.encode()).hexdigest(),
+                                           email, datetime.now()))
+                    if not await consumed.fetchone():
+                        raise HTTPException(status_code=400, detail="Invalid or expired verification link")
 
                 phone_verified = False
                 if phone:
@@ -166,6 +176,9 @@ async def create_user(
                 user_id = user_id[0] if user_id else None
 
                 if user_id:
+                    if email_verified:
+                        await c.execute("UPDATE USERS SET email_verified_at=CURRENT_TIMESTAMP WHERE id=?",
+                                        (user_id,))
                     await c.execute("""
                         INSERT INTO USER_DETAILS (
                             user_id,

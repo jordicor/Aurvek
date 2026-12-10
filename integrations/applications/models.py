@@ -93,13 +93,15 @@ class ApplicationContext:
     subject: str
     user_id: int
     context_id: str
-    assistant_id: str
-    prompt_id: int
-    conversation_id: int
+    assistant_id: str | None
+    prompt_id: int | None
+    conversation_id: int | None
     membership_version: int
     capabilities: Mapping[str, bool] = field(default_factory=dict)
     beneficiary_ref: str | None = None
     payer_user_id: int | None = None
+    identity_mode: str | None = None
+    financial_payer_ref: str | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "capabilities", MappingProxyType(dict(self.capabilities)))

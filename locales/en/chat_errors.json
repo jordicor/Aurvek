@@ -1,4 +1,6 @@
 {
+  "execution_budget_exceeded": "The approved spending limit has been reached. Review the budget before continuing.",
+  "managed_budget_exceeded": "The approved spending limit has been reached. Review the budget before continuing.",
   "request_failed": "The request could not be completed. Please try again.",
   "invalid_request": "Invalid request. Please check your input and try again.",
   "unauthenticated": "Not authenticated",
@@ -36,6 +38,9 @@
   "bookmark_access_denied": "You do not have permission to mark this conversation",
   "application_branch_unavailable": "This application conversation cannot be branched.",
   "incognito_branch_unavailable": "Incognito conversations cannot be branched",
+  "scratchpad_operation_unavailable": "This action is not available in the scratchpad.",
+  "scratchpad_thread_not_found": "Scratchpad thread not found.",
+  "scratchpad_thread_extracted": "This thread was moved to its own chat and can no longer be continued here.",
   "subscription_branch_required": "This conversation uses a ChatGPT subscription model. Connect your ChatGPT subscription to branch it.",
   "branch_message_not_found": "Message not found in this conversation",
   "branch_failed": "Failed to branch conversation",

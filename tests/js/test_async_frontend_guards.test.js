@@ -603,3 +603,51 @@ test('catalog check failure unlocks model management and leaves saved models usa
     assert.equal(elements.selectedCount.textContent, '3');
     assert.equal(elements.disableSelectedButton.disabled, false);
 });
+
+test('a delayed scratchpad open cannot take over a newer chat', async () => {
+    const chatSource = fs.readFileSync(path.join(repoRoot, 'data/static/js/chat/chat.js'), 'utf8');
+    const scratchpadSource = fs.readFileSync(path.join(repoRoot, 'data/static/js/chat/scratchpad.js'), 'utf8');
+    const end = chatSource.indexOf('// Auto-scroll state management');
+    assert.ok(end > 0);
+    const context = vm.createContext({
+        window: {},
+        document: {
+            readyState: 'loading',
+            addEventListener() {},
+            getElementById: () => null,
+        },
+        localStorage: { getItem: () => null },
+        AbortController,
+        setCurrentProviderHealth() {},
+        refreshModelAvailabilityBanner() {},
+    });
+    vm.runInContext(chatSource.slice(0, end), context);
+    vm.runInContext(scratchpadSource, context);
+
+    for (const succeeds of [true, false]) {
+        let resolveOpen;
+        let rejectOpen;
+        let signal;
+        context.secureFetch = (url, options) => {
+            assert.equal(url, '/api/scratchpad');
+            signal = options.signal;
+            return new Promise((resolve, reject) => {
+                resolveOpen = resolve;
+                rejectOpen = reject;
+            });
+        };
+
+        const open = context.window.AurvekScratchpad.open();
+        context.beginConversationViewTransition();
+        context.currentConversationId = 42;
+        assert.equal(signal.aborted, true);
+        if (succeeds) {
+            resolveOpen({ ok: true, json: async () => ({ id: 999 }) });
+        } else {
+            rejectOpen(new Error('Connection interrupted'));
+        }
+        await open;
+        assert.equal(context.currentConversationId, 42);
+        assert.equal(context.window.AurvekScratchpad.isActive(), false);
+    }
+});

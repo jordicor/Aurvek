@@ -1144,3 +1144,201 @@ async def test_delete_message_rows_is_fk_safe_and_cleans_state(deletion_db):
     ) == 1
     # Stale watchdog state (pointed at deleted message 3) removed so it regenerates.
     assert _count(deletion_db, "SELECT COUNT(*) FROM WATCHDOG_STATE WHERE conversation_id = 830") == 0
+
+
+# --------------------------------------------------------------------------- #
+# Creator-ledger schema references (WALLET_FUNDS, CREATOR_LEDGER, disputes)
+# --------------------------------------------------------------------------- #
+
+
+def _add_creator_ledger_schema(db_path: str) -> None:
+    from billing import earnings_ledger
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("ALTER TABLE USER_DETAILS ADD COLUMN pending_earnings DECIMAL DEFAULT 0")
+        conn.executescript(earnings_ledger.SCHEMA)
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS NATIVE_SESSION_REVOCATIONS (
+                session_id TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES USERS(id),
+                expires_at INTEGER NOT NULL
+            )
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@pytest.mark.asyncio
+async def test_ordinary_wallet_only_account_deletes_with_creator_ledger_schema(deletion_db):
+    from billing import earnings_ledger as ledger
+
+    _add_creator_ledger_schema(deletion_db)
+    _add_user(deletion_db, 101, "wallet-only", role_id=3)
+    _add_user(deletion_db, 102, "counterparty", role_id=3)
+    _add_transactions(
+        deletion_db,
+        101,
+        [
+            {
+                "type": "payment",
+                "amount": 20.0,
+                "balance_before": 0.0,
+                "balance_after": 20.0,
+                "description": "Stripe top-up",
+                "reference_id": "cs_wallet_spent",
+            }
+        ],
+    )
+    conn = sqlite3.connect(deletion_db)
+    try:
+        # Both an exhausted zero-balance lot and a remaining positive lot for user 101,
+        # plus a counterparty lot sharing the same source_ref that must survive intact.
+        conn.execute(
+            "INSERT INTO WALLET_FUNDS (user_id, source_ref, amount_units, remaining_units, review_required) "
+            "VALUES (101, 'cs_wallet_spent', ?, 0, 0), "
+            "       (101, 'cs_wallet_unspent', ?, ?, 1), "
+            "       (102, 'cs_wallet_spent', ?, ?, 0)",
+            (
+                ledger.units(20),
+                ledger.units(10),
+                ledger.units(10),
+                ledger.units(5),
+                ledger.units(5),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO WALLET_FUNDING_SPENDS (operation_ref, user_id, source_ref, amount_units, review_required, refunded_at) "
+            "VALUES ('dispute:cs_settled_won:101', 101, 'cs_settled_won', ?, 0, CURRENT_TIMESTAMP), "
+            "       ('dispute:cs_settled_won:102', 102, 'cs_settled_won', ?, 0, CURRENT_TIMESTAMP)",
+            (ledger.units(5), ledger.units(3)),
+        )
+        conn.execute(
+            "INSERT INTO REVERSED_FUNDING_SOURCES (source_ref, disputed_units, paid_units, resolution, disabled_user_id, disabled_session_version) "
+            "VALUES ('cs_settled_won', 1, 1, 'won', 101, 2)"
+        )
+        conn.execute(
+            "INSERT INTO NATIVE_SESSION_REVOCATIONS (session_id, user_id, expires_at) "
+            "VALUES ('sess-101', 101, 9999999999), ('sess-102', 102, 9999999999)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    bridge = FakeBridge(deletion_db, enabled=True)
+    result = await user_deletion.delete_user_account(user_id=101, bridge=bridge)
+
+    assert result.status == "completed", result.summary
+    assert bridge.erase_calls == [101]
+    assert _count(deletion_db, "SELECT COUNT(*) FROM USERS WHERE id = 101") == 0
+    assert _count(deletion_db, "SELECT COUNT(*) FROM WALLET_FUNDS WHERE user_id = 101") == 0
+    assert _count(deletion_db, "SELECT COUNT(*) FROM WALLET_FUNDING_SPENDS WHERE user_id = 101") == 0
+    assert _count(deletion_db, "SELECT COUNT(*) FROM NATIVE_SESSION_REVOCATIONS WHERE user_id = 101") == 0
+
+    # Counterparty funding lots, spends, sessions, and the resolved dispute record survive untouched.
+    assert _count(deletion_db, "SELECT COUNT(*) FROM WALLET_FUNDS WHERE user_id = 102") == 1
+    assert _count(deletion_db, "SELECT COUNT(*) FROM WALLET_FUNDING_SPENDS WHERE user_id = 102") == 1
+    assert _count(deletion_db, "SELECT COUNT(*) FROM NATIVE_SESSION_REVOCATIONS WHERE user_id = 102") == 1
+
+    conn = sqlite3.connect(deletion_db)
+    try:
+        dispute_row = conn.execute(
+            "SELECT resolution, disabled_user_id, disabled_session_version "
+            "FROM REVERSED_FUNDING_SOURCES WHERE source_ref = 'cs_settled_won'"
+        ).fetchone()
+        assert dispute_row == ("won", None, None)
+
+        archived_tables = dict(
+            conn.execute(
+                "SELECT source_table, COUNT(*) FROM FINANCIAL_ARCHIVE WHERE deleted_user_ref = ? GROUP BY source_table",
+                (user_deletion._deleted_user_ref(101),),
+            ).fetchall()
+        )
+        assert archived_tables == {
+            "TRANSACTIONS": 1,
+            "WALLET_FUNDS": 2,
+            "WALLET_FUNDING_SPENDS": 1,
+        }
+        snapshots = [
+            row[0]
+            for row in conn.execute(
+                "SELECT row_snapshot FROM FINANCIAL_ARCHIVE WHERE deleted_user_ref = ?",
+                (user_deletion._deleted_user_ref(101),),
+            ).fetchall()
+        ]
+        assert all("cs_wallet_spent" not in snap and "dispute:cs_settled_won:101" not in snap for snap in snapshots)
+    finally:
+        conn.close()
+
+
+@pytest.mark.asyncio
+async def test_creator_ledger_and_open_dispute_block_before_atagia_erase(deletion_db):
+    from billing import earnings_ledger as ledger
+
+    _add_creator_ledger_schema(deletion_db)
+    _add_user(deletion_db, 103, "ledger-creator", role_id=2)
+    _add_user(deletion_db, 104, "open-dispute-user", role_id=3)
+    conn = sqlite3.connect(deletion_db)
+    try:
+        conn.execute(
+            "INSERT INTO CREATOR_LEDGER (creator_id, source_ref, amount_units, kind, available_at, review_required) "
+            "VALUES (103, 'opening:103', ?, 'opening', datetime('now'), 1)",
+            (ledger.units(50),),
+        )
+        conn.execute(
+            "INSERT INTO WALLET_FUNDS (user_id, source_ref, amount_units, remaining_units, review_required) "
+            "VALUES (104, 'cs_open_dispute', ?, 0, 0)",
+            (ledger.units(25),),
+        )
+        conn.execute(
+            "INSERT INTO REVERSED_FUNDING_SOURCES (source_ref, disputed_units, paid_units, resolution, disabled_user_id, disabled_session_version) "
+            "VALUES ('cs_open_dispute', 1, 1, 'open', 104, 1)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    bridge = FakeBridge(deletion_db, enabled=True)
+    creator_res = await user_deletion.delete_user_account(user_id=103, bridge=bridge)
+    assert creator_res.status == "blocked"
+    assert "financial_entanglement" in creator_res.reason_codes
+    assert any(b["table"] == "CREATOR_LEDGER" for b in creator_res.blocking_tables)
+    assert bridge.erase_calls == []
+    assert _count(deletion_db, "SELECT COUNT(*) FROM USERS WHERE id = 103") == 1
+
+    dispute_res = await user_deletion.delete_user_account(user_id=104, bridge=bridge)
+    assert dispute_res.status == "blocked"
+    assert "financial_entanglement" in dispute_res.reason_codes
+    assert any(b["table"] == "REVERSED_FUNDING_SOURCES" for b in dispute_res.blocking_tables)
+    assert bridge.erase_calls == []
+    assert _count(deletion_db, "SELECT COUNT(*) FROM USERS WHERE id = 104") == 1
+
+
+@pytest.mark.asyncio
+async def test_dispute_opened_during_external_erasure_preserves_local_account(deletion_db, monkeypatch):
+    _add_creator_ledger_schema(deletion_db)
+    _add_user(deletion_db, 105, "late-dispute", role_id=3)
+    _add_transactions(deletion_db, 105, [{
+        "type": "payment", "amount": 20, "balance_before": 0, "balance_after": 20,
+        "description": "Stripe top-up", "reference_id": "cs_late_dispute",
+    }])
+    bridge = FakeBridge(deletion_db, enabled=True)
+    erase_user = bridge.erase_user
+
+    async def erase_and_open_dispute(user_id):
+        report = await erase_user(user_id)
+        with sqlite3.connect(deletion_db) as conn:
+            conn.execute("INSERT INTO REVERSED_FUNDING_SOURCES(source_ref) VALUES ('cs_late_dispute')")
+        return report
+
+    monkeypatch.setattr(bridge, "erase_user", erase_and_open_dispute)
+    result = await user_deletion.delete_user_account(user_id=105, bridge=bridge)
+
+    assert bridge.erase_calls == [105]
+    assert result.status == "blocked"
+    assert result.reason_codes == ["financial_entanglement"]
+    assert _count(deletion_db, "SELECT COUNT(*) FROM USERS WHERE id = 105") == 1
+    assert _count(deletion_db, "SELECT COUNT(*) FROM TRANSACTIONS WHERE user_id = 105") == 1

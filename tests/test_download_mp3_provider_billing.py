@@ -1,3 +1,4 @@
+import audio_decode
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -69,7 +70,7 @@ async def test_mixed_provider_export_charges_each_provider_rate(monkeypatch):
         },
     )
     balance = AsyncMock(return_value=True)
-    charge = AsyncMock(return_value=True)
+    charge = AsyncMock(return_value=123)
     refund = AsyncMock(return_value=True)
     monkeypatch.setattr(download_mp3, "has_sufficient_balance", balance)
     monkeypatch.setattr(download_mp3, "cost_tts", charge)
@@ -79,7 +80,7 @@ async def test_mixed_provider_export_charges_each_provider_rate(monkeypatch):
         7, {"openai": 100, "elevenlabs": 20}
     )
 
-    assert result == {"openai": 100, "elevenlabs": 20}
+    assert result == {"openai": (100, 123), "elevenlabs": (20, 123)}
     balance.assert_awaited_once_with(7, pytest.approx(0.4))
     assert charge.await_args_list[0].kwargs == {"provider": "openai"}
     assert charge.await_args_list[0].args == (7, 100)
@@ -99,7 +100,7 @@ async def test_mixed_provider_charge_failure_refunds_prior_provider(monkeypatch)
         },
     )
     monkeypatch.setattr(download_mp3, "has_sufficient_balance", AsyncMock(return_value=True))
-    monkeypatch.setattr(download_mp3, "cost_tts", AsyncMock(side_effect=[True, False]))
+    monkeypatch.setattr(download_mp3, "cost_tts", AsyncMock(side_effect=[123, None]))
     refund = AsyncMock(return_value=True)
     monkeypatch.setattr(download_mp3, "refund_tts", refund)
 
@@ -108,7 +109,7 @@ async def test_mixed_provider_charge_failure_refunds_prior_provider(monkeypatch)
     )
 
     assert result is None
-    refund.assert_awaited_once_with(7, 100, provider="openai")
+    refund.assert_awaited_once_with(7, 100, provider="openai", charge_id=123)
 
 
 @pytest.mark.asyncio
@@ -139,7 +140,7 @@ async def test_worker_lazy_initializes_missing_tts_service_ids(monkeypatch):
         "has_sufficient_balance",
         AsyncMock(return_value=True),
     )
-    charge = AsyncMock(return_value=True)
+    charge = AsyncMock(return_value=123)
     monkeypatch.setattr(download_mp3, "cost_tts", charge)
 
     result = await download_mp3._charge_mp3_providers(
@@ -147,7 +148,7 @@ async def test_worker_lazy_initializes_missing_tts_service_ids(monkeypatch):
         {"elevenlabs": 25},
     )
 
-    assert result == {"elevenlabs": 25}
+    assert result == {"elevenlabs": (25, 123)}
     initialize.assert_awaited_once_with()
     charge.assert_awaited_once_with(7, 25, provider="elevenlabs")
 
@@ -285,37 +286,37 @@ def test_attachment_decode_is_duration_and_format_bounded(monkeypatch):
     run = Mock(
         return_value=Mock(
             returncode=0,
-            stdout=b"\x00\x00" * download_mp3._ATTACHMENT_DECODE_SAMPLE_RATE,
+            stdout=b"\x00\x00" * audio_decode._ATTACHMENT_DECODE_SAMPLE_RATE,
         )
     )
-    monkeypatch.setattr(download_mp3.subprocess, "run", run)
+    monkeypatch.setattr(audio_decode.subprocess, "run", run)
 
-    result = download_mp3._decode_bounded_attachment_audio(b"opus", "ogg")
+    result = download_mp3.decode_bounded_audio(b"opus", "ogg")
 
     assert len(result) == 1_000
     command = run.call_args.args[0]
     assert command[command.index("-t") + 1] == str(
-        download_mp3._ATTACHMENT_DECODE_MAX_SECONDS
+        audio_decode._ATTACHMENT_DECODE_MAX_SECONDS
     )
     assert command[command.index("-ac") + 1] == "1"
     assert command[command.index("-ar") + 1] == "16000"
     assert command[-3:] == ["-f", "s16le", "pipe:1"]
     assert run.call_args.kwargs["input"] == b"opus"
     assert run.call_args.kwargs["timeout"] == (
-        download_mp3._ATTACHMENT_DECODE_TIMEOUT_SECONDS
+        audio_decode._ATTACHMENT_DECODE_TIMEOUT_SECONDS
     )
 
 
 def test_attachment_decode_rejects_output_beyond_hard_cap(monkeypatch):
-    monkeypatch.setattr(download_mp3, "_MAX_ATTACHMENT_DECODED_BYTES", 3)
+    monkeypatch.setattr(audio_decode, "_MAX_ATTACHMENT_DECODED_BYTES", 3)
     monkeypatch.setattr(
-        download_mp3.subprocess,
+        audio_decode.subprocess,
         "run",
         Mock(return_value=Mock(returncode=0, stdout=b"1234")),
     )
 
     with pytest.raises(RuntimeError, match="exceeded its limit"):
-        download_mp3._decode_bounded_attachment_audio(b"audio", "ogg")
+        download_mp3.decode_bounded_audio(b"audio", "ogg")
 
 
 @pytest.mark.asyncio
@@ -333,7 +334,7 @@ async def test_retained_attachment_is_read_with_owner_scope(monkeypatch):
     decode = Mock(return_value=original)
     monkeypatch.setattr(
         download_mp3,
-        "_decode_bounded_attachment_audio",
+        "decode_bounded_audio",
         decode,
     )
     source = download_mp3._OriginalAudioSource(
@@ -523,7 +524,7 @@ async def test_whole_call_decode_uses_owned_mix_and_checks_conversation(monkeypa
     monkeypatch.setattr(recording_storage, "resolve_private_recording_path", Mock(return_value=path))
     original = object()
     decode = Mock(return_value=original)
-    monkeypatch.setattr(download_mp3, "_decode_bounded_attachment_audio", decode)
+    monkeypatch.setattr(download_mp3, "decode_bounded_audio", decode)
     result = await download_mp3._decode_original_audio(
         download_mp3._OriginalAudioSource("phone_call", 1, call_id="call-a"),
         requester_user_id=7, conversation_id=9,

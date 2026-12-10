@@ -1,4 +1,5 @@
 {
+  "deletion.reauthenticate": "Inicie sessão novamente antes de eliminar a sua conta.",
   "alter_ego.create_failed": "Não foi possível criar o alter ego",
   "alter_ego.created": "Alter ego criado com sucesso",
   "alter_ego.delete_failed": "Ocorreu um erro inesperado ao eliminar o alter ego",
@@ -81,6 +82,7 @@
   },
   "password.error.must_differ": "A nova palavra-passe tem de ser diferente da palavra-passe atual",
   "password.error.no_match": "As palavras-passe não coincidem.",
+  "password.error.too_long": "A palavra-passe é demasiado longa.",
   "password.error.reauthenticate_to_set": "Inicie sessão novamente antes de definir uma palavra-passe",
   "password.error.set_failed": "Erro ao definir a palavra-passe. Tente novamente.",
   "password.error.set_forbidden": "Não tem permissão para definir uma palavra-passe",

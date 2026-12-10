@@ -75,6 +75,7 @@ class AsyncTwilioClient:
         to: str,
         body: str | None = None,
         media_url: list[str] | None = None,
+        status_callback: str | None = None,
     ) -> dict:
         """Send an SMS/WhatsApp message via Twilio REST API."""
         endpoint = self._MESSAGES_URL.format(sid=self.account_sid)
@@ -83,6 +84,8 @@ class AsyncTwilioClient:
             form_data["Body"] = body
         if media_url:
             form_data["MediaUrl"] = media_url
+        if status_callback:
+            form_data["StatusCallback"] = status_callback
 
         response = await self._get_client().post(endpoint, data=form_data)
         self._raise_on_error(response)

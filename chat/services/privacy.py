@@ -26,7 +26,7 @@ _PRIVACY_COLUMNS: dict[str, str] = {
     "incognito_closed_at": "incognito_closed_at TEXT",
 }
 
-_PRIVACY_SCHEMA_VERSION = 1
+_PRIVACY_SCHEMA_VERSION = 2
 _privacy_schema_ready: set[tuple[str, int]] = set()
 _privacy_schema_lock = asyncio.Lock()
 _DEFAULT_DATABASE_CONNECTION_FACTORY = database.get_db_connection
@@ -102,7 +102,10 @@ async def mark_conversation_incognito(
     user_id: int,
     incognito: bool,
 ) -> bool:
-    """Set privacy flags and remove phone routing in the same transaction."""
+    """Set privacy flags and remove phone routing in the same transaction.
+
+    The scratchpad is never incognito: marking it raises like a missing row.
+    """
     await ensure_conversation_privacy_schema(conn)
     if not incognito:
         cursor = await conn.execute(
@@ -144,6 +147,7 @@ async def mark_conversation_incognito(
                 purge_on_close = 1
             WHERE id = ?
               AND user_id = ?
+              AND COALESCE(is_scratchpad, 0) = 0
             """,
             (conversation_id, user_id),
         )
@@ -425,6 +429,22 @@ async def delete_conversation_rows(
         (conversation_id,),
     )
 
+    # Explicit even though the FKs declare CASCADE / SET NULL: deletion must not
+    # silently depend on connection-level foreign key enforcement.
+    if await _table_exists(conn, "SCRATCHPAD_THREADS"):
+        await conn.execute(
+            "DELETE FROM SCRATCHPAD_THREADS WHERE conversation_id = ?",
+            (conversation_id,),
+        )
+        await conn.execute(
+            """
+            UPDATE SCRATCHPAD_THREADS
+            SET extracted_to_conversation_id = NULL
+            WHERE extracted_to_conversation_id = ?
+            """,
+            (conversation_id,),
+        )
+
     if user_id is None:
         await conn.execute(
             "DELETE FROM conversations WHERE id = ?",
@@ -458,6 +478,9 @@ async def _ensure_schema_on_connection(conn: aiosqlite.Connection) -> None:
                 ON CONVERSATIONS(user_id, hidden_from_history, id)
                 """
             )
+        from chat.services.scratchpad import ensure_scratchpad_schema_on_connection
+
+        await ensure_scratchpad_schema_on_connection(conn)
     except Exception:
         logger.exception("Failed to ensure conversation privacy schema")
         raise

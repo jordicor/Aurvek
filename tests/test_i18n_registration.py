@@ -32,7 +32,7 @@ def pending_db(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_pending_locale_roundtrip_default_and_invalid_does_not_replace(pending_db):
-    values = dict(email="signup@example.test", username="signup", password_hash=b"test-hash", token="test-token",
+    values = dict(email="signup@example.test", username="signup", token="test-token",
                   target_role="user", prompt_id=None, expires_at=datetime.now() + timedelta(hours=1))
     assert await pending_registrations.create_pending_registration(**values)
     assert (await pending_registrations.get_pending_registration("test-token"))["ui_language"] == "en"

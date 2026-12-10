@@ -1,4 +1,10 @@
 {
+  "action.sync_models": "Actualiser les modèles de mon abonnement",
+  "action.manage_subscription": "Ouvrir mon abonnement",
+  "help.model_sync": "Les modèles des comptes liés sont actualisés une fois par jour lorsque l'accès par abonnement est activé. Vous pouvez actualiser votre compte ici ou dans Identifiants API.",
+  "status.syncing": "Actualisation des modèles...",
+  "notice.models_synced": "Modèles de l'abonnement actualisés.",
+  "error.models_sync_failed": "Impossible d'actualiser les modèles de l'abonnement. Réessayez dans les paramètres de votre abonnement.",
   "action.close": "Fermer",
   "action.enable": "Activer l’authentification par abonnement",
   "action.save": "Enregistrer la configuration",

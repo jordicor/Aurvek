@@ -8,6 +8,7 @@ from common import STRIPE_SECRET_KEY
 from database import get_db_connection
 from log_config import logger
 from i18n import Translator
+from billing.earnings_ledger import balances, reserve_payout, release_payout
 
 
 MIN_CREATOR_PAYOUT_USD = 50
@@ -37,6 +38,18 @@ async def _complete_reserved_payout(
 ) -> JSONResponse:
     async with get_db_connection() as processing_conn:
         await processing_conn.execute("BEGIN IMMEDIATE")
+        attempt = await (await processing_conn.execute(
+            "SELECT attempted_at FROM CREATOR_LEDGER WHERE payout_tx_id=? AND kind='payout'",
+            (payout_tx_id,),
+        )).fetchone()
+        if attempt is None:
+            raise ValueError("Payout reservation is missing from the creator ledger")
+        if attempt[0] is None and (await balances(processing_conn, current_user.id))["debt"] > 0:
+            await release_payout(processing_conn, payout_tx_id)
+            await processing_conn.execute("UPDATE TRANSACTIONS SET type='payout_failed' WHERE id=? AND type='payout_pending'",
+                                          (payout_tx_id,))
+            await processing_conn.commit()
+            return JSONResponse({"success": False, "message": translator.t('marketplace_earnings.payout_review')}, status_code=409)
         processing_cursor = await processing_conn.execute(
             """
             UPDATE TRANSACTIONS
@@ -55,10 +68,12 @@ async def _complete_reserved_payout(
                 },
                 status_code=409,
             )
+        await processing_conn.execute("""UPDATE CREATOR_LEDGER SET attempted_at=COALESCE(attempted_at,CURRENT_TIMESTAMP)
+            WHERE payout_tx_id=? AND kind='payout'""", (payout_tx_id,))
         await processing_conn.commit()
 
     try:
-        amount_cents = int(pending * 100)
+        amount_cents = round(pending * 100)
         transfer = await asyncio.to_thread(
             stripe.Transfer.create,
             amount=amount_cents,
@@ -147,10 +162,7 @@ async def _complete_reserved_payout(
                     },
                     status_code=409,
                 )
-            await fail_conn.execute(
-                "UPDATE USER_DETAILS SET pending_earnings = pending_earnings + ? WHERE user_id = ?",
-                (pending, current_user.id),
-            )
+            await release_payout(fail_conn, payout_tx_id)
             await fail_conn.commit()
 
         return JSONResponse(
@@ -250,7 +262,7 @@ async def request_creator_payout_response(current_user, *, translator=None):
                     status_code=400,
                 )
 
-            pending = float(result[0] or 0)
+            pending = (await balances(conn, current_user.id))["available_earnings"]
             connect_account_id = result[1]
             payouts_enabled = bool(result[2])
 
@@ -295,10 +307,7 @@ async def request_creator_payout_response(current_user, *, translator=None):
                 (current_user.id, pending, idempotency_key),
             )
             payout_tx_id = payout_cursor.lastrowid
-            await conn.execute(
-                "UPDATE USER_DETAILS SET pending_earnings = 0 WHERE user_id = ?",
-                (current_user.id,),
-            )
+            await reserve_payout(conn, current_user.id, payout_tx_id, pending)
             await conn.commit()
 
             return await _complete_reserved_payout(
@@ -362,10 +371,7 @@ async def handle_transfer_failed(transfer) -> dict:
             logger.info("Transfer failure already processed: %s", transfer_id)
             return {"status": "already_processed"}
 
-        await conn.execute(
-            "UPDATE USER_DETAILS SET pending_earnings = pending_earnings + ? WHERE user_id = ?",
-            (restored_amount, user_id),
-        )
+        await release_payout(conn, transaction_id)
         await conn.execute(
             """
             UPDATE TRANSACTIONS SET type = 'payout_failed',

@@ -196,6 +196,9 @@ async def test_broken_application_schema_never_enables_unscoped_memory(applicati
 async def test_disagreeing_legacy_binding_fails_closed(application_db):
     with sqlite3.connect(application_db) as connection:
         connection.executescript("""
+        CREATE TABLE EMBED_APPS (app_id TEXT PRIMARY KEY, config_json TEXT);
+        INSERT INTO EMBED_APPS VALUES ('second',
+            '{"app_id":"second","display_name":"Second","issuer":"https://second.example"}');
         CREATE TABLE EMBED_INTERVIEWS (
             conversation_id INTEGER, app_id TEXT, subject TEXT, user_id INTEGER,
             external_project_id TEXT, brief_json TEXT);
@@ -229,3 +232,110 @@ async def test_message_entrypoint_denies_before_spend_or_provider(monkeypatch, c
     assert response.status_code == 403
     assert json.loads(response.body)["error_code"] == "membership_inactive"
     denied.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_process_save_message_reuses_native_admission_and_protects_direct_calls(tmp_path, monkeypatch):
+    from ai_runtime import messages
+    from integrations.applications import runtime as application_runtime
+    from integrations.applications.service import ApplicationService
+    from integrations.embed import identity
+
+    path = tmp_path / "native_admission.sqlite"
+    with sqlite3.connect(path) as connection:
+        connection.executescript("""
+        CREATE TABLE APPLICATION_CONVERSATIONS (
+            conversation_id INTEGER PRIMARY KEY, app_id TEXT, subject TEXT,
+            user_id INTEGER, context_id TEXT, assistant_id TEXT, prompt_id INTEGER);
+        CREATE TABLE EMBED_INTERVIEWS (
+            conversation_id INTEGER PRIMARY KEY, app_id TEXT, subject TEXT,
+            user_id INTEGER, external_project_id TEXT, brief_json TEXT);
+        CREATE TABLE CONVERSATIONS (
+            id INTEGER PRIMARY KEY, locked INTEGER, llm_id INTEGER, user_id INTEGER,
+            chat_name TEXT, role_id INTEGER, active_extension_id INTEGER, is_incognito INTEGER);
+        CREATE TABLE LLM (
+            id INTEGER PRIMARY KEY, machine TEXT, model TEXT, input_token_cost REAL,
+            output_token_cost REAL, max_output_tokens INTEGER, capabilities_json TEXT, enabled INTEGER);
+        CREATE TABLE USER_DETAILS (user_id INTEGER PRIMARY KEY, current_prompt_id INTEGER);
+        CREATE TABLE PROMPTS (
+            id INTEGER PRIMARY KEY, enable_moderation INTEGER, is_paid INTEGER, gransabio_enabled INTEGER);
+        CREATE TABLE MESSAGES (id INTEGER PRIMARY KEY, conversation_id INTEGER);
+        """)
+
+    executed_sql: list[str] = []
+
+    class CountingConnection:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, sql, parameters=()):
+            executed_sql.append(" ".join(sql.split()))
+            return self._inner.execute(sql, parameters)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    @asynccontextmanager
+    async def connect(readonly=False):
+        async with aiosqlite.connect(path) as connection:
+            connection.row_factory = aiosqlite.Row
+            yield CountingConnection(connection)
+
+    admit_spy = AsyncMock(wraps=application_runtime.admit_application_turn)
+    monkeypatch.setattr(application_runtime, "admit_application_turn", admit_spy)
+    monkeypatch.setattr(messages, "get_db_connection", connect)
+    monkeypatch.setattr(messages, "ensure_conversation_privacy_schema", AsyncMock())
+    monkeypatch.setattr(identity, "_store", SimpleNamespace(connection=connect))
+
+    response = await messages.process_save_message(
+        request=None, conversation_id=999,
+        current_user=SimpleNamespace(id=5, can_send_files=True),
+        text_plain="Hello", prevalidated=True, full_response=True,
+    )
+    assert response.status_code == 404
+    assert admit_spy.await_count == 1
+    assert not any("sqlite_master" in sql.lower() for sql in executed_sql)
+    binding_queries = [
+        sql for sql in executed_sql
+        if "APPLICATION_CONVERSATIONS" in sql or "EMBED_INTERVIEWS" in sql
+    ]
+    assert len(binding_queries) == 2
+
+    # Forged application scope on a native conversation is still rejected.
+    forged = await messages.process_save_message(
+        request=None, conversation_id=999,
+        current_user=SimpleNamespace(id=5, can_send_files=True),
+        text_plain="Hello", prevalidated=True, full_response=True,
+        channel_context=ChannelContext(application=application(conversation_id=999)),
+    )
+    assert forged.status_code == 403
+    assert json.loads(forged.body)["error_code"] == "application_scope_mismatch"
+    assert admit_spy.await_count == 2
+
+    # Direct unwrapped caller without decorator admission still runs full DB admission.
+    direct = await messages.process_save_message.__wrapped__(
+        request=None, conversation_id=999,
+        current_user=SimpleNamespace(id=5, can_send_files=True),
+        text_plain="Hello", prevalidated=True, full_response=True,
+    )
+    assert direct.status_code == 404
+    assert admit_spy.await_count == 3
+
+    # Broken schema stays visible rather than silently returning None.
+    with sqlite3.connect(path) as connection:
+        connection.execute("ALTER TABLE APPLICATION_CONVERSATIONS RENAME COLUMN conversation_id TO broken_id")
+    async with connect(readonly=True) as conn:
+        with pytest.raises(sqlite3.OperationalError):
+            await ApplicationService(None).find_binding(conn, 999)
+
+
+@pytest.mark.asyncio
+async def test_find_binding_returns_none_when_application_tables_absent(tmp_path):
+    from integrations.applications.service import ApplicationService
+
+    path = tmp_path / "fresh_no_app_tables.sqlite"
+    with sqlite3.connect(path) as connection:
+        connection.execute("CREATE TABLE CONVERSATIONS (id INTEGER PRIMARY KEY)")
+    async with aiosqlite.connect(path) as connection:
+        connection.row_factory = aiosqlite.Row
+        assert await ApplicationService(None).find_binding(connection, 1) is None

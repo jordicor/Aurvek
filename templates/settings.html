@@ -4,7 +4,6 @@
 {% block title %}{{ t('profile.page.settings_title') }} - AURVEK{% endblock %}
 
 {% block head_extra %}
-<meta name="aurvek-csrf-token" content="{{ telephony_csrf_token }}">
 {% endblock %}
 
 {% block styles %}
@@ -520,6 +519,7 @@
     <!-- ==================== Profile Tab ==================== -->
     <div class="tab-pane fade show active" id="profile" role="tabpanel" aria-labelledby="profile-tab">
         <form method="post" action="/api/edit-profile" id="editProfileForm" enctype="multipart/form-data">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <div class="section-container">
                 <div class="section-title">{{ t('profile.account.title') }}</div>
                 <div class="flex-row">
@@ -1492,7 +1492,7 @@
                     formData.append('old_password', oldPassword);
                     formData.append('new_password', newPassword);
 
-                    const response = await fetch('/api/change-password', {
+                    const response = await secureFetch('/api/change-password', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
                         body: formData

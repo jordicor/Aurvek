@@ -1,4 +1,5 @@
 {
+  "subscription.models_auto_sync": "サブスクリプションのモデルは1日1回自動更新されます。ここから手動で更新することもできます。",
   "account.balance": "残高",
   "account.email": "メールアドレス",
   "account.email_help": "マジックリンクの有効期限が切れた場合の復旧に必要です",

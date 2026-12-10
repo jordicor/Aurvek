@@ -63,18 +63,18 @@ async def get_db_connection(readonly=False):
         uri=True,
         timeout=DEFAULT_DB_TIMEOUT,
     )
-    # Schema once-guards can identify normal application connections without
-    # issuing PRAGMA database_list on every hot-path call. Test/custom
-    # connections that lack this marker still fall back to PRAGMA discovery.
-    conn._aurvek_database_identity = get_database_identity()
-    conn.row_factory = aiosqlite.Row
-
-    # Apply per-connection PRAGMA configurations
-    pragma_statements = PRAGMA_STATEMENTS_RO if readonly else PRAGMA_STATEMENTS_RW
-    for statement in pragma_statements:
-        await conn.execute(statement)
-
     try:
+        # Schema once-guards can identify normal application connections without
+        # issuing PRAGMA database_list on every hot-path call. Test/custom
+        # connections that lack this marker still fall back to PRAGMA discovery.
+        conn._aurvek_database_identity = get_database_identity()
+        conn.row_factory = aiosqlite.Row
+
+        # Batch setup on this fresh connection, before the caller can begin a
+        # transaction: executescript can implicitly commit pending transactions.
+        pragma_statements = PRAGMA_STATEMENTS_RO if readonly else PRAGMA_STATEMENTS_RW
+        await conn.executescript(";\n".join(pragma_statements) + ";")
+
         yield conn
     finally:
         await conn.close()

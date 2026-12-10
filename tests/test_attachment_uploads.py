@@ -32,6 +32,26 @@ async def _seed_user_conversation(conn, *, user_id: int = 31, conversation_id: i
     await conn.commit()
 
 
+@pytest.mark.asyncio
+async def test_staging_counts_other_pending_uploads_against_quota(mock_db, tmp_path, monkeypatch):
+    monkeypatch.setattr(attachment_routes, "get_db_connection", mock_db)
+    monkeypatch.setattr(attachment_uploads, "get_db_connection", mock_db)
+    monkeypatch.setattr(attachment_routes, "ATTACHMENT_UPLOAD_CHUNK_ROOT", tmp_path)
+    monkeypatch.setattr(attachment_uploads, "ATTACHMENT_UPLOAD_CHUNK_ROOT", tmp_path)
+    monkeypatch.setattr(attachment_uploads, "ATTACHMENT_UPLOAD_MIN_CHUNK_SIZE_BYTES", 1)
+    async with mock_db() as conn:
+        await _seed_user_conversation(conn)
+        await conn.execute("UPDATE USER_DETAILS SET storage_quota_bytes=6 WHERE user_id=31")
+        await conn.commit()
+    first = await _send_chunk(DummyUser(), conversation_id=41, upload_id="upload_first",
+        chunk_index=0, total_chunks=1, total_size=4, chunk_size=4, chunk=b"data")
+    second = await _send_chunk(DummyUser(), conversation_id=41, upload_id="upload_second",
+        chunk_index=0, total_chunks=1, total_size=4, chunk_size=4, chunk=b"more")
+    assert first.status_code == 200
+    assert second.status_code == 413
+    assert not (tmp_path / "31" / "41" / "upload_second").exists()
+
+
 def _upload_file(data: bytes) -> UploadFile:
     return UploadFile(filename="chunk.bin", file=io.BytesIO(data))
 

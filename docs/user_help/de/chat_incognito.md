@@ -13,9 +13,9 @@ keywords:
 required_role: public
 tool_visible: true
 approval_status: approved
-last_reviewed: 2026-09-07
+last_reviewed: 2026-12-09
 locale: de
-base_source_hash: 02baffbd08f98546ad0e1a55b4f8f034ba5276a03ce6f5e973f031c288f6420a
+base_source_hash: 969d9ff6474247c95830185682eb1492017641d0af1f852cb5cbe7fd072ba986
 ---
 
 ## Kurzantwort
@@ -41,8 +41,10 @@ Inkognito-Chats fehlen im Verlauf und werden beim Schließen entfernt. **Chat sp
 - Im Inkognito-Modus sind Ordnerzuordnung, Verzweigung und Zuweisung zu WhatsApp, Telegram oder Telefon gesperrt.
 - Nach unerwartetem Browserende werden Restdaten beim nächsten Öffnen des Chats automatisch bereinigt.
 - Inkognito-Chats lesen keine chatübergreifenden Erinnerungen.
+- Für dauerhafte Schnellfragen außerhalb der Chatliste nutzen Sie den **Notizchat**.
 
 ## Verwandte Artikel
 
+- chat_scratchpad
 - chat_branching
 - chat_folders

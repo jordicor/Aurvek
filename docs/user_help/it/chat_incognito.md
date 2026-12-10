@@ -13,9 +13,9 @@ keywords:
 required_role: public
 tool_visible: true
 approval_status: approved
-last_reviewed: 2026-09-07
+last_reviewed: 2026-12-09
 locale: it
-base_source_hash: 02baffbd08f98546ad0e1a55b4f8f034ba5276a03ce6f5e973f031c288f6420a
+base_source_hash: 969d9ff6474247c95830185682eb1492017641d0af1f852cb5cbe7fd072ba986
 ---
 
 ## Risposta breve
@@ -35,8 +35,10 @@ Le chat in incognito non appaiono nella cronologia e vengono rimosse alla chiusu
 - Salvare mantiene titolo, assistente, modello, messaggi e file; la chat entra nella cronologia e può andare in una cartella. Si applicano le normali impostazioni di memoria, che possono includere i messaggi precedenti.
 - Una chat privata non compare nell’elenco, non legge ricordi tra chat e non può essere spostata, diramata né assegnata a WhatsApp, Telegram o telefono.
 - Dopo una chiusura imprevista, i dati residui vengono puliti alla successiva apertura della chat.
+- Per domande rapide persistenti fuori dalla lista chat, usa il **Taccuino**.
 
 ## Articoli correlati
 
+- chat_scratchpad
 - chat_branching
 - chat_folders

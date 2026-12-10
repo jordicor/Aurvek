@@ -13,6 +13,7 @@ async def create_conversation_core(
     folder_id: int | None = None,
     strict_prompt_access: bool = False,
     llm_id: int | None = None,
+    inherit_default_prompt: bool = True,
 ) -> int:
     """Create a conversation using user defaults and return its ID."""
     await cursor.execute(
@@ -24,7 +25,9 @@ async def create_conversation_core(
         raise ValueError("User details not found")
 
     effective_llm_id = llm_id if llm_id is not None else user_details[0]
-    effective_prompt_id = prompt_id if prompt_id is not None else user_details[1]
+    effective_prompt_id = prompt_id if prompt_id is not None else (
+        user_details[1] if inherit_default_prompt else None
+    )
 
     if effective_prompt_id:
         if current_user:
@@ -58,7 +61,9 @@ async def create_conversation_core(
                 )
             elif prompt_row[1]:
                 allowed_ids = orjson.loads(prompt_row[1])
-                if allowed_ids and int(effective_llm_id) not in allowed_ids:
+                if allowed_ids and (
+                    effective_llm_id is None or int(effective_llm_id) not in allowed_ids
+                ):
                     effective_llm_id = allowed_ids[0]
                     logger.info(
                         "[ALLOWED_LLMS] Selected LLM not in allowed list for prompt %s, using first allowed: %s",
@@ -127,3 +132,99 @@ async def create_conversation_core(
     )
     row = await cursor.fetchone()
     return row[0]
+
+
+async def load_conversation_payload(
+    cursor,
+    *,
+    conversation_id: int,
+    user_id: int,
+    default_name: str,
+) -> dict | None:
+    """Return the open-conversation payload used by the chat client.
+
+    Requires the conversation privacy schema (callers ensure it first).
+    """
+    await cursor.execute(
+        """
+        SELECT c.chat_name, c.last_activity, c.llm_id, c.role_id, c.active_extension_id,
+               COALESCE(c.locked, 0),
+               COALESCE(c.is_incognito, 0), COALESCE(c.hidden_from_history, 0),
+               COALESCE(c.purge_on_close, 0), COALESCE(c.is_scratchpad, 0),
+               l.machine, l.model,
+               p.name, p.forced_llm_id, p.allowed_llms, p.hide_llm_name,
+               COALESCE(p.extensions_enabled, 0), COALESCE(p.is_paid, 0),
+               COALESCE(p.disable_web_search, 0), COALESCE(p.force_web_search, 0),
+               COALESCE(p.extensions_free_selection, 1)
+        FROM CONVERSATIONS c
+        LEFT JOIN LLM l ON l.id = c.llm_id
+        LEFT JOIN PROMPTS p ON p.id = c.role_id
+        WHERE c.id = ? AND c.user_id = ?
+        """,
+        (conversation_id, user_id),
+    )
+    row = await cursor.fetchone()
+    if not row:
+        return None
+
+    prompt_id = row[3]
+    active_extension_id = row[4]
+    extensions_enabled = bool(row[16])
+    payload = {
+        "id": conversation_id,
+        "name": row[0] or default_name,
+        "machine": row[10],
+        "prompt_name": row[12],
+        "locked": bool(row[5]),
+        "llm_id": row[2],
+        "llm_model": row[11],
+        "prompt_id": prompt_id,
+        "forced_llm_id": row[13],
+        "hide_llm_name": bool(row[15]) if row[15] else False,
+        "allowed_llms": orjson.loads(row[14]) if row[14] else None,
+        "extensions_enabled": extensions_enabled,
+        "is_paid": bool(row[17]),
+        "web_search_allowed": not bool(row[18]),
+        "web_search_forced": bool(row[19]),
+        "last_activity": row[1],
+        "is_incognito": bool(row[6]),
+        "hidden_from_history": bool(row[7]),
+        "purge_on_close": bool(row[8]),
+        "is_scratchpad": bool(row[9]),
+    }
+    if not extensions_enabled:
+        return payload
+
+    active_extension = None
+    extensions = []
+    if prompt_id:
+        if active_extension_id:
+            await cursor.execute(
+                "SELECT id, name, slug, description FROM PROMPT_EXTENSIONS WHERE id = ?",
+                (active_extension_id,),
+            )
+            ext_row = await cursor.fetchone()
+            if ext_row:
+                active_extension = {
+                    "id": ext_row[0],
+                    "name": ext_row[1],
+                    "slug": ext_row[2],
+                    "description": ext_row[3] or "",
+                }
+        await cursor.execute(
+            """
+            SELECT id, name, slug, description
+            FROM PROMPT_EXTENSIONS
+            WHERE prompt_id = ?
+            ORDER BY display_order
+            """,
+            (prompt_id,),
+        )
+        extensions = [
+            {"id": ext[0], "name": ext[1], "slug": ext[2], "description": ext[3] or ""}
+            for ext in await cursor.fetchall()
+        ]
+    payload["active_extension"] = active_extension
+    payload["extensions"] = extensions
+    payload["extensions_free_selection"] = bool(row[20])
+    return payload

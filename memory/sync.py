@@ -8,6 +8,7 @@ from typing import Any, Literal
 import aiosqlite
 
 from chat.services.privacy import ensure_conversation_privacy_schema
+from chat.services.scratchpad import scratchpad_column_exists
 import database
 from log_config import logger
 from memory.config import (
@@ -138,8 +139,13 @@ async def get_memory_sync_status(provider: str | None = None) -> dict[str, Any]:
             (active_provider,),
         )
         linked_row = await linked_cursor.fetchone()
+        scratchpad_filter = (
+            "AND COALESCE(c.is_scratchpad, 0) = 0"
+            if await scratchpad_column_exists(conn)
+            else ""
+        )
         pending_cursor = await conn.execute(
-            """
+            f"""
             SELECT COUNT(*) AS pending_count
             FROM MESSAGES m
             JOIN CONVERSATIONS c ON c.id = m.conversation_id
@@ -150,6 +156,7 @@ async def get_memory_sync_status(provider: str | None = None) -> dict[str, Any]:
             WHERE l.message_id IS NULL
               AND m.type IN ('user', 'bot', 'assistant')
               AND COALESCE(c.hidden_from_history, 0) = 0
+              {scratchpad_filter}
               AND COALESCE(p.remember_across_chats, 1) = 1
             """,
             (active_provider, active_provider),
@@ -479,8 +486,13 @@ async def _create_sync_run(provider: str) -> int:
 
 async def _count_unlinked_messages(provider: str) -> int:
     async with database.get_db_connection(readonly=True) as conn:
+        scratchpad_filter = (
+            "AND COALESCE(c.is_scratchpad, 0) = 0"
+            if await scratchpad_column_exists(conn)
+            else ""
+        )
         cursor = await conn.execute(
-            """
+            f"""
             SELECT COUNT(*) AS total
             FROM MESSAGES m
             JOIN CONVERSATIONS c ON c.id = m.conversation_id
@@ -491,6 +503,7 @@ async def _count_unlinked_messages(provider: str) -> int:
             WHERE l.message_id IS NULL
               AND m.type IN ('user', 'bot', 'assistant')
               AND COALESCE(c.hidden_from_history, 0) = 0
+              {scratchpad_filter}
               AND COALESCE(p.remember_across_chats, 1) = 1
             """,
             (provider, provider),
@@ -507,8 +520,13 @@ async def _fetch_unlinked_message_batch(
 ) -> list[aiosqlite.Row]:
     async with database.get_db_connection(readonly=True) as conn:
         conn.row_factory = aiosqlite.Row
+        scratchpad_filter = (
+            "AND COALESCE(c.is_scratchpad, 0) = 0"
+            if await scratchpad_column_exists(conn)
+            else ""
+        )
         cursor = await conn.execute(
-            """
+            f"""
             SELECT
                 m.id,
                 m.conversation_id,
@@ -527,6 +545,7 @@ async def _fetch_unlinked_message_batch(
               AND l.message_id IS NULL
               AND m.type IN ('user', 'bot', 'assistant')
               AND COALESCE(c.hidden_from_history, 0) = 0
+              {scratchpad_filter}
               AND COALESCE(p.remember_across_chats, 1) = 1
             ORDER BY m.id ASC
             LIMIT ?

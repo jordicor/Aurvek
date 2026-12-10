@@ -1,4 +1,10 @@
 {
+  "action.sync_models": "Modelle meines Abonnements aktualisieren",
+  "action.manage_subscription": "Mein Abonnement öffnen",
+  "help.model_sync": "Die Modelle verknüpfter Konten werden einmal täglich aktualisiert, solange der Abonnementzugriff aktiviert ist. Sie können Ihr Konto hier oder unter API-Zugangsdaten aktualisieren.",
+  "status.syncing": "Modelle werden aktualisiert...",
+  "notice.models_synced": "Abonnementmodelle aktualisiert.",
+  "error.models_sync_failed": "Die Abonnementmodelle konnten nicht aktualisiert werden. Versuchen Sie es in Ihren Abonnementeinstellungen erneut.",
   "action.close": "Schließen",
   "action.enable": "Abonnement-Authentifizierung aktivieren",
   "action.save": "Konfiguration speichern",

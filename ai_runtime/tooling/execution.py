@@ -49,6 +49,8 @@ APPLICATION_HTTP_TIMEOUT_SECONDS = 120
 
 TOOL_RESULT_MAX_BYTES = 64 * 1024
 TOOL_CALL_SERIALIZATION_BYTES_PER_OUTPUT_TOKEN = 16
+MAX_NATIVE_SEARCH_ROUNDS = 5
+MAX_SCRATCHPAD_SEARCH_ROUNDS = 3
 
 # Private model input for a call that repeats the previous one.
 REPEATED_TOOL_CALL_RESULT = orjson.dumps({
@@ -60,7 +62,7 @@ REPEATED_TOOL_CALL_RESULT = orjson.dumps({
 
 @dataclass
 class ToolLoop:
-    """One reply's opt-in chain of application tool calls.
+    """One reply's bounded chain of application tools or native web searches.
 
     get_ai_response runs every call through its normal tool path. A follow-up
     only offers the tools and records the model's next call here. Reaching the
@@ -874,7 +876,8 @@ async def handle_function_call(function_name, function_arguments, messages, mode
                 try:
                     async with asyncio.timeout_at(http_deadline):
                         result = await ApplicationHTTPToolService(await _services()).run_http_tool(
-                            application_context, function_name, function_arguments, operation_id)
+                            application_context, function_name, function_arguments, operation_id,
+                            principal=getattr(current_user, "embed_principal", None))
                 except TimeoutError:
                     raise EmbedError("tool_operation_ambiguous", 504) from None
         except EmbedError as exc:
@@ -1058,7 +1061,7 @@ async def handle_function_call(function_name, function_arguments, messages, mode
 
             if client == "Claude" and reasoning_selection is None and thinking_budget_tokens:
                 second_kwargs["thinking_budget_tokens"] = thinking_budget_tokens
-            if client == "Claude" and provider_tools:
+            if client in ("Claude", "Gemini") and provider_tools:
                 second_kwargs["tools"] = provider_tools
                 second_kwargs["tool_choice"] = {"type": "none"}
 
@@ -1102,7 +1105,48 @@ async def handle_function_call(function_name, function_arguments, messages, mode
         realtime_explicit_parts = []
         realtime_explicit_error = False
 
-        if function_name == "dream_of_consciousness":
+        if function_name == "search_scratchpad_history":
+            from ai_runtime.persistence.messages import current_scratchpad_turn
+            from chat.services.scratchpad import is_scratchpad_conversation
+            from chat.services.scratchpad_search import lookup_scratchpad_history
+
+            args = function_arguments if isinstance(function_arguments, dict) else {}
+            bound_scratchpad = current_scratchpad_turn()
+            active_thread_id = (
+                bound_scratchpad.requested_thread_id
+                if (
+                    bound_scratchpad is not None
+                    and bound_scratchpad.conversation_id == conversation_id
+                )
+                else None
+            )
+            try:
+                async with get_db_connection(readonly=True) as conn_ro:
+                    if not await is_scratchpad_conversation(conn_ro, conversation_id):
+                        lookup_result = {
+                            "ok": False,
+                            "error": "scratchpad_unavailable",
+                        }
+                    else:
+                        lookup_result = await lookup_scratchpad_history(
+                            conn_ro,
+                            user_id=user_id,
+                            conversation_id=conversation_id,
+                            current_thread_id=active_thread_id,
+                            query=args.get("query"),
+                            thread_id=args.get("thread_id"),
+                            limit=args.get("limit"),
+                        )
+            except Exception as exc:
+                logger.error(f"[search_scratchpad_history] Error: {exc}")
+                lookup_result = {
+                    "ok": False,
+                    "error": "scratchpad_search_failed",
+                }
+            realtime_tool_result = orjson.dumps(lookup_result).decode()
+            force_provider_tool_followup = True
+
+        elif function_name == "dream_of_consciousness":
             try:
                 # Use read-only connection if only SELECT queries are performed
                 async with get_db_connection(readonly=True) as conn_ro:
@@ -1831,7 +1875,7 @@ async def handle_function_call(function_name, function_arguments, messages, mode
             and thinking_budget_tokens
         ):
             second_kwargs["thinking_budget_tokens"] = thinking_budget_tokens
-        if client == "Claude" and provider_tools:
+        if client in ("Claude", "Gemini") and provider_tools:
             second_kwargs["tools"] = provider_tools
             second_kwargs["tool_choice"] = {"type": "none"}
         chaining = tool_loop is not None and tool_loop.offers_tools()
@@ -1970,7 +2014,8 @@ async def handle_function_call(function_name, function_arguments, messages, mode
                         )
             for deferred_chunk in deferred_delivery_chunks:
                 yield deferred_chunk
-            yield f"data: {orjson.dumps({'message_ids': {'user': user_message_id, 'bot': bot_message_id}}).decode()}\n\n"
+            from ai_runtime.persistence.messages import persistence_result_payload
+            yield f"data: {orjson.dumps(persistence_result_payload(user_message_id, bot_message_id)).decode()}\n\n"
         else:
             from ai_runtime.persistence.messages import persistence_result_payload
             persisted = persistence_result_payload(user_message_id, bot_message_id)

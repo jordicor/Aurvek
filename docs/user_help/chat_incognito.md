@@ -17,7 +17,7 @@ keywords:
 required_role: public
 tool_visible: true
 approval_status: approved
-last_reviewed: 2026-09-07
+last_reviewed: 2026-12-09
 ---
 
 ## Short answer
@@ -45,10 +45,12 @@ Incognito chats stay out of your chat history and are removed when you close the
 - After saving, switching chats or closing the browser tab keeps the conversation in your history as usual.
 - Incognito chats do not appear in your conversation list or sidebar.
 - While incognito, you cannot move the chat into a folder, branch it, or assign it to WhatsApp, Telegram, or telephone calls.
-- If your browser closes unexpectedly, any leftover incognito data is automatically cleaned up the next time you open the chat.
+- After an unexpected browser close, leftover incognito data is cleaned up next time you open chat.
 - Incognito chats do not read your cross-chat memories.
+- For persistent quick questions kept out of the chat list, use **Scratchpad**.
 
 ## Related
 
+- chat_scratchpad
 - chat_branching
 - chat_folders

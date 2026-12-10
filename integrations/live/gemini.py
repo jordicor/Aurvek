@@ -6,12 +6,20 @@ import asyncio
 import audioop
 import base64
 import inspect
+import time
 from uuid import uuid4
 
 from google import genai
 from google.genai import types
 
+from integrations.embed.models import EmbedError
 from integrations.telephony.gemini_live_billing import parse_usage, require_supported_model
+from .errors import LiveContinuityError
+
+
+CONNECTION_SECONDS = 9 * 60
+RENEWAL_TIMEOUT_SECONDS = 30
+CLOSE_DRAIN_SECONDS = 3
 
 
 class GeminiLiveClient:
@@ -25,11 +33,13 @@ class GeminiLiveClient:
     input_perception = "audio_native"
 
     def __init__(self, *, api_key_provider, session_loader, model="gemini-3.8-live",
-                 pcmu=False, client_factory=genai.Client):
+                 pcmu=False, client_factory=genai.Client, preserve_full_context=False, resume_validator=None):
         require_supported_model(model)
         self.api_key_provider = api_key_provider
         self.session_loader = session_loader
+        self.resume_validator = resume_validator
         self.model, self.pcmu = model, pcmu
+        self.preserve_full_context = preserve_full_context
         self.client_factory = client_factory
         self.options = None
         self.session_id = uuid4().hex
@@ -51,6 +61,20 @@ class GeminiLiveClient:
         self._flushing = False
         self._flush_done = asyncio.Event()
         self._response_open = False
+        self._config = None
+        self._send_lock = asyncio.Lock()
+        self._media_ready = asyncio.Event()
+        self._media_ready.set()
+        self._checkpoint_changed = asyncio.Event()
+        self._renew_requested = asyncio.Event()
+        self._renewal_task = None
+        self._reconnecting = False
+        self._connection_started = 0.0
+        self._resume_handle = None
+        self._resume_version = self._resume_after_version = 0
+        self._resume_after_turn = 0
+        self._resume_handle_turn = -1
+        self._input_pending = False
 
     async def connect(self):
         configuration = await self.session_loader()
@@ -69,24 +93,34 @@ class GeminiLiveClient:
                 "or introduce another speaker when quoting text or reporting tool results."),
             max_output_tokens=2048,
             speech_config={"voice_config": {"prebuilt_voice_config": {"voice_name": voice}}},
-            context_window_compression={"trigger_tokens": 24000, "sliding_window": {"target_tokens": 12000}},
+            # SlidingWindow discards old turns, including an application-delivered
+            # preparation. Omit it for applications: native capacity rejection
+            # must remain explicit until fresh funded preparation is available.
+            context_window_compression=None if self.preserve_full_context else {
+                "trigger_tokens": 24000, "sliding_window": {"target_tokens": 12000}},
+            # Developer API supports handles, but not Enterprise's transparent
+            # client-message acknowledgments. Drain before using a fresh handle.
+            session_resumption=types.SessionResumptionConfig(),
             tools=[types.Tool(function_declarations=[types.FunctionDeclaration(
                 name="ask_aurvek", behavior="BLOCKING",
                 description="Ask the Aurvek backend to use tools, search memory or current information, or perform an action. Include the complete current request and relevant visual facts.",
                 parameters={"type": "OBJECT", "properties": {"request": {"type": "STRING"}}, "required": ["request"]},
             )])],
         )
+        self._config = config
         try:
             async with asyncio.timeout(20):
                 self._client = self.client_factory(api_key=key)
                 self._connection = self._client.aio.live.connect(model=self.model, config=config)
                 self._session = await self._connection.__aenter__()
+                self._connection_started = time.monotonic()
                 history = [types.Content(role="model" if item["role"] == "assistant" else "user",
                                          parts=[types.Part(text=part["text"]) for part in item["content"]])
                            for item in configuration.get("input", [])]
                 if history:
-                    await self._session.send_client_content(turns=history, turn_complete=False)
+                    await self._send("send_client_content", turns=history, turn_complete=False)
             self._receiver = asyncio.create_task(self._receive(), name="gemini-live-provider")
+            self._renewal_task = asyncio.create_task(self._renew_connections(), name="gemini-live-renewal")
             return self
         except asyncio.CancelledError:
             await self.close()
@@ -98,13 +132,17 @@ class GeminiLiveClient:
     def _emit(self, kind, **data):
         self._queue.put_nowait({"type": kind, **data})
 
+    @property
+    def media_paused(self):
+        return not self._media_ready.is_set()
+
     async def _receive(self):
         try:
             while not self._closing:
                 # The SDK receive iterator ends at turn_complete, not at socket close.
                 async for event in self._session.receive():
                     if event.go_away:
-                        raise RuntimeError("Gemini Live session limit reached; start a new session")
+                        self._renew_requested.set()
                     content = event.server_content
                     if content:
                         if content.model_turn or content.input_transcription or content.output_transcription:
@@ -130,7 +168,8 @@ class GeminiLiveClient:
                             if field and field.text:
                                 end = samples * 1000 // rate
                                 self._emit(f"session.{kind}_transcript.delta", delta=field.text,
-                                           start_ms=end, end_ms=end)
+                                           start_ms=end, end_ms=end,
+                                           timestamp_basis="capture_clock_not_asr_alignment")
                     if event.tool_call_cancellation:
                         for call_id in event.tool_call_cancellation.ids or []:
                             self._pending.pop(call_id, None)
@@ -153,17 +192,133 @@ class GeminiLiveClient:
                                    usage_id=f"{self.session_id}:{self._turn}")
                         self._usage = None
                         self._response_open = False
+                        self._input_pending = False
                         self._emit("session.turn.completed")
                         if self._flushing:
                             self.final_usage_confirmed = True
                             self._flush_done.set()
+                    update = event.session_resumption_update
+                    if update:
+                        self._resume_handle = update.new_handle if update.resumable else None
+                        self._resume_handle_turn = self._turn
+                        self._resume_version += 1
+                        self._checkpoint_changed.set()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             # Never expose SDK exception text, which can contain credentials.
-            self._error = RuntimeError("Gemini Live stream failed: " + type(exc).__name__)
+            self._error = LiveContinuityError("Gemini Live stream failed: " + type(exc).__name__)
         finally:
+            if not self._reconnecting:
+                self._closed.set()
+            self._checkpoint_changed.set()
+
+    def _can_resume(self):
+        return (self._resume_handle and self._resume_version > self._resume_after_version
+                and self._turn >= self._resume_after_turn
+                and self._resume_handle_turn >= self._resume_after_turn
+                and not self._response_open and not self._pending and self._usage is None
+                and self._error is None and not self._closed.is_set())
+
+    async def _renew_connections(self):
+        try:
+            while not self._closing and not self._flushing:
+                remaining = max(0, CONNECTION_SECONDS - (time.monotonic() - self._connection_started))
+                try:
+                    await asyncio.wait_for(self._renew_requested.wait(), remaining)
+                except TimeoutError:
+                    pass
+                self._renew_requested.clear()
+                await self.renew()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._error = exc if isinstance(exc, EmbedError) else LiveContinuityError(
+                "Gemini Live renewal failed: " + type(exc).__name__)
             self._closed.set()
+            if self._receiver and not self._receiver.done():
+                self._receiver.cancel()
+                await asyncio.gather(self._receiver, return_exceptions=True)
+
+    async def renew(self):
+        """Drain the old turn and resume a fresh handle; never replay media/tools.
+
+        New media waits locally while the old turn and any delegated work finish.
+        Tool results can still flow so a blocking function call cannot deadlock
+        the checkpoint. No older handle is used after resumable=false.
+        """
+        self._media_ready.clear()
+        self._emit("session.connection.renewing")
+        try:
+            async with asyncio.timeout(RENEWAL_TIMEOUT_SECONDS):
+                self._resume_after_version = self._resume_version
+                self._resume_after_turn = self._turn + int(bool(
+                    self._response_open or self._pending or self._usage))
+                self._resume_handle = None
+                await self._send("send_realtime_input", audio_stream_end=True)
+                while True:
+                    self._checkpoint_changed.clear()
+                    if self._error or self._closed.is_set():
+                        raise LiveContinuityError("Gemini Live checkpoint unavailable")
+                    if self._can_resume():
+                        async with self._send_lock:
+                            if self._can_resume():
+                                input_unconfirmed = self._input_pending
+                                await self._resume_connection()
+                                break
+                    await self._checkpoint_changed.wait()
+            self._input_pending = False
+            self._emit("session.connection.resumed", input_unconfirmed=input_unconfirmed)
+        finally:
+            self._media_ready.set()
+
+    async def _resume_connection(self):
+        handle = self._resume_handle
+        self._reconnecting = True
+        try:
+            self._receiver.cancel()
+            await asyncio.gather(self._receiver, return_exceptions=True)
+            await self._connection.__aexit__(None, None, None)
+            self._session = None
+            if self.resume_validator is not None:
+                # A handle retains the previously delivered private prefix.
+                # Revalidate it before reconnecting; never resend its text.
+                await self.resume_validator()
+            config = self._config.model_copy(update={"session_resumption":
+                types.SessionResumptionConfig(handle=handle)})
+            self._connection = self._client.aio.live.connect(model=self.model, config=config)
+            self._session = await self._connection.__aenter__()
+            self._resume_handle = None
+            self._connection_started = time.monotonic()
+            self._receiver = asyncio.create_task(self._receive(), name="gemini-live-provider")
+        finally:
+            self._reconnecting = False
+
+    async def _send(self, method, *, media=False, **values):
+        while True:
+            if media:
+                await self._media_ready.wait()
+            async with self._send_lock:
+                if media and not self._media_ready.is_set():
+                    continue  # Renewal acquired the boundary while we waited.
+                if (self._closing or self._error or self._closed.is_set() or self._session is None
+                        or media and self._flushing):
+                    raise LiveContinuityError("Gemini Live transport unavailable")
+                self._resume_handle = None
+                self._resume_handle_turn = -1
+                audio = values.get("audio")
+                # Digital zero samples carry no pending utterance. Camera-only
+                # input still invalidates the handle, but cannot require a new
+                # speech turn. Nonzero PCM is conservatively unconfirmed input.
+                if method == "send_tool_response" or (audio is not None and audioop.max(audio.data, 2) != 0):
+                    self._input_pending = True
+                try:
+                    await getattr(self._session, method)(**values)
+                except Exception as exc:
+                    self._error = LiveContinuityError("Gemini Live send unconfirmed: " + type(exc).__name__)
+                    self._closed.set()
+                    raise self._error from None
+                return
 
     async def events(self):
         while not self._closed.is_set() or not self._queue.empty():
@@ -189,18 +344,20 @@ class GeminiLiveClient:
             audio, self._input_state = audioop.ratecv(audioop.ulaw2lin(audio, 2), 2, 1, 8000, 16000, self._input_state)
         self._input_samples += len(audio) // 2
         self.usage_seconds = self._input_samples / 16000
-        await self._session.send_realtime_input(audio=types.Blob(data=audio, mime_type="audio/pcm;rate=16000"))
+        await self._send("send_realtime_input", media=True,
+                         audio=types.Blob(data=audio, mime_type="audio/pcm;rate=16000"))
 
     async def send_video(self, jpeg):
         if self.pcmu:
             raise ValueError("Telephone audio does not support camera frames")
-        await self._session.send_realtime_input(video=types.Blob(data=jpeg, mime_type="image/jpeg"))
+        await self._send("send_realtime_input", media=True,
+                         video=types.Blob(data=jpeg, mime_type="image/jpeg"))
 
     async def commentary(self, content, *, delegation_id=None):
         name = self._pending.pop(delegation_id, None)
         if name is None:
             return False  # An interrupted tool result must not restart speech.
-        await self._session.send_tool_response(function_responses=[types.FunctionResponse(
+        await self._send("send_tool_response", function_responses=[types.FunctionResponse(
             id=delegation_id, name=name, response={"result": content},
         )])
         return True
@@ -220,26 +377,32 @@ class GeminiLiveClient:
             if self._closing:
                 return
             try:
-                if self._session and self._receiver and not self._receiver.done():
-                    self._flushing = True
-                    await self._session.send_realtime_input(audio_stream_end=True)
+                self._flushing = True
+                if self._renewal_task and not self._renewal_task.done():
+                    self._renewal_task.cancel()
+                    await asyncio.gather(self._renewal_task, return_exceptions=True)
+                if (self._session and self._receiver and not self._receiver.done()
+                        and self._error is None and not self._closed.is_set()):
+                    await self._send("send_realtime_input", audio_stream_end=True)
                     try:
-                        await asyncio.wait_for(self._flush_done.wait(), 3)
+                        await asyncio.wait_for(self._flush_done.wait(), CLOSE_DRAIN_SECONDS)
                     except TimeoutError:
                         pass  # Leave an unconfirmed boundary reserved for reconciliation.
                     # Live has response usage, not a session.closed usage event.
                     # A drained automatic-VAD stream with no unfinished response
                     # can settle its reported turns, including a silent session.
-                    self.final_usage_confirmed = (self._error is None and not self._response_open
+                    self.final_usage_confirmed = (self._error is None and not self._input_pending and not self._response_open
                                                   and not self._pending and self._usage is None)
-                self._closing = True
-                if self._receiver and not self._receiver.done():
-                    self._receiver.cancel()
-                    await asyncio.gather(self._receiver, return_exceptions=True)
-                if self._connection and self._session:
-                    await self._connection.__aexit__(None, None, None)
             finally:
                 self._closing = True
-                if self._client:
-                    await self._client.aio.aclose()
-                self._closed.set()
+                self._media_ready.set()
+                try:
+                    if self._receiver and not self._receiver.done():
+                        self._receiver.cancel()
+                        await asyncio.gather(self._receiver, return_exceptions=True)
+                    if self._connection and self._session:
+                        await self._connection.__aexit__(None, None, None)
+                finally:
+                    if self._client:
+                        await self._client.aio.aclose()
+                    self._closed.set()

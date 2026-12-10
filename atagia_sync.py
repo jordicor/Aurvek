@@ -12,6 +12,7 @@ import aiosqlite
 
 import database
 from chat.services.privacy import ensure_conversation_privacy_schema
+from chat.services.scratchpad import scratchpad_column_exists
 
 logger = logging.getLogger(__name__)
 
@@ -199,8 +200,13 @@ async def get_atagia_sync_status() -> dict[str, Any]:
             (ATAGIA_PROVIDER,),
         )
         linked_row = await count_cursor.fetchone()
+        scratchpad_filter = (
+            "AND COALESCE(c.is_scratchpad, 0) = 0"
+            if await scratchpad_column_exists(conn)
+            else ""
+        )
         pending_cursor = await conn.execute(
-            """
+            f"""
             SELECT COUNT(*) AS pending_count
             FROM MESSAGES m
             JOIN CONVERSATIONS c ON c.id = m.conversation_id
@@ -209,6 +215,7 @@ async def get_atagia_sync_status() -> dict[str, Any]:
             WHERE l.message_id IS NULL
               AND m.type IN ('user', 'bot')
               AND COALESCE(c.hidden_from_history, 0) = 0
+              {scratchpad_filter}
               AND EXISTS (
                   SELECT 1 FROM USERS u
                   WHERE u.id = COALESCE(m.user_id, c.user_id)
@@ -484,8 +491,13 @@ async def _create_sync_run() -> int:
 
 async def _count_unlinked_messages() -> int:
     async with database.get_db_connection(readonly=True) as conn:
+        scratchpad_filter = (
+            "AND COALESCE(c.is_scratchpad, 0) = 0"
+            if await scratchpad_column_exists(conn)
+            else ""
+        )
         cursor = await conn.execute(
-            """
+            f"""
             SELECT COUNT(*) AS total
             FROM MESSAGES m
             JOIN CONVERSATIONS c ON c.id = m.conversation_id
@@ -494,6 +506,7 @@ async def _count_unlinked_messages() -> int:
             WHERE l.message_id IS NULL
               AND m.type IN ('user', 'bot')
               AND COALESCE(c.hidden_from_history, 0) = 0
+              {scratchpad_filter}
               AND EXISTS (
                   SELECT 1 FROM USERS u
                   WHERE u.id = COALESCE(m.user_id, c.user_id)
@@ -512,8 +525,13 @@ async def _fetch_unlinked_message_batch(
 ) -> list[aiosqlite.Row]:
     async with database.get_db_connection(readonly=True) as conn:
         conn.row_factory = aiosqlite.Row
+        scratchpad_filter = (
+            "AND COALESCE(c.is_scratchpad, 0) = 0"
+            if await scratchpad_column_exists(conn)
+            else ""
+        )
         cursor = await conn.execute(
-            """
+            f"""
             SELECT
                 m.id,
                 m.conversation_id,
@@ -530,6 +548,7 @@ async def _fetch_unlinked_message_batch(
               AND l.message_id IS NULL
               AND m.type IN ('user', 'bot')
               AND COALESCE(c.hidden_from_history, 0) = 0
+              {scratchpad_filter}
               AND EXISTS (
                   SELECT 1 FROM USERS u
                   WHERE u.id = COALESCE(m.user_id, c.user_id)

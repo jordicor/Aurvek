@@ -9,6 +9,7 @@ to bypass FastAPI's StaticFiles mount at /static which would otherwise
 intercept and look in the global data/static/ directory.
 """
 
+import asyncio
 import logging
 import re
 from http.cookies import SimpleCookie
@@ -438,21 +439,34 @@ class CustomDomainMiddleware(BaseHTTPMiddleware):
 
         from welcome_service import build_world
 
-        world = await build_world(entity_type, entity_id)
-        if not world:
-            return self._not_found_response(request)
-        static_root = (Path(world["path"]) / "welcome" / "static").resolve()
         try:
-            resolved = (static_root / resource_path).resolve(strict=True)
-            resolved.relative_to(static_root)
-        except (OSError, ValueError):
-            return self._not_found_response(request)
-        if not resolved.is_file():
-            return self._not_found_response(request)
+            async with _landing_save_lock(
+                entity_id if entity_type == "prompt" else 0,
+                pack_id=entity_id if entity_type == "pack" else None,
+                timeout_seconds=1,
+            ):
+                world = await build_world(entity_type, entity_id)
+                if not world:
+                    return self._not_found_response(request)
+                static_root = (Path(world["path"]) / "welcome" / "static").resolve()
+                try:
+                    resolved = (static_root / resource_path).resolve(strict=True)
+                    resolved.relative_to(static_root)
+                except (OSError, ValueError):
+                    return self._not_found_response(request)
+                if not resolved.is_file():
+                    return self._not_found_response(request)
 
-        suffix = resolved.suffix.lower()
-        media_type = _MEDIA_TYPES.get(suffix, "application/octet-stream")
-        return FileResponse(resolved, media_type=media_type)
+                suffix = resolved.suffix.lower()
+                media_type = _MEDIA_TYPES.get(suffix, "application/octet-stream")
+                if media_type in {"audio/mpeg", "video/mp4", "video/webm", "application/pdf"}:
+                    return FileResponse(resolved, media_type=media_type)
+                content = await asyncio.to_thread(resolved.read_bytes)
+                return Response(content=content, media_type=media_type)
+        except FileLockTimeout:
+            return creator_content_unavailable_response(get_translator(request), retry_after_seconds=5)
+        except OSError:
+            return self._not_found_response(request)
 
     def _not_found_response(self, request: Request) -> Response:
         from marketplace.landing.rendering import landing_404_response

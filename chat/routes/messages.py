@@ -50,6 +50,13 @@ from chat.services.message_requests import unavailable_model_response, validate_
 from chat.services.phone_history import load_phone_history_page
 from integrations.messaging_voice_notes.service import load_message_channel_provenance
 from chat.services.privacy import delete_message_rows, ensure_conversation_privacy_schema
+from chat.services.scratchpad import (
+    SCRATCHPAD_UNAVAILABLE_CODE,
+    ScratchpadError,
+    is_scratchpad_conversation,
+    validate_scratchpad_thread,
+)
+from integrations.embed.context import is_embed_request
 
 from chat.services.localization import chat_text, chat_error, chat_translator, localize_chat_response
 
@@ -103,6 +110,100 @@ async def _request_reasoning_capabilities(
             "reasoning": account_capabilities or {"behavior": "unknown"},
         }
     return capabilities
+
+
+async def build_message_payloads(
+    rows,
+    *,
+    request: Request,
+    current_user: User,
+    conversation_id: int,
+    owner_user_id: int,
+    can_admin_view: bool = False,
+    application=None,
+    phone_metadata: dict | None = None,
+) -> list[dict]:
+    """Render stored message rows into public chat payloads, keeping row order.
+
+    Shared by the paginated conversation history and the scratchpad thread
+    feed so attachments, generated media, provenance, and citations stay
+    identical. Rows must expose the columns selected by ``get_messages``.
+    """
+    render_rows = [
+        (
+            row,
+            strip_tagged_thinking_prefix(custom_unescape(row["message"]))
+            if row["type"] == "bot"
+            else custom_unescape(row["message"]),
+        )
+        for row in rows
+        if row["message_id"] is not None
+    ]
+    if not render_rows:
+        return []
+    message_ids = [int(row["message_id"]) for row, _message in render_rows]
+    attachment_records = await preload_attachment_records_for_messages(
+        [(row["message_id"], message) for row, message in render_rows],
+        user_id=current_user.id,
+        conversation_id=conversation_id,
+        allow_admin=can_admin_view,
+    )
+    generated_media_records = (
+        await preload_generated_media_for_messages(
+            [(row["message_id"], message) for row, message in render_rows],
+            user_id=current_user.id, conversation_id=conversation_id,
+        ) if application is not None else None
+    )
+    channel_provenance = await load_message_channel_provenance(message_ids)
+    elevenlabs_metadata = await load_elevenlabs_message_metadata(message_ids)
+    from integrations.applications.web_audio import load_original_recordings
+    async with get_db_connection(readonly=True) as conn:
+        original_recordings = await load_original_recordings(
+            conn, application, message_ids,
+            conversation_id=conversation_id, user_id=owner_user_id,
+        )
+
+    payloads = []
+    for row, unescaped_message in render_rows:
+        message_id = int(row["message_id"])
+        processed_message = await process_message(
+            unescaped_message,
+            request,
+            current_user,
+            media_owner_username=row["username"],
+            conversation_id=conversation_id,
+            message_id=row["message_id"],
+            attachment_records=attachment_records,
+            can_admin_view=can_admin_view,
+            application=application,
+            generated_media_records=generated_media_records,
+        )
+        msg_data = {
+            "id": row["message_id"],
+            "conversation_id": conversation_id,
+            "user_id": row["user_id"],
+            "username": row["username"],
+            "message": processed_message,
+            "type": row["type"],
+            "date": row["date_utc"],
+            "is_bookmarked": bool(row["is_bookmarked"]),
+            "llm_id": row["llm_id"],
+            "llm_machine": row["llm_machine"],
+            "llm_model": row["llm_model"],
+        }
+        if row["thread_id"] is not None:
+            msg_data["thread_id"] = row["thread_id"]
+        msg_data.update((phone_metadata or {}).get(message_id, {}))
+        msg_data.update(channel_provenance.get(message_id, {}))
+        msg_data.update(elevenlabs_metadata.get(message_id, {}))
+        msg_data.update(original_recordings.get(message_id, {}))
+        if row["citations_json"]:
+            try:
+                msg_data["citations"] = orjson.loads(row["citations_json"])
+            except (orjson.JSONDecodeError, Exception):
+                pass
+        payloads.append(msg_data)
+    return payloads
 
 
 @router.get("/api/conversations/{conversation_id}/messages")
@@ -166,7 +267,8 @@ async def get_messages(
                    COALESCE(p.is_paid, 0) AS is_paid,
                    COALESCE(c.is_incognito, 0) AS is_incognito,
                    COALESCE(c.hidden_from_history, 0) AS hidden_from_history,
-                   COALESCE(c.purge_on_close, 0) AS purge_on_close
+                   COALESCE(c.purge_on_close, 0) AS purge_on_close,
+                   COALESCE(c.is_scratchpad, 0) AS is_scratchpad
             FROM CONVERSATIONS c
             LEFT JOIN PROMPTS p ON c.role_id = p.id
             LEFT JOIN LLM l ON c.llm_id = l.id
@@ -183,7 +285,7 @@ async def get_messages(
                 SELECT m.id AS message_id, m.conversation_id, m.user_id, u.username,
                        m.message, m.type, strftime('%Y-%m-%d %H:%M:%S', m.date) as date_utc,
                        m.is_bookmarked, m.llm_id, l.machine AS llm_machine, l.model AS llm_model,
-                       m.citations_json
+                       m.citations_json, m.thread_id
                 FROM MESSAGES m
                 LEFT JOIN USERS u ON m.user_id = u.id
                 LEFT JOIN LLM l ON m.llm_id = l.id
@@ -199,7 +301,7 @@ async def get_messages(
                 SELECT m.id AS message_id, m.conversation_id, m.user_id, u.username,
                        m.message, m.type, strftime('%Y-%m-%d %H:%M:%S', m.date) as date_utc,
                        m.is_bookmarked, m.llm_id, l.machine AS llm_machine, l.model AS llm_model,
-                       m.citations_json
+                       m.citations_json, m.thread_id
                 FROM MESSAGES m
                 LEFT JOIN USERS u ON m.user_id = u.id
                 LEFT JOIN LLM l ON m.llm_id = l.id
@@ -214,11 +316,6 @@ async def get_messages(
         has_more = len(rows) > limit
         if has_more:
             rows = rows[:limit]
-
-        from integrations.applications.web_audio import load_original_recordings
-        original_recordings = await load_original_recordings(conn, application_scope,
-            [int(row["message_id"]) for row in rows],
-            conversation_id=conversation_id, user_id=conversation["user_id"])
 
         extensions_data = {}
         if conv_row and conv_row["extensions_enabled"]:
@@ -316,6 +413,7 @@ async def get_messages(
         "is_incognito": bool(conv_row["is_incognito"]),
         "hidden_from_history": bool(conv_row["hidden_from_history"]),
         "purge_on_close": bool(conv_row["purge_on_close"]),
+        "is_scratchpad": bool(conv_row["is_scratchpad"]),
         **extensions_data,
     }
     if application_scope is not None:
@@ -330,12 +428,6 @@ async def get_messages(
         allow_admin=is_user_admin,
     )
     phone_history_payload = phone_history.public_payload()
-    channel_provenance = await load_message_channel_provenance(
-        [int(row["message_id"]) for row in rows if row["message_id"] is not None]
-    )
-    elevenlabs_metadata = await load_elevenlabs_message_metadata(
-        [int(row["message_id"]) for row in rows if row["message_id"] is not None]
-    )
     has_phone_history = bool(
         phone_history_payload["calls"] or phone_history_payload["markers"]
     )
@@ -368,73 +460,16 @@ async def get_messages(
             response_content["phone_history"] = phone_history_payload
         return JSONResponse(content=response_content)
 
-    render_rows = [
-        (
-            row,
-            strip_tagged_thinking_prefix(custom_unescape(row["message"]))
-            if row["type"] == "bot"
-            else custom_unescape(row["message"]),
-        )
-        for row in rows
-        if row["message_id"] is not None
-    ]
-    attachment_records = await preload_attachment_records_for_messages(
-        [(row["message_id"], message) for row, message in render_rows],
-        user_id=current_user.id,
+    messages_list = await build_message_payloads(
+        list(reversed(rows)),
+        request=request,
+        current_user=current_user,
         conversation_id=conversation_id,
-        allow_admin=is_user_admin,
+        owner_user_id=conversation["user_id"],
+        can_admin_view=is_user_admin,
+        application=application_scope,
+        phone_metadata=phone_history.message_metadata,
     )
-    generated_media_records = (
-        await preload_generated_media_for_messages(
-            [(row["message_id"], message) for row, message in render_rows],
-            user_id=current_user.id, conversation_id=conversation_id,
-        ) if application_scope is not None else None
-    )
-
-    messages_list = []
-    for row, unescaped_message in render_rows:
-        if row["message_id"] is not None:
-            processed_message = await process_message(
-                unescaped_message,
-                request,
-                current_user,
-                media_owner_username=row["username"],
-                conversation_id=conversation_id,
-                message_id=row["message_id"],
-                attachment_records=attachment_records,
-                can_admin_view=is_user_admin,
-                application=application_scope,
-                generated_media_records=generated_media_records,
-            )
-            msg_data = {
-                "id": row["message_id"],
-                "conversation_id": conversation_id,
-                "user_id": row["user_id"],
-                "username": row["username"],
-                "message": processed_message,
-                "type": row["type"],
-                "date": row["date_utc"],
-                "is_bookmarked": bool(row["is_bookmarked"]),
-                "llm_id": row["llm_id"],
-                "llm_machine": row["llm_machine"],
-                "llm_model": row["llm_model"],
-            }
-            phone_metadata = phone_history.message_metadata.get(
-                int(row["message_id"])
-            )
-            if phone_metadata is not None:
-                msg_data.update(phone_metadata)
-            msg_data.update(channel_provenance.get(int(row["message_id"]), {}))
-            msg_data.update(elevenlabs_metadata.get(int(row["message_id"]), {}))
-            msg_data.update(original_recordings.get(int(row["message_id"]), {}))
-            if row["citations_json"]:
-                try:
-                    msg_data["citations"] = orjson.loads(row["citations_json"])
-                except (orjson.JSONDecodeError, Exception):
-                    pass
-            messages_list.append(msg_data)
-
-    messages_list.reverse()
     response_content = {
         "conversation_info": conversation_info,
         "messages": messages_list,
@@ -507,6 +542,7 @@ async def save_message(
     pdf_retry_token: Optional[str] = Form(None),
     attachment_refs: Optional[str] = Form(None),
     expected_llm_id: Optional[int] = Form(None),
+    thread_id: Optional[int] = Form(None),
 ):
     logger.info("enters in save_message (wrapper)")
     if current_user is None:
@@ -535,12 +571,58 @@ async def save_message(
             (conversation_id, current_user.id),
         )
         conversation_identity = await identity_cursor.fetchone()
+        if not conversation_identity or conversation_identity[0]:
+            return JSONResponse(
+                content={"success": False, "error_code": "conversation_locked", "message": chat_text(current_user, "conversation_locked")},
+                status_code=403,
+            )
 
-    if not conversation_identity or conversation_identity[0]:
-        return JSONResponse(
-            content={"success": False, "error_code": "conversation_locked", "message": chat_text(current_user, "conversation_locked")},
-            status_code=403,
-        )
+        is_scratchpad = await is_scratchpad_conversation(conn, conversation_id)
+        if is_scratchpad:
+            if (
+                application is not None
+                or is_embed_request(request)
+                or getattr(current_user, "embed_principal", None) is not None
+            ):
+                return JSONResponse(
+                    content={"success": False, "error_code": "access_denied", "message": chat_text(current_user, "access_denied")},
+                    status_code=403,
+                )
+            if multi_ai_models:
+                return JSONResponse(
+                    content={
+                        "success": False,
+                        "error_code": SCRATCHPAD_UNAVAILABLE_CODE,
+                        "message": chat_text(current_user, SCRATCHPAD_UNAVAILABLE_CODE),
+                    },
+                    status_code=400,
+                )
+            if thread_id is not None:
+                try:
+                    await validate_scratchpad_thread(
+                        conn,
+                        thread_id=thread_id,
+                        conversation_id=conversation_id,
+                        user_id=current_user.id,
+                    )
+                except ScratchpadError as exc:
+                    return JSONResponse(
+                        content={
+                            "success": False,
+                            "error_code": exc.code,
+                            "message": chat_error(current_user, exc.code),
+                        },
+                        status_code=exc.status_code,
+                    )
+        elif thread_id is not None:
+            return JSONResponse(
+                content={
+                    "success": False,
+                    "error_code": SCRATCHPAD_UNAVAILABLE_CODE,
+                    "message": chat_text(current_user, SCRATCHPAD_UNAVAILABLE_CODE),
+                },
+                status_code=400,
+            )
 
     guard_response = await validate_message_request(
         request=request,
@@ -827,6 +909,7 @@ async def save_message(
             attachment_refs=parsed_attachment_refs,
             expected_llm_id=expected_llm_id,
             channel_context=foreground_turn.context,
+            thread_id=thread_id,
         )
     if application is not None:
         # The canonical runtime admits app funding before taking its payer lease.

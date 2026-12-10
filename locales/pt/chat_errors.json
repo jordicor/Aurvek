@@ -1,4 +1,6 @@
 {
+  "execution_budget_exceeded": "O limite de gastos aprovado foi atingido. Reveja o orçamento antes de continuar.",
+  "managed_budget_exceeded": "O limite de gastos aprovado foi atingido. Reveja o orçamento antes de continuar.",
   "request_failed": "Não foi possível concluir o pedido. Tente novamente.",
   "invalid_request": "Pedido inválido. Verifique os dados introduzidos e tente novamente.",
   "unauthenticated": "Não tem sessão iniciada",
@@ -36,6 +38,9 @@
   "bookmark_access_denied": "Não tem autorização para marcar esta conversa",
   "application_branch_unavailable": "Não é possível criar uma ramificação desta conversa da aplicação.",
   "incognito_branch_unavailable": "Não é possível criar ramificações de conversas privadas",
+  "scratchpad_operation_unavailable": "Esta ação não está disponível no bloco de notas.",
+  "scratchpad_thread_not_found": "Tópico do bloco de notas não encontrado.",
+  "scratchpad_thread_extracted": "Este tópico foi movido para um chat próprio e não pode mais ser continuado aqui.",
   "subscription_branch_required": "Esta conversa utiliza um modelo da subscrição ChatGPT. Associe a sua subscrição ChatGPT para criar uma ramificação.",
   "branch_message_not_found": "Mensagem não encontrada nesta conversa",
   "branch_failed": "Não foi possível criar uma ramificação da conversa",

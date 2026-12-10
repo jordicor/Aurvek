@@ -105,6 +105,9 @@ class RedisManager:
             self._broker.add_middleware(dramatiq.middleware.AgeLimit(max_age=300000))  # 5 minutes
             self._broker.add_middleware(dramatiq.middleware.TimeLimit(time_limit=600000))  # 10 minutes
             self._broker.add_middleware(dramatiq.middleware.Retries(max_retries=0))  # No retries
+            # Async actors share the worker's supported persistent event loop;
+            # native async clients must not outlive an asyncio.run() per message.
+            self._broker.add_middleware(dramatiq.middleware.AsyncIO())
             dramatiq.set_broker(self._broker)
 
     def get_sync_client(self) -> aioredis.Redis:

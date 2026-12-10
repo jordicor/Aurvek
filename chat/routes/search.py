@@ -37,7 +37,10 @@ async def search_messages(
         items = items[:limit]
     translator = chat_translator(current_user)
     for item in items:
-        item["chat_name"] = item["chat_name"] or translator.t("chat.chat_id", id=item["conversation_id"])
+        if item.get("is_scratchpad"):
+            item["chat_name"] = translator.t("chat_ui.scratchpad.title")
+        else:
+            item["chat_name"] = item["chat_name"] or translator.t("chat.chat_id", id=item["conversation_id"])
 
     return JSONResponse(content={
         "query": q,

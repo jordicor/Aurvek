@@ -6,6 +6,7 @@ from database import get_db_connection
 from log_config import logger
 from models import User
 from chat.services.privacy import ensure_conversation_privacy_schema
+from chat.services.scratchpad import SCRATCHPAD_UNAVAILABLE_CODE, is_scratchpad_conversation
 from integrations.applications.listing import blocked_application_conversation_ids
 
 from chat.services.localization import chat_text, chat_error
@@ -32,6 +33,7 @@ async def get_chat_folders(current_user: User = Depends(get_current_user)):
                     LEFT JOIN CONVERSATIONS c
                       ON cf.id = c.folder_id
                      AND COALESCE(c.hidden_from_history, 0) = 0
+                     AND COALESCE(c.is_scratchpad, 0) = 0
                      {application_filter}
                     WHERE cf.user_id = ?
                     GROUP BY cf.id, cf.name, cf.color, cf.created_at, cf.updated_at
@@ -188,6 +190,14 @@ async def move_conversation_to_folder(
                 )
                 if not await cursor.fetchone():
                     return JSONResponse(content={"error": chat_text(current_user, "conversation_not_found")}, status_code=404)
+                if await is_scratchpad_conversation(conn, conversation_id):
+                    return JSONResponse(
+                        content={
+                            "error": chat_text(current_user, SCRATCHPAD_UNAVAILABLE_CODE),
+                            "error_code": SCRATCHPAD_UNAVAILABLE_CODE,
+                        },
+                        status_code=400,
+                    )
 
                 if folder_id is not None:
                     await cursor.execute(

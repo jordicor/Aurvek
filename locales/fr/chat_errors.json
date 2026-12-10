@@ -1,4 +1,6 @@
 {
+  "execution_budget_exceeded": "La limite de dépenses approuvée est atteinte. Vérifiez le budget avant de continuer.",
+  "managed_budget_exceeded": "La limite de dépenses approuvée est atteinte. Vérifiez le budget avant de continuer.",
   "request_failed": "La requête n’a pas pu être traitée. Veuillez réessayer.",
   "invalid_request": "Requête non valide. Vérifiez les informations saisies et réessayez.",
   "unauthenticated": "Vous n’êtes pas authentifié",
@@ -36,6 +38,9 @@
   "bookmark_access_denied": "Vous n’êtes pas autorisé à marquer cette conversation",
   "application_branch_unavailable": "Cette conversation d’application ne peut pas être dupliquée dans une branche.",
   "incognito_branch_unavailable": "Les conversations privées ne peuvent pas être dupliquées dans une branche",
+  "scratchpad_operation_unavailable": "Cette action n'est pas disponible dans le bloc-notes.",
+  "scratchpad_thread_not_found": "Fil du bloc-notes introuvable.",
+  "scratchpad_thread_extracted": "Ce fil a été déplacé dans sa propre conversation et ne peut plus être poursuivi ici.",
   "subscription_branch_required": "Cette conversation utilise un modèle de votre abonnement ChatGPT. Connectez votre abonnement ChatGPT pour la dupliquer dans une branche.",
   "branch_message_not_found": "Message introuvable dans cette conversation",
   "branch_failed": "Impossible de créer une branche à partir de la conversation",

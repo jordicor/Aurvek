@@ -1,4 +1,6 @@
 {
+  "execution_budget_exceeded": "承認済みの利用上限に達しました。続行する前に予算を確認してください。",
+  "managed_budget_exceeded": "承認済みの利用上限に達しました。続行する前に予算を確認してください。",
   "request_failed": "リクエストを完了できませんでした。もう一度お試しください。",
   "invalid_request": "リクエストが無効です。入力内容を確認して、もう一度お試しください。",
   "unauthenticated": "ログインしていません",
@@ -36,6 +38,9 @@
   "bookmark_access_denied": "この会話をブックマークする権限がありません",
   "application_branch_unavailable": "このアプリケーションの会話から分岐を作成できません。",
   "incognito_branch_unavailable": "シークレット会話からは分岐を作成できません",
+  "scratchpad_operation_unavailable": "この操作はスクラッチパッドでは利用できません。",
+  "scratchpad_thread_not_found": "スクラッチパッドのスレッドが見つかりません。",
+  "scratchpad_thread_extracted": "このスレッドは専用のチャットに移動されたため、ここでは続行できません。",
   "subscription_branch_required": "この会話はChatGPTサブスクリプションのモデルを使用しています。分岐を作成するにはChatGPTサブスクリプションを接続してください。",
   "branch_message_not_found": "この会話内にメッセージが見つかりません",
   "branch_failed": "会話の分岐を作成できませんでした",

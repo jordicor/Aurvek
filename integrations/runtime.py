@@ -4,6 +4,8 @@ from database import get_db_connection
 async def ensure_integration_schema() -> None:
     """Create lightweight integration tables that predate formal migrations."""
     async with get_db_connection() as conn:
+        from integrations.whatsapp.schema import ensure_schema
+        await ensure_schema(conn)
         await conn.execute(
             """
             CREATE TABLE IF NOT EXISTS WHATSAPP_PROCESSED_MESSAGES (

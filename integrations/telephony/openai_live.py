@@ -20,6 +20,10 @@ class OpenAILiveError(RuntimeError):
     pass
 
 
+class OpenAILiveStartupRejected(OpenAILiveError):
+    code = "live_startup_rejected"
+
+
 class OpenAILiveClient:
     """One provider session; the receiver survives the media consumer's close."""
 
@@ -32,6 +36,7 @@ class OpenAILiveClient:
         self.http_factory = http_factory or aiohttp.ClientSession
         self.options = None
         self.session_id: str | None = None
+        self.expires_at: int | None = None
         self.usage_seconds = 0.0
         self.final_usage_confirmed = False
         self.close_reason: str | None = None
@@ -65,8 +70,12 @@ class OpenAILiveClient:
                 message = await self._ws.receive()
             event = self._decode(message)
             if event.get("type") != "session.started":
-                raise OpenAILiveError("GPT-Live session startup rejected")
+                raise OpenAILiveStartupRejected("GPT-Live session startup rejected")
             self.session_id = str(event["session"]["id"])
+            expiry = event["session"].get("expires_at")
+            if expiry is not None and (type(expiry) is not int or expiry <= 0):
+                raise OpenAILiveError("Invalid GPT-Live session expiration")
+            self.expires_at = expiry
             self._receiver = asyncio.create_task(self._receive(), name="phone-live-provider")
             return self
         except BaseException:

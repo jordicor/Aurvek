@@ -1,4 +1,10 @@
 {
+  "action.sync_models": "自分のサブスクリプションのモデルを更新",
+  "action.manage_subscription": "自分のサブスクリプションを開く",
+  "help.model_sync": "サブスクリプションへのアクセスが有効な間、連携済みアカウントのモデルは1日1回更新されます。自分のアカウントは、ここまたはAPI認証情報で手動更新できます。",
+  "status.syncing": "モデルを更新中...",
+  "notice.models_synced": "サブスクリプションのモデルを更新しました。",
+  "error.models_sync_failed": "サブスクリプションのモデルを更新できませんでした。サブスクリプション設定からもう一度お試しください。",
   "action.close": "閉じる",
   "action.enable": "サブスクリプション認証を有効化",
   "action.save": "設定を保存",

@@ -1,4 +1,10 @@
 {
+  "action.sync_models": "Aggiorna i modelli del mio abbonamento",
+  "action.manage_subscription": "Apri il mio abbonamento",
+  "help.model_sync": "I modelli degli account collegati vengono aggiornati una volta al giorno quando l'accesso tramite abbonamento è attivo. Puoi aggiornare il tuo account qui o in Credenziali API.",
+  "status.syncing": "Aggiornamento dei modelli...",
+  "notice.models_synced": "Modelli dell'abbonamento aggiornati.",
+  "error.models_sync_failed": "Impossibile aggiornare i modelli dell'abbonamento. Riprova dalle impostazioni del tuo abbonamento.",
   "action.close": "Chiudi",
   "action.enable": "Abilita l’autenticazione dell’abbonamento",
   "action.save": "Salva configurazione",

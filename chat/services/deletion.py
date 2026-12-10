@@ -17,6 +17,7 @@ from chat.services.privacy import (
     purge_conversation_local_records,
 )
 from chat.services.stop_signals import stop_signals
+from chat.services.scratchpad import SCRATCHPAD_UNAVAILABLE_CODE, is_scratchpad_conversation
 
 
 async def memory_link_providers_for_conversation(conversation_id: int) -> set[str]:
@@ -222,6 +223,13 @@ async def delete_owned_conversation(current_user: User, conversation_id: int) ->
             user_id = result[0]
             if user_id != current_user.id:
                 return {"success": False, "error": "Access denied", "status_code": 403}
+            if await is_scratchpad_conversation(conn, conversation_id):
+                return {
+                    "success": False,
+                    "error": "Scratchpad cannot be deleted",
+                    "error_code": SCRATCHPAD_UNAVAILABLE_CODE,
+                    "status_code": 400,
+                }
 
             stop_signals[conversation_id] = True
             prompt_id = result[1]

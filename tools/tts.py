@@ -395,6 +395,8 @@ def get_tts_cache_digest(
     text: str,
     voice: CanonicalVoice | PreviewVoice,
     profile: TTSProfile,
+    *,
+    cache_scope: str,
 ) -> str:
     """Return the single cache identity shared by generation and lookup."""
     profile_identity = orjson.dumps(
@@ -409,7 +411,7 @@ def get_tts_cache_digest(
         option=orjson.OPT_SORT_KEYS,
     ).decode("utf-8")
     hash_input = "_".join(
-        (text, voice.provider, voice.voice_code, profile_identity)
+        (cache_scope, text, voice.provider, voice.voice_code, profile_identity)
     )
     return hashlib.sha256(hash_input.encode("utf-8")).hexdigest()
 
@@ -941,7 +943,7 @@ async def handle_tts_request(
             logger.warning("WS mode requested but format %s is not MP3, forcing HTTP", profile.output_format)
             ws_mode = False
 
-        hash_digest = get_tts_cache_digest(text, voice, profile)
+        hash_digest = get_tts_cache_digest(text, voice, profile, cache_scope=f"user:{current_user.id}")
         file_path, full_path_opus = get_file_path(hash_digest)
 
         logger.debug(f"full_path_opus: {full_path_opus}")
@@ -1000,6 +1002,7 @@ async def handle_tts_request(
                 logger.error(error_message)
                 return None, error_message
 
+        charged = None
         try:
             # Charge before generation — atomic transaction
             if not sample_voice_id:
@@ -1103,11 +1106,11 @@ async def handle_tts_request(
                         reason="provider_returned_no_audio",
                     )
                     billing_token = None
-                elif not sample_voice_id and billing_adapter is None:
+                elif charged is not None and not sample_voice_id and billing_adapter is None:
                     if not await refund_tts(
                         current_user.id,
                         characters_used,
-                        provider=voice.provider,
+                        provider=voice.provider, charge_id=charged,
                     ):
                         logger.critical("REFUND FAILED user_id=%s chars=%d -- manual review needed",
                                         current_user.id, characters_used)
@@ -1139,11 +1142,11 @@ async def handle_tts_request(
                     reason=f"tts_value_error:{type(ve).__name__}",
                 )
                 billing_token = None
-            elif not sample_voice_id and billing_adapter is None:
+            elif charged is not None and not sample_voice_id and billing_adapter is None:
                 if not await refund_tts(
                     current_user.id,
                     characters_used,
-                    provider=voice.provider,
+                    provider=voice.provider, charge_id=charged,
                 ):
                     logger.critical("REFUND FAILED user_id=%s chars=%d -- manual review needed",
                                     current_user.id, characters_used)
@@ -1158,11 +1161,11 @@ async def handle_tts_request(
                     reason=f"tts_generation_error:{type(e).__name__}",
                 )
                 billing_token = None
-            elif not sample_voice_id and billing_adapter is None:
+            elif charged is not None and not sample_voice_id and billing_adapter is None:
                 if not await refund_tts(
                     current_user.id,
                     characters_used,
-                    provider=voice.provider,
+                    provider=voice.provider, charge_id=charged,
                 ):
                     logger.critical("REFUND FAILED user_id=%s chars=%d -- manual review needed",
                                     current_user.id, characters_used)

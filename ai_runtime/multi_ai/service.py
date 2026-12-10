@@ -469,6 +469,17 @@ async def process_multi_ai_message(
             (conversation_id,),
         )
         conv_row = await cursor.fetchone()
+        from chat.services.scratchpad import SCRATCHPAD_UNAVAILABLE_CODE, is_scratchpad_conversation
+
+        if conv_row and await is_scratchpad_conversation(conn_ro, conversation_id):
+            yield f"data: {orjson.dumps({'error': 'Multi-AI is not available in the scratchpad.', 'error_code': SCRATCHPAD_UNAVAILABLE_CODE}).decode()}\n\n"
+            return
+        if (conv_row and conv_row[2] == current_user.id and conv_row[4]
+                and channel_context.application is None):
+            from prompts import can_user_access_prompt
+            if not await can_user_access_prompt(current_user, conv_row[4], cursor):
+                yield f"data: {orjson.dumps({'error_code': 'prompt_access_denied', 'error': 'Access denied to this prompt.'}).decode()}\n\n"
+                return
 
     if not conv_row:
         yield f"data: {orjson.dumps({'error_code': 'conversation_not_found', 'error': 'Conversation not found'}).decode()}\n\n"
@@ -900,7 +911,7 @@ async def process_multi_ai_message(
     # --- 4. Chat name generation (once) ---
     updated_chat_name = None
     if chat_name is None:
-        message_text = re.sub(r"<[^>]+>", "", user_message)[:25]
+        message_text = re.sub(r"<[^>]+>", "", user_message)[:120]
         updated_chat_name = message_text
         async with conversation_write_lock(conversation_id):
             async with get_db_connection() as conn_rw:

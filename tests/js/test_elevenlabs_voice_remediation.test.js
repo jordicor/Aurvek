@@ -118,6 +118,8 @@ async function exerciseRetry(firstResult) {
 }
 
 for (const [label, firstResult] of [
+    ['413 response', {ok: false, status: 413, async json() { throw new Error('HTML proxy response'); }}],
+    ['500 response', {ok: false, status: 500, async json() { return {error: 'Persistence failed'}; }}],
     [
         '425 response',
         {
@@ -140,6 +142,13 @@ for (const [label, firstResult] of [
         await exerciseRetry(firstResult);
     });
 }
+
+test('voice event normalization preserves long Unicode originals', () => {
+    const context = vm.createContext({});
+    vm.runInContext(extract(voiceSource, 'function normalizeVoiceEventText(', 'function normalizeVoiceEventId('), context);
+    const testimony = '\u00f1\u00e9\u4e2d complete spoken testimony. '.repeat(5000) + 'FINAL WORDS';
+    assert.equal(context.normalizeVoiceEventText({text: testimony}), testimony);
+});
 
 test('voice retry button and incognito UI use the existing call and privacy state', () => {
     assert.match(

@@ -5,10 +5,12 @@ import hashlib
 import json
 import sqlite3
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS APPLICATION_SETTINGS (
- app_id TEXT PRIMARY KEY REFERENCES EMBED_APPS(app_id), entry_assistant_id TEXT NOT NULL
-);
+SETTINGS_SCHEMA = """CREATE TABLE IF NOT EXISTS APPLICATION_SETTINGS (
+ app_id TEXT PRIMARY KEY REFERENCES EMBED_APPS(app_id), entry_assistant_id TEXT,
+ execution_policy_json TEXT
+);"""
+
+SCHEMA = SETTINGS_SCHEMA + """
 CREATE TABLE IF NOT EXISTS APPLICATION_ASSISTANTS (
  app_id TEXT NOT NULL REFERENCES EMBED_APPS(app_id), assistant_id TEXT NOT NULL,
  prompt_id INTEGER NOT NULL, config_json TEXT NOT NULL,
@@ -34,6 +36,7 @@ CREATE TABLE IF NOT EXISTS APPLICATION_CONVERSATIONS (
  app_id TEXT NOT NULL, context_id TEXT NOT NULL, subject TEXT NOT NULL,
  user_id INTEGER NOT NULL REFERENCES USERS(id) ON DELETE CASCADE,
  assistant_id TEXT NOT NULL, prompt_id INTEGER NOT NULL, created_at INTEGER NOT NULL,
+ prepared_context_json TEXT CHECK(prepared_context_json IS NULL OR json_valid(prepared_context_json)),
  FOREIGN KEY(app_id,context_id,subject)
  REFERENCES APPLICATION_PARTICIPANTS(app_id,context_id,subject),
  FOREIGN KEY(app_id,assistant_id) REFERENCES APPLICATION_ASSISTANTS(app_id,assistant_id)
@@ -54,12 +57,15 @@ CREATE TABLE IF NOT EXISTS APPLICATION_OPERATIONS (
 
 def default_statements(app):
     config = json.loads(app["config_json"])
+    if config.get("prompt_id") is None:
+        return [("INSERT OR IGNORE INTO APPLICATION_SETTINGS (app_id,entry_assistant_id) VALUES (?,NULL)",
+                 (app["app_id"],))]
     assistant = {"assistant_id": "default", "display_name": config["display_name"],
                  "prompt_id": config["prompt_id"], "capabilities": {"text": True}}
     return [
         ("INSERT OR IGNORE INTO APPLICATION_ASSISTANTS VALUES (?,?,?,?)",
          (app["app_id"], "default", config["prompt_id"], json.dumps(assistant))),
-        ("INSERT OR IGNORE INTO APPLICATION_SETTINGS VALUES (?,?)", (app["app_id"], "default")),
+        ("INSERT OR IGNORE INTO APPLICATION_SETTINGS (app_id,entry_assistant_id) VALUES (?,?)", (app["app_id"], "default")),
     ]
 
 
@@ -95,6 +101,7 @@ def legacy_statements(row):
          VALUES (?,?,?,?,1,?,NULL)""",
          (row["app_id"], context_id, row["subject"], row["external_project_id"], '{"text":true}')),
         ("""INSERT OR IGNORE INTO APPLICATION_CONVERSATIONS
+         (conversation_id,app_id,context_id,subject,user_id,assistant_id,prompt_id,created_at)
          SELECT ?,p.app_id,p.context_id,p.subject,?,'default',?,?
          FROM APPLICATION_PARTICIPANTS p JOIN CONVERSATIONS c ON c.id=?
          WHERE p.app_id=? AND p.subject=? AND p.context_ref=?
@@ -105,9 +112,33 @@ def legacy_statements(row):
     ]
 
 
+def settings_upgrade_statements(columns):
+    """Preserve existing entry aliases while admitting a real app without chat."""
+    if not columns:
+        return []
+    if columns["entry_assistant_id"][3]:
+        policy = "execution_policy_json" if "execution_policy_json" in columns else "NULL"
+        return [
+            SETTINGS_SCHEMA.replace("APPLICATION_SETTINGS", "APPLICATION_SETTINGS_HEADLESS"),
+            "INSERT INTO APPLICATION_SETTINGS_HEADLESS (app_id,entry_assistant_id,execution_policy_json) "
+            f"SELECT app_id,entry_assistant_id,{policy} FROM APPLICATION_SETTINGS",
+            "DROP TABLE APPLICATION_SETTINGS",
+            "ALTER TABLE APPLICATION_SETTINGS_HEADLESS RENAME TO APPLICATION_SETTINGS",
+        ]
+    if "execution_policy_json" not in columns:
+        return ["ALTER TABLE APPLICATION_SETTINGS ADD COLUMN execution_policy_json TEXT"]
+    return []
+
+
 def migrate_connection(connection):
     """Synchronous migration entry point; caller owns commit/rollback."""
     connection.executescript(SCHEMA)
+    conversation_columns = {row[1] for row in connection.execute("PRAGMA table_info(APPLICATION_CONVERSATIONS)")}
+    for sql in conversation_upgrade_statements(conversation_columns):
+        connection.execute(sql)
+    columns = {row[1]: row for row in connection.execute("PRAGMA table_info(APPLICATION_SETTINGS)")}
+    for sql in settings_upgrade_statements(columns):
+        connection.execute(sql)
     connection.row_factory = sqlite3.Row
     for table in ("EMBED_TICKETS", "EMBED_FRAMES"):
         columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
@@ -140,3 +171,10 @@ def column_statements(table, columns):
     additions = {"binding_kind": "TEXT NOT NULL DEFAULT 'embed'", "context_id": "TEXT"}
     return [f"ALTER TABLE {table} ADD COLUMN {name} {definition}"
             for name, definition in additions.items() if name not in columns]
+
+
+def conversation_upgrade_statements(columns):
+    if "prepared_context_json" not in columns:
+        return ["ALTER TABLE APPLICATION_CONVERSATIONS ADD COLUMN prepared_context_json TEXT "
+                "CHECK(prepared_context_json IS NULL OR json_valid(prepared_context_json))"]
+    return []

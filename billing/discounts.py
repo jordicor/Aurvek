@@ -2,6 +2,9 @@ import math
 from dataclasses import dataclass
 from datetime import date, datetime
 
+from decimal import Decimal
+
+from billing.amounts import usd_to_cents
 from database import get_db_connection
 from log_config import logger
 
@@ -26,9 +29,17 @@ MAX_WALLET_GRANT = 500.0
 class DiscountResult:
     code: str
     discount_value: float
-    original_amount: float
-    final_amount: float
+    original_amount_cents: int
+    final_amount_cents: int
     scope: str = DISCOUNT_SCOPE_MARKETPLACE
+
+    @property
+    def original_amount(self) -> float:
+        return self.original_amount_cents / 100
+
+    @property
+    def final_amount(self) -> float:
+        return self.final_amount_cents / 100
 
 
 @dataclass(frozen=True)
@@ -92,35 +103,28 @@ async def validate_discount_code(
     conn=None,
 ) -> DiscountResult:
     discount_code = (code or "").strip()
-    if not discount_code:
-        return DiscountResult("", 0.0, float(amount), float(amount), scope)
-
-    if conn is None:
+    if discount_code and conn is None:
         async with get_db_connection(readonly=True) as owned_conn:
-            return await validate_discount_code(
-                discount_code,
-                amount,
-                scope=scope,
-                conn=owned_conn,
-            )
+            return await validate_discount_code(discount_code, amount, scope=scope, conn=owned_conn)
 
-    discount = await _load_active_discount(conn, discount_code, scope=scope)
+    discount_value = 0.0
+    if discount_code:
+        discount = await _load_active_discount(conn, discount_code, scope=scope)
+        discount_value = float(discount["discount_value"])
+        if not math.isfinite(discount_value) or not 0 <= discount_value <= 100:
+            raise DiscountError("Invalid discount value", code="invalid_value")
 
-    discount_value = float(discount["discount_value"])
-    if not math.isfinite(discount_value) or discount_value < 0 or discount_value > 100:
-        raise DiscountError("Invalid discount value", code="invalid_value")
+    try:
+        original_cents = usd_to_cents(amount)
+        final_price = (Decimal(original_cents) / 100) * (1 - Decimal(str(discount_value)) / 100)
+        final_cents = usd_to_cents(final_price)
+    except ValueError as exc:
+        raise DiscountError("Invalid original amount", code="invalid_amount") from exc
 
-    original_amount = float(amount)
-    if not math.isfinite(original_amount) or original_amount < 0:
-        raise DiscountError("Invalid original amount", code="invalid_amount")
-    final_amount = max(0, original_amount * (1 - discount_value / 100))
-    return DiscountResult(
-        discount_code,
-        discount_value,
-        original_amount,
-        final_amount,
-        scope,
-    )
+    # A partial discount on a positive price still requires payment.
+    if original_cents and discount_value < 100:
+        final_cents = max(1, final_cents)
+    return DiscountResult(discount_code, discount_value, original_cents, final_cents, scope)
 
 
 async def validate_wallet_credit_code(
@@ -188,7 +192,7 @@ async def decrement_discount_usage(
 async def claim_discount_usage_for_checkout(code: str, amount: float) -> DiscountResult:
     discount_code = (code or "").strip()
     if not discount_code:
-        return DiscountResult("", 0.0, float(amount), float(amount))
+        return await validate_discount_code("", amount)
 
     async with get_db_connection() as conn:
         try:

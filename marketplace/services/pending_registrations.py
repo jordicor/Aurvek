@@ -1,3 +1,4 @@
+import hashlib
 from datetime import datetime
 from typing import Optional
 
@@ -9,7 +10,6 @@ from log_config import logger
 async def create_pending_registration(
     email: str,
     username: str,
-    password_hash: bytes,
     token: str,
     target_role: str,
     prompt_id: Optional[int],
@@ -31,10 +31,10 @@ async def create_pending_registration(
             await conn.execute(
                 """
                 INSERT INTO PENDING_REGISTRATIONS
-                (email, username, password_hash, token, target_role, prompt_id, pack_id, expires_at, ui_language)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (email, username, token_hash, target_role, prompt_id, pack_id, expires_at, ui_language)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (email, username, password_hash, token, target_role, prompt_id, pack_id, expires_at, language),
+                (email, username, hashlib.sha256(token.encode()).hexdigest(), target_role, prompt_id, pack_id, expires_at, language),
             )
             await conn.commit()
             return True
@@ -49,11 +49,11 @@ async def get_pending_registration(token: str) -> Optional[dict]:
         async with get_db_connection(readonly=True) as conn:
             cursor = await conn.execute(
                 """
-                SELECT id, email, username, password_hash, target_role, prompt_id, expires_at, pack_id, ui_language
+                SELECT id, email, username, target_role, prompt_id, expires_at, pack_id, ui_language
                 FROM PENDING_REGISTRATIONS
-                WHERE token = ?
+                WHERE token_hash = ?
                 """,
-                (token,),
+                (hashlib.sha256(token.encode()).hexdigest(),),
             )
             result = await cursor.fetchone()
 
@@ -64,12 +64,11 @@ async def get_pending_registration(token: str) -> Optional[dict]:
             "id": result[0],
             "email": result[1],
             "username": result[2],
-            "password_hash": result[3],
-            "target_role": result[4],
-            "prompt_id": result[5],
-            "expires_at": datetime.fromisoformat(result[6]) if isinstance(result[6], str) else result[6],
-            "pack_id": result[7],
-            "ui_language": normalize_language(result[8]) or "en",
+            "target_role": result[3],
+            "prompt_id": result[4],
+            "expires_at": datetime.fromisoformat(result[5]) if isinstance(result[5], str) else result[5],
+            "pack_id": result[6],
+            "ui_language": normalize_language(result[7]) or "en",
         }
     except Exception as e:
         logger.error(f"Error getting pending registration: {e}")
@@ -81,8 +80,8 @@ async def delete_pending_registration(token: str) -> bool:
     try:
         async with get_db_connection() as conn:
             await conn.execute(
-                "DELETE FROM PENDING_REGISTRATIONS WHERE token = ?",
-                (token,),
+                "DELETE FROM PENDING_REGISTRATIONS WHERE token_hash = ?",
+                (hashlib.sha256(token.encode()).hexdigest(),),
             )
             await conn.commit()
             return True
@@ -111,7 +110,7 @@ async def get_user_by_email_record(email: str) -> Optional[dict]:
     try:
         async with get_db_connection(readonly=True) as conn:
             cursor = await conn.execute(
-                "SELECT id, username, ui_language FROM USERS WHERE email = ?",
+                "SELECT id, username, ui_language FROM USERS WHERE lower(email) = lower(?) AND email_verified_at IS NOT NULL",
                 (email,),
             )
             result = await cursor.fetchone()

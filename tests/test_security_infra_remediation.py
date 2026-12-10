@@ -86,11 +86,11 @@ def test_nginx_authenticated_prompt_avatar_accepts_sanitized_names(filename):
     location_line = next(
         line.strip()
         for line in config.splitlines()
-        if line.lstrip().startswith("location ~ ^/users/")
+        if line.lstrip().startswith('location ~ "^/users/')
         and "/prompts/" in line
         and "/static/img/" in line
     )
-    pattern = location_line.removeprefix("location ~ ").removesuffix(" {")
+    pattern = location_line.removeprefix("location ~ ").removesuffix(" {").strip('"')
 
     base = "/users/abc/defg/userhash/prompts/000/0063_nova_orion/static/img/"
     assert re.fullmatch(pattern, base + "63_nova-orion_32.webp")
@@ -104,21 +104,21 @@ def test_nginx_authenticated_audio_and_pdf_cover_legacy_names(filename):
     location_line = next(
         line.strip()
         for line in config.splitlines()
-        if line.lstrip().startswith("location ~ ^/users/")
+        if line.lstrip().startswith('location ~ "^/users/')
         and "/files/" in line
         and "mp3/" in line
         and "pdf/" in line
     )
-    pattern = location_line.removeprefix("location ~ ").removesuffix(" {")
+    pattern = location_line.removeprefix("location ~ ").removesuffix(" {").strip('"')
 
     base = "/users/abc/defg/userhash/files/123/2026/"
-    assert re.fullmatch(pattern, base + "mp3/audio-versión_final.mp3")
-    assert re.fullmatch(pattern, base + "pdf/informe-médico_(final).pdf")
+    assert re.fullmatch(pattern, base + "mp3/audio-versiÃ³n_final.mp3")
+    assert re.fullmatch(pattern, base + "pdf/informe-mÃ©dico_(final).pdf")
     assert re.fullmatch(
         pattern,
-        base + "pdf/uploads/sha256_informe-médico_(final).pdf",
+        base + "pdf/uploads/sha256_informe-mÃ©dico_(final).pdf",
     )
-    assert not re.fullmatch(pattern, base + "mp3/audio-versión_final.pdf")
+    assert not re.fullmatch(pattern, base + "mp3/audio-versiÃ³n_final.pdf")
     assert not re.fullmatch(pattern, base + "pdf/uploads/nested/report.pdf")
 
 
@@ -131,7 +131,7 @@ def test_nginx_default_server_cannot_bypass_user_tree_deny():
     assert "listen 443 ssl default_server;" in custom
     deny_position = custom.index("location ^~ /users/")
     generic_proxy_position = custom.index("location / {")
-    first_legacy_user_regex = custom.index("location ~ ^/users/")
+    first_legacy_user_regex = custom.index('location ~ "^/users/')
     assert deny_position < generic_proxy_position
     assert deny_position < first_legacy_user_regex
     assert re.search(
@@ -182,12 +182,83 @@ def test_public_mark_conversion_endpoint_is_removed():
     assert "mark_analytics_conversion" not in source
 
 
-def test_category_counts_only_joined_visible_prompts():
-    source = (ROOT / "marketplace" / "routes" / "discovery.py").read_text(
-        encoding="utf-8"
-    )
-    assert "COUNT(p.id) as prompt_count" in source
-    assert "COUNT(pc.prompt_id) as prompt_count" not in source
+@pytest.mark.asyncio
+async def test_category_counts_only_joined_visible_prompts(tmp_path, monkeypatch):
+    from contextlib import asynccontextmanager
+    import sqlite3
+    from types import SimpleNamespace
+
+    import aiosqlite
+    from marketplace.routes import discovery
+
+    db_path = tmp_path / "discovery_categories.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE CATEGORIES (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                icon TEXT,
+                is_age_restricted INTEGER DEFAULT 0,
+                display_order INTEGER DEFAULT 0
+            );
+            CREATE TABLE PROMPTS (
+                id INTEGER PRIMARY KEY,
+                public INTEGER DEFAULT 0,
+                is_unlisted INTEGER DEFAULT 0
+            );
+            CREATE TABLE PROMPT_CATEGORIES (
+                prompt_id INTEGER NOT NULL,
+                category_id INTEGER NOT NULL
+            );
+            INSERT INTO CATEGORIES VALUES
+                (1, 'Visible Mix', 'fa-star', 0, 1),
+                (2, 'Hidden Only', 'fa-lock', 0, 2),
+                (3, 'Empty Category', 'fa-circle', 0, 3),
+                (4, 'Second Visible', 'fa-bolt', 1, 4);
+            INSERT INTO PROMPTS VALUES
+                (10, 1, 0),
+                (11, 0, 0),
+                (12, 1, 1),
+                (13, 1, 0),
+                (14, 1, 0);
+            INSERT INTO PROMPT_CATEGORIES VALUES
+                (10, 1),
+                (11, 1),
+                (12, 1),
+                (999, 1),
+                (11, 2),
+                (12, 2),
+                (13, 4),
+                (14, 4);
+            """
+        )
+
+    @asynccontextmanager
+    async def connect(readonly=False):
+        async with aiosqlite.connect(db_path) as conn:
+            yield conn
+
+    monkeypatch.setattr(discovery, "get_db_connection", connect)
+    monkeypatch.setattr(discovery, "require_discovery_enabled", lambda: None)
+
+    categories = await discovery.explore_categories(current_user=SimpleNamespace(id=1))
+    assert categories == [
+        {
+            "id": 1,
+            "name": "Visible Mix",
+            "icon": "fa-star",
+            "is_age_restricted": False,
+            "count": 1,
+        },
+        {
+            "id": 4,
+            "name": "Second Visible",
+            "icon": "fa-bolt",
+            "is_age_restricted": True,
+            "count": 2,
+        },
+    ]
 
 
 def test_session_reputation_uses_shared_cookie_name(monkeypatch):
@@ -242,7 +313,7 @@ def test_rate_limiter_and_admin_audit_share_proxy_ip_helper():
             (b"x-real-ip", b"192.0.2.7"),
         ]
     )
-    assert get_client_ip(request) == "203.0.113.9"
+    assert get_client_ip(request) == "192.0.2.7"
 
 
 def test_tts_key_refresh_is_lazy_and_error_logs_are_redacted(monkeypatch):

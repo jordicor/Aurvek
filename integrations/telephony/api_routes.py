@@ -408,6 +408,12 @@ async def _conversation_gate(
             detail="Phone access is unavailable in incognito conversations",
             error_code="conversation_incognito",
         )
+    if state.get("is_scratchpad"):
+        raise _PhoneAPIError(
+            status_code=403,
+            detail="Phone access is unavailable in the scratchpad",
+            error_code="conversation_scratchpad",
+        )
     if mutate and state["locked"]:
         raise _PhoneAPIError(
             status_code=403,

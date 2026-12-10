@@ -157,6 +157,10 @@
         <div class="stat-card info">
             <div class="label"><i class="fas fa-wallet me-1"></i>{{ t('marketplace_earnings.earnings.available') }}</div>
             <div class="amount" id="pendingEarnings">{{ format_currency(0) }}</div>
+            <p class="small mt-2 mb-1">{{ t('marketplace_earnings.hold_policy') }}</p>
+            <div class="small" id="pendingTotal"></div>
+            <div class="small" id="earningsDebt" hidden></div>
+            <div class="small" id="earningsReview" hidden></div>
             <div class="mt-2">
                 <button class="btn btn-light btn-sm" id="withdrawBtn" onclick="requestPayout()" disabled>
                     <i class="fas fa-money-bill-wave me-1"></i> {{ t('marketplace_earnings.request_withdrawal') }}
@@ -340,7 +344,7 @@
         `;
 
         try {
-            const response = await fetch('/api/connect/onboard', {
+            const response = await secureFetch('/api/connect/onboard', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' }
             });
@@ -390,10 +394,16 @@
             // Update stats
             document.getElementById('totalEarned').textContent = formatCurrency(data.total_earned);
             document.getElementById('thisMonth').textContent = formatCurrency(data.this_month);
-            document.getElementById('pendingEarnings').textContent = formatCurrency(data.pending_earnings);
+            document.getElementById('pendingEarnings').textContent = formatCurrency(data.available_earnings);
+            document.getElementById('pendingTotal').textContent = AurvekI18n.t('marketplace_earnings.pending_total', {amount: formatCurrency(data.pending_earnings)});
+            for (const [id, key, amount] of [['earningsDebt', 'offset_debt', data.debt], ['earningsReview', 'review_balance', data.review_earnings]]) {
+                const line = document.getElementById(id);
+                line.hidden = amount <= 0;
+                line.textContent = AurvekI18n.t('marketplace_earnings.' + key, {amount: formatCurrency(amount)});
+            }
 
             // Store for button logic
-            pendingEarningsAmount = data.pending_earnings || 0;
+            pendingEarningsAmount = data.available_earnings;
 
             // Update withdrawal button
             updateWithdrawButton();
@@ -474,7 +484,7 @@
                 withdrawBtn.innerHTML = '<i class="fas fa-spinner fa-spin me-1"></i> ' + escapeHtml(AurvekI18n.t('marketplace_earnings.processing')) + '';
 
                 try {
-                    const response = await fetch('/api/creator/request-payout', {
+                    const response = await secureFetch('/api/creator/request-payout', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' }
                     });

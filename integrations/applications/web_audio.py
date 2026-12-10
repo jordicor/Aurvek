@@ -160,7 +160,7 @@ async def load_original_recordings(connection, scope, message_ids, *, conversati
         return {}
     placeholders = ",".join("?" for _ in message_ids)
     cursor = await connection.execute(
-        f"""SELECT a.public_id,a.message_id,b.mime_detected,m.type FROM FILE_ATTACHMENTS a
+        f"""SELECT a.public_id,a.message_id,a.original_filename,b.mime_detected,m.type,m.message FROM FILE_ATTACHMENTS a
         JOIN FILE_BLOBS b ON b.id=a.blob_id JOIN MESSAGES m ON m.id=a.message_id
         WHERE a.conversation_id=? AND a.user_id=? AND m.conversation_id=a.conversation_id
           AND a.attachment_type='audio' AND a.status='active' AND b.status='ready'
@@ -171,8 +171,22 @@ async def load_original_recordings(connection, scope, message_ids, *, conversati
             + urlencode({"attachment_ref": row["public_id"]}) if scope is not None
             else attachment_content_url(row["public_id"])),
         "original_audio_mime": row["mime_detected"],
+        **({"original_audio_is_capture": True, "original_audio_label": row["original_filename"]}
+           if _is_live_capture(row["message"]) else {}),
     } for row in await cursor.fetchall()
         if scope is None or scope.capabilities.get("stt" if row["type"] == "user" else "tts")}
+
+
+def _is_live_capture(message):
+    # Native and embedded history use the existing scoped original-audio
+    # player, labelled as an independent capture span, never an aligned turn.
+    try:
+        blocks = json.loads(message)
+    except (TypeError, ValueError):
+        return False
+    return bool(isinstance(blocks, list) and blocks and isinstance(blocks[0], dict)
+                and isinstance(blocks[0].get("audio_file"), dict)
+                and blocks[0]["audio_file"].get("live_capture"))
 
 
 @router.get("/api/conversations/{conversation_id}/voice/audio")

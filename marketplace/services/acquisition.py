@@ -56,6 +56,15 @@ async def apply_landing_config_to_user(
             scaled_balance = creator_share
         if scaled_balance > 0:
             initial_balance_cost = scaled_balance
+            from billing.earnings_ledger import credit_funding
+            if creator_share is not None:
+                if not billing_acquisition_ref:
+                    raise ValueError("Purchase credit requires its payment reference")
+                await credit_funding(conn, user_id, scaled_balance, billing_acquisition_ref)
+            else:
+                import secrets
+                await credit_funding(conn, user_id, scaled_balance,
+                                     "platform-landing:" + secrets.token_hex(16), review_required=True)
             updates.append("balance = balance + ?")
             params.append(scaled_balance)
 

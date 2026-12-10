@@ -126,6 +126,14 @@ async def get_elevenlabs_config(
             content={"error": "Voice calls are not available in incognito chats"},
             status_code=403,
         )
+    if conversation.get("is_scratchpad"):
+        return JSONResponse(
+            content={
+                "error": "Voice calls are not available in the scratchpad",
+                "error_code": "scratchpad_operation_unavailable",
+            },
+            status_code=403,
+        )
 
     active_pause = await get_active_pause(current_user.id)
     if active_pause:
@@ -201,6 +209,14 @@ async def start_elevenlabs_session(
     if conversation.get("is_incognito"):
         return JSONResponse(
             content={"error": "Voice calls are not available in incognito chats"},
+            status_code=403,
+        )
+    if conversation.get("is_scratchpad"):
+        return JSONResponse(
+            content={
+                "error": "Voice calls are not available in the scratchpad",
+                "error_code": "scratchpad_operation_unavailable",
+            },
             status_code=403,
         )
 
@@ -450,12 +466,9 @@ async def complete_elevenlabs_session(
         return _binding_error_response("voice_session_binding_mismatch")
     except Exception as exc:
         logger.exception("[ElevenLabs] Failed to persist transcript for conversation %s", conversation_id)
-        await _mark_session_failed(
-            conversation_id,
-            session_id,
-            conversation["user_id"],
-        )
-        raise HTTPException(status_code=500, detail="Failed to store ElevenLabs transcript") from exc
+        # A failed local save is not a failed provider session. Keep the binding
+        # active so recovery cannot be displaced by a newly registered call.
+        raise HTTPException(status_code=503, detail="Failed to store ElevenLabs transcript; retry this session") from exc
 
     if saved == 0 and not already_saved:
         return JSONResponse(

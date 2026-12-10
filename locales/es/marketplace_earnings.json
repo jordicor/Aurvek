@@ -132,5 +132,9 @@
   "payout_review": "Un intento de transferencia anterior necesita una revisión manual antes de poder solicitar otra transferencia.",
   "payout_minimum": "La retirada mínima es de {minimum}. Tienes {pending} pendientes.",
   "tier.vip": "VIP",
-  "tier.premium": "Prémium"
+  "tier.premium": "Prémium",
+  "hold_policy": "Los nuevos ingresos están disponibles a los 30 días. Los contracargos se descuentan antes de la retirada.",
+  "pending_total": "Total pendiente: {amount}",
+  "offset_debt": "Saldo por compensar: {amount}",
+  "review_balance": "Pendiente de conciliación: {amount}"
 }

@@ -356,8 +356,9 @@ function handleSendButtonClick(event) {
     });
 }
 
-function addLoadingIndicator(messageText = '') {
+function addLoadingIndicator(messageText = '', targetParent = null) {
     var chatWindow = document.getElementById('chat-window');
+    var parent = targetParent || chatWindow;
     var loadingIndicator = document.createElement('div');
     loadingIndicator.classList.add('loading-indicator', 'temporary-message');
     loadingIndicator.innerHTML = `
@@ -376,18 +377,16 @@ function addLoadingIndicator(messageText = '') {
         loadingIndicator.appendChild(textEl);
     }
 
-    chatWindow.appendChild(loadingIndicator);
+    parent.appendChild(loadingIndicator);
 
-    // Ensure loading indicator is completely visible
-    loadingIndicator.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    // Ensure loading indicator is completely visible without yanking in-place thread replies
+    loadingIndicator.scrollIntoView({ behavior: 'smooth', block: targetParent ? 'nearest' : 'end' });
 }
 
 function removeLoadingIndicator() {
     var chatWindow = document.getElementById('chat-window');
-    var loadingIndicator = chatWindow.querySelector('.loading-indicator');
-    if (loadingIndicator) {
-        chatWindow.removeChild(loadingIndicator);
-    }
+    if (!chatWindow) return;
+    chatWindow.querySelectorAll('.loading-indicator').forEach((el) => el.remove());
 }
 
 function showInsufficientBalancePopup() {

@@ -132,5 +132,9 @@
   "payout_review": "A previous payout attempt needs manual review before another payout can be requested.",
   "payout_minimum": "Minimum withdrawal is {minimum}. You have {pending} pending.",
   "tier.vip": "VIP",
-  "tier.premium": "Premium"
+  "tier.premium": "Premium",
+  "hold_policy": "New earnings become available after 30 days. Chargebacks are deducted before withdrawal.",
+  "pending_total": "Pending total: {amount}",
+  "offset_debt": "Balance to offset: {amount}",
+  "review_balance": "Awaiting reconciliation: {amount}"
 }

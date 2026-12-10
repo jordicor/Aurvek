@@ -8,6 +8,7 @@ sanitization, snippet XSS protection, and async execution.
 import html
 import re
 
+from chat.services.scratchpad import scratchpad_column_exists
 from integrations.applications.listing import blocked_application_conversation_ids
 
 
@@ -55,7 +56,8 @@ SELECT
   m.type,
   strftime('%Y-%m-%d %H:%M:%S', m.date) AS date,
   snippet(MESSAGES_FTS, 0, '<mark>', '</mark>', ' ... ', 18) AS snippet_html_raw,
-  bm25(MESSAGES_FTS) AS rank
+  bm25(MESSAGES_FTS) AS rank,
+  {scratchpad_select}
 FROM MESSAGES_FTS f
 JOIN MESSAGES m ON m.id = f.rowid
 JOIN CONVERSATIONS c ON c.id = m.conversation_id
@@ -112,7 +114,16 @@ async def execute_search(
             params[name] = blocked_id
         application_filter = f"AND c.id NOT IN ({','.join(placeholders)})"
 
-    sql = SEARCH_SQL.format(application_filter=application_filter, conv_filter=conv_filter)
+    scratchpad_select = (
+        "COALESCE(c.is_scratchpad, 0) AS is_scratchpad"
+        if await scratchpad_column_exists(conn)
+        else "0 AS is_scratchpad"
+    )
+    sql = SEARCH_SQL.format(
+        scratchpad_select=scratchpad_select,
+        application_filter=application_filter,
+        conv_filter=conv_filter,
+    )
     cursor = await conn.execute(sql, params)
     rows = await cursor.fetchall()
 
@@ -126,6 +137,7 @@ async def execute_search(
                 "type": row[3],
                 "date": row[4],
                 "snippet_html": sanitize_snippet(row[5]),
+                "is_scratchpad": bool(row[7]),
             }
         )
 

@@ -1,4 +1,5 @@
 {
+  "application_context_in_app": "Elige el contexto en la aplicación y vuelve aquí para continuar.",
   "phone_unknown": "Este número de teléfono no está registrado en la plataforma.",
   "insufficient_balance": "Saldo insuficiente. Recarga tu cuenta.",
   "conversation_unavailable": "Esta conversación no está disponible.",
@@ -44,6 +45,7 @@
   "phone_required": "No hay ningún número de teléfono en tu cuenta. Añádelo primero en la configuración.",
   "remove_devices": "Retira el acceso de dispositivos externos antes de asignar esta conversación a WhatsApp o Telegram.",
   "conversation_locked": "La conversación #{id} está bloqueada. Usa !new para iniciar una nueva.",
+  "conversation_scratchpad": "El cajón de sastre no se puede asignar a un canal externo.",
   "conversation_moved": "Se ha movido {platform} a la conversación #{id} «{name}».",
   "conversation_assigned": "Se ha asignado la conversación #{id} «{name}» a {platform}.",
   "conversation_switched": "Se ha cambiado a la conversación #{id} «{name}» en {platform}.",

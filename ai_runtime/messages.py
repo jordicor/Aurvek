@@ -94,11 +94,22 @@ from ai_runtime.channel_turns import (
     current_channel_turn,
 )
 from ai_runtime.persistence.messages import (
+    _current_scratchpad_turn,
+    ScratchpadTurnContext,
+    bind_scratchpad_turn,
+    current_scratchpad_turn,
     persistence_error_payload,
     persistence_result_payload,
     save_content_to_db,
     save_interrupted_channel_turn,
 )
+from chat.services.scratchpad import (
+    SCRATCHPAD_UNAVAILABLE_CODE,
+    ScratchpadError,
+    is_scratchpad_conversation,
+    validate_scratchpad_thread,
+)
+from integrations.embed.context import is_embed_request
 from ai_runtime.providers.claude import call_claude_api
 from ai_runtime.providers.gemini import call_gemini_api
 from ai_runtime.providers.kimi import call_kimi_api
@@ -110,6 +121,8 @@ from ai_runtime.providers.xai import call_xai_responses_api
 from ai_runtime.streaming import _stream_with_sse_keepalives
 from ai_runtime.tooling.catalog import tools_in_app
 from ai_runtime.tooling.execution import (
+    MAX_NATIVE_SEARCH_ROUNDS,
+    MAX_SCRATCHPAD_SEARCH_ROUNDS,
     REPEATED_TOOL_CALL_RESULT,
     TOOL_CALL_SERIALIZATION_BYTES_PER_OUTPUT_TOKEN,
     TOOL_RESULT_MAX_BYTES,
@@ -337,6 +350,7 @@ async def process_save_message(
     expected_llm_id: Optional[int] = None,
     runtime_llm_id: Optional[int] = None,
     channel_context: ChannelContext | None = None,
+    thread_id: Optional[int] = None,
 ):
     """
     Pure business logic function for processing and saving messages.
@@ -494,11 +508,11 @@ async def process_save_message(
 
     # Use read-only connection for SELECT queries
     async with get_db_connection(readonly=True) as conn_ro:
-        from integrations.applications.runtime import admit_application_turn
+        from integrations.applications.runtime import resolve_turn_admission
         from integrations.embed.models import EmbedError
 
         try:
-            channel_context = await admit_application_turn(
+            channel_context = await resolve_turn_admission(
                 conn_ro, conversation_id=conversation_id, user_id=current_user.id,
                 channel_context=channel_context,
                 has_attachments=bool(files or attachment_refs),
@@ -567,6 +581,19 @@ async def process_save_message(
             )
 
         conversation_incognito = bool(conversation_incognito)
+        conversation_scratchpad = await is_scratchpad_conversation(conn_ro, conversation_id)
+        if conversation_scratchpad:
+            role_cursor = await conn_ro.execute(
+                "SELECT role_id FROM CONVERSATIONS WHERE id = ?",
+                (conversation_id,),
+            )
+            role_row = await role_cursor.fetchone()
+            if role_row is None or role_row[0] is None:
+                # Never hijack a promptless scratchpad with USER_DETAILS.current_prompt_id.
+                effective_prompt_id = None
+                enable_moderation = 0
+                prompt_is_paid = 0
+                gransabio_enabled_col = 0
 
         if is_locked:
             logger.info(f"Ignored message to conversation ID {conversation_id}, Locked state: {is_locked}")
@@ -575,6 +602,65 @@ async def process_save_message(
         if not full_response and current_user.id != conversation_user_id:
             logger.info(f"You cannot save messages to another user's conversation. current_user.id: {current_user.id}, conversation_user_id: {conversation_user_id}")
             return JSONResponse(content={'success': False, 'message': 'You cannot save messages to another user\'s conversation.'}, status_code=403)
+
+        if thread_id is not None and not conversation_scratchpad:
+            return await _attachment_json_error_response(
+                {
+                    "success": False,
+                    "error_code": SCRATCHPAD_UNAVAILABLE_CODE,
+                    "message": ui_translator.t(f"chat_errors.{SCRATCHPAD_UNAVAILABLE_CODE}"),
+                },
+                status_code=400,
+            )
+
+        if conversation_scratchpad:
+            if (
+                channel_context.application is not None
+                or getattr(current_user, "embed_principal", None) is not None
+                or (request is not None and is_embed_request(request))
+            ):
+                return await _attachment_json_error_response(
+                    {
+                        "success": False,
+                        "error_code": "access_denied",
+                        "message": ui_translator.t("chat_errors.access_denied"),
+                    },
+                    status_code=403,
+                )
+            if thread_id is not None:
+                try:
+                    await validate_scratchpad_thread(
+                        conn_ro,
+                        thread_id=thread_id,
+                        conversation_id=conversation_id,
+                        user_id=current_user.id,
+                    )
+                except ScratchpadError as exc:
+                    return await _attachment_json_error_response(
+                        {
+                            "success": False,
+                            "error_code": exc.code,
+                            "message": ui_translator.t(f"chat_errors.{exc.code}"),
+                        },
+                        status_code=exc.status_code,
+                    )
+            if bool(gransabio_enabled_col) or machine == "GranSabio":
+                return await _attachment_json_error_response(
+                    {
+                        "success": False,
+                        "error_code": SCRATCHPAD_UNAVAILABLE_CODE,
+                        "message": ui_translator.t(f"chat_errors.{SCRATCHPAD_UNAVAILABLE_CODE}"),
+                    },
+                    status_code=400,
+                )
+
+        if effective_prompt_id and channel_context.application is None:
+            from prompts import can_user_access_prompt
+            if not await can_user_access_prompt(current_user, effective_prompt_id, await conn_ro.cursor()):
+                return await _attachment_json_error_response(
+                    {"success": False, "error_code": "prompt_access_denied", "message": "Access denied to this prompt."},
+                    status_code=403,
+                )
 
         # Browser sends are bound to the exact provider/model identity that was
         # visible when the user pressed Send. Recheck inside the consolidated
@@ -924,17 +1010,31 @@ async def process_save_message(
                 and pdf_retry_payload.get("allow_skip_context_pdfs")
             )
 
-        if not skip_context_pdfs_for_retry:
-            async with conn_ro.execute(
+        if not skip_context_pdfs_for_retry and (not conversation_scratchpad or thread_id is not None):
+            if conversation_scratchpad:
+                pdf_preflight_sql = '''
+                SELECT message
+                FROM messages
+                WHERE conversation_id = ?
+                AND thread_id = ?
+                AND message LIKE '%"document_url"%'
+                ORDER BY id ASC, date ASC
                 '''
+                pdf_preflight_params = (conversation_id, int(thread_id))
+            else:
+                pdf_preflight_sql = '''
                 SELECT message
                 FROM messages
                 WHERE conversation_id = ?
                 AND date >= ?
                 AND message LIKE '%"document_url"%'
                 ORDER BY id ASC, date ASC
-                ''',
-                (conversation_id, start_date)
+                '''
+                pdf_preflight_params = (conversation_id, start_date)
+
+            async with conn_ro.execute(
+                pdf_preflight_sql,
+                pdf_preflight_params,
             ) as cursor:
                 context_pdf_rows = await cursor.fetchall()
 
@@ -998,7 +1098,9 @@ async def process_save_message(
 
         # GranSabio early detection
         gransabio_enabled_early = (
-            bool(gransabio_enabled_col) and not channel_context.bypass_gransabio
+            bool(gransabio_enabled_col)
+            and not channel_context.bypass_gransabio
+            and not conversation_scratchpad
         )
 
         # Reset stop_signals for non-GranSabio (deferred until after DB query).
@@ -1043,12 +1145,18 @@ async def process_save_message(
                 if files:
                     pdf_redirect_will_happen = any(f['content_type'] == 'application/pdf' for f in files)
                 # Check conversation history for existing PDFs
-                if not pdf_redirect_will_happen:
+                if not pdf_redirect_will_happen and (not conversation_scratchpad or thread_id is not None):
                     async with get_db_connection(readonly=True) as conn_pdf:
-                        cursor_pdf = await conn_pdf.execute(
-                            "SELECT 1 FROM messages WHERE conversation_id = ? AND date >= ? AND message LIKE '%\"document_url\"%' LIMIT 1",
-                            (conversation_id, start_date)
-                        )
+                        if conversation_scratchpad:
+                            cursor_pdf = await conn_pdf.execute(
+                                "SELECT 1 FROM messages WHERE conversation_id = ? AND thread_id = ? AND message LIKE '%\"document_url\"%' LIMIT 1",
+                                (conversation_id, int(thread_id)),
+                            )
+                        else:
+                            cursor_pdf = await conn_pdf.execute(
+                                "SELECT 1 FROM messages WHERE conversation_id = ? AND date >= ? AND message LIKE '%\"document_url\"%' LIMIT 1",
+                                (conversation_id, start_date),
+                            )
                         pdf_redirect_will_happen = (await cursor_pdf.fetchone()) is not None
 
             # Determine if this call will use BYOK (user's own API key)
@@ -1195,49 +1303,76 @@ async def process_save_message(
             byok=bool(is_byok),
         )
 
-        warmup_state = {
-            "llm_id": conversation_llm_id,
-            "effective_prompt_id": effective_prompt_id,
-            "active_extension_id": active_extension_id,
-            "last_message_id": last_message_id or 0,
-            "is_incognito": conversation_incognito,
-        }
-        warmup_key = _build_warmup_cache_key_from_state(
-            warmup_state,
-            current_user.id,
-            conversation_id,
-            mode="single",
-        )
-        warmup_snapshot = get_warmup_snapshot(warmup_key)
-        context_messages_dicts = _copy_warmup_context_messages(warmup_snapshot)
-        warmup_hit = context_messages_dicts is not None
-        if context_messages_dicts is not None:
-            mark_warmup_consumed()
-            logger.debug(
-                "[process_save_message] Reused warm-up context for conversation_id=%s",
-                conversation_id,
-            )
-        else:
-            async with conn_ro.execute(
-                '''
-                SELECT id, message, type
-                FROM messages
-                WHERE conversation_id = ?
-                AND date >= ?
-                ORDER BY id ASC, date ASC
-                ''', (conversation_id, start_date)
-            ) as cursor:
-                context_messages = await cursor.fetchall()
+        if conversation_scratchpad:
+            warmup_hit = False
+            if thread_id is None:
+                context_messages_dicts = []
+            else:
+                async with conn_ro.execute(
+                    '''
+                    SELECT id, message, type
+                    FROM messages
+                    WHERE conversation_id = ?
+                    AND thread_id = ?
+                    ORDER BY id ASC, date ASC
+                    ''',
+                    (conversation_id, int(thread_id)),
+                ) as cursor:
+                    context_messages = await cursor.fetchall()
 
-            context_messages_dicts = [
-                {
-                    "id": int(msg[0]),
-                    "message": parse_stored_message(custom_unescape(msg[1])),
-                    "type": msg[2],
-                }
-                for msg in context_messages
-            ]
-            context_messages_dicts = flatten_multi_ai_context(context_messages_dicts)
+                context_messages_dicts = [
+                    {
+                        "id": int(msg[0]),
+                        "message": parse_stored_message(custom_unescape(msg[1])),
+                        "type": msg[2],
+                    }
+                    for msg in context_messages
+                ]
+                context_messages_dicts = flatten_multi_ai_context(context_messages_dicts)
+        else:
+            warmup_state = {
+                "llm_id": conversation_llm_id,
+                "effective_prompt_id": effective_prompt_id,
+                "active_extension_id": active_extension_id,
+                "last_message_id": last_message_id or 0,
+                "is_incognito": conversation_incognito,
+            }
+            warmup_key = _build_warmup_cache_key_from_state(
+                warmup_state,
+                current_user.id,
+                conversation_id,
+                mode="single",
+            )
+            warmup_snapshot = get_warmup_snapshot(warmup_key)
+            context_messages_dicts = _copy_warmup_context_messages(warmup_snapshot)
+            warmup_hit = context_messages_dicts is not None
+            if context_messages_dicts is not None:
+                mark_warmup_consumed()
+                logger.debug(
+                    "[process_save_message] Reused warm-up context for conversation_id=%s",
+                    conversation_id,
+                )
+            else:
+                async with conn_ro.execute(
+                    '''
+                    SELECT id, message, type
+                    FROM messages
+                    WHERE conversation_id = ?
+                    AND date >= ?
+                    ORDER BY id ASC, date ASC
+                    ''', (conversation_id, start_date)
+                ) as cursor:
+                    context_messages = await cursor.fetchall()
+
+                context_messages_dicts = [
+                    {
+                        "id": int(msg[0]),
+                        "message": parse_stored_message(custom_unescape(msg[1])),
+                        "type": msg[2],
+                    }
+                    for msg in context_messages
+                ]
+                context_messages_dicts = flatten_multi_ai_context(context_messages_dicts)
         perf_trace.mark(
             "history_loaded",
             warmup_hit=warmup_hit,
@@ -1598,7 +1733,7 @@ async def process_save_message(
 
     updated_chat_name = None
 
-    if chat_name is None:
+    if chat_name is None and not conversation_scratchpad:
         try:
             # Try to load message_to_save as JSON
             message_list = orjson.loads(message_to_save)
@@ -1608,9 +1743,9 @@ async def process_save_message(
             # If not valid JSON, use message_to_save directly
             message_text = message_to_save
 
-        # Clean text from HTML tags and limit to 25 characters
+        # Keep a useful title while bounding its stored length.
         message_text = re.sub(r'<[^>]+>', '', message_text)
-        message_text = message_text[:25]
+        message_text = message_text[:120]
 
         updated_chat_name = message_text
 
@@ -1618,10 +1753,10 @@ async def process_save_message(
             for block in message_list_to_save:
                 btype = block.get('type', '')
                 if btype == 'text_file':
-                    updated_chat_name = block.get('text_file', {}).get('filename', '')[:25]
+                    updated_chat_name = block.get('text_file', {}).get('filename', '')[:120]
                     break
                 elif btype == 'document_url':
-                    updated_chat_name = block.get('document_url', {}).get('filename', '')[:25]
+                    updated_chat_name = block.get('document_url', {}).get('filename', '')[:120]
                     break
                 elif btype == 'image_url':
                     updated_chat_name = 'Image'
@@ -1745,7 +1880,7 @@ async def process_save_message(
 
             # Yield the rejection message
             yield f"data: {orjson.dumps({'content': rejection_message}).decode()}\n\n"
-            yield f"data: {orjson.dumps({'message_ids': {'user': user_message_id, 'bot': bot_message_id}}).decode()}\n\n"
+            yield f"data: {orjson.dumps(persistence_result_payload(user_message_id, bot_message_id)).decode()}\n\n"
         else:
             if channel_context.ingest_only:
                 try:
@@ -1799,11 +1934,12 @@ async def process_save_message(
                     billing_preflight_amount=billing_preflight_amount,
                     input_token_cost_per_million=input_token_cost,
                     output_token_cost_per_million=output_token_cost,
-                    allow_gransabio=not channel_context.bypass_gransabio,
+                    allow_gransabio=not channel_context.bypass_gransabio and not conversation_scratchpad,
                     internal_turn_context=channel_context.provenance.get(
                         "internal_turn_context"
                     ),
                     runtime_kind=runtime_kind,
+                    thread_id=thread_id,
                 )
                 async for chunk in _stream_with_sse_keepalives(response_stream):
                     yield chunk
@@ -1860,8 +1996,13 @@ async def process_save_message(
             if channel_handle is not None:
                 channel_handle.bind_owner_task()
             with bind_channel_turn(channel_context, channel_handle):
-                async for chunk in _stream_response_impl():
-                    yield chunk
+                with bind_scratchpad_turn(
+                    conversation_id=conversation_id,
+                    is_scratchpad=conversation_scratchpad,
+                    thread_id=thread_id,
+                ):
+                    async for chunk in _stream_response_impl():
+                        yield chunk
         finally:
             if channel_handle is not None:
                 await channel_handle.close_unfinished(
@@ -1964,6 +2105,7 @@ async def get_ai_response(
     allow_gransabio: bool = True,
     internal_turn_context: str | None = None,
     runtime_kind: str = "standard",
+    thread_id: int | None = None,
 ):
     if runtime_kind not in {"standard", "openai_realtime"}:
         raise ValueError("Unsupported AI runtime kind")
@@ -2003,6 +2145,8 @@ async def get_ai_response(
     ai_reserved_maximum = 0.0
     realtime_tool_pending = False
     tool_loop = None
+    scratchpad_turn_token = None
+    conversation_scratchpad = False
     logger.debug(f"User ID: {user_id}")
     context_messages = flatten_multi_ai_context(context_messages)
     context_messages = filter_invalid_context_messages(context_messages)
@@ -2066,8 +2210,20 @@ async def get_ai_response(
                      gransabio_enabled, gransabio_config_raw,
                      conversation_incognito) = result
                     conversation_incognito = bool(conversation_incognito)
+                    conversation_scratchpad = await is_scratchpad_conversation(conn_ro, conversation_id)
+                    if conversation_scratchpad and conversation_role_id is None:
+                        effective_role_id = None
+                    existing_turn = current_scratchpad_turn()
+                    if existing_turn is None or existing_turn.conversation_id != int(conversation_id):
+                        scratchpad_turn_token = _current_scratchpad_turn.set(
+                            ScratchpadTurnContext(
+                                conversation_id=int(conversation_id),
+                                is_scratchpad=conversation_scratchpad,
+                                requested_thread_id=int(thread_id) if thread_id is not None else None,
+                            )
+                        )
 
-                    if conversation_role_id is None and effective_role_id:
+                    if conversation_role_id is None and effective_role_id and not conversation_scratchpad:
                         # Update conversation role_id if needed
                         async with get_db_connection() as conn_rw:
                             async with conn_rw.cursor() as cursor_rw:
@@ -2146,7 +2302,7 @@ async def get_ai_response(
                     pre_watchdog_config = None
                     post_watchdog_config = None
 
-                    if effective_role_id:
+                    if effective_role_id and not conversation_scratchpad:
                         await cursor_ro.execute("SELECT watchdog_config FROM PROMPTS WHERE id = ?", (effective_role_id,))
                         wd_row = await cursor_ro.fetchone()
                         if wd_row and wd_row[0]:
@@ -2333,6 +2489,7 @@ async def get_ai_response(
                         message=message,
                         prompt_id=prompt_id,
                         incognito=conversation_incognito,
+                        skip_memory=conversation_scratchpad,
                     )
                     if perf_trace:
                         event = perf_trace.sse(
@@ -2357,6 +2514,11 @@ async def get_ai_response(
                             conn_ro, ApplicationService(get_embed_store()), user_id, conversation_id)
                         if handoff_note is not None:
                             context_messages = [*context_messages, handoff_note]
+                        if bound_input_turn.context.application.capabilities.get("tools"):
+                            from integrations.applications.http_tools import ApplicationHTTPToolService
+                            tool_history = await ApplicationHTTPToolService(
+                                ApplicationService(get_embed_store())).history_context(bound_input_turn.context.application)
+                            context_messages = [*context_messages, *tool_history]
                     full_prompt, context_messages = (
                         await prepare_trusted_input_context(
                             full_prompt,
@@ -2368,7 +2530,7 @@ async def get_ai_response(
                         memory_decision.provider,
                         enabled=(
                             memory_decision.provider != "none"
-                            and memory_decision.reason != "disabled_by_user"
+                            and memory_decision.reason not in ("disabled_by_user", "scratchpad_disabled")
                         ),
                     )
                     if should_surface_memory_health(memory_health):
@@ -2640,6 +2802,9 @@ async def get_ai_response(
                 # GranSabio routing - intercept before normal provider routing
                 # =============================================================
                 if gransabio_enabled and allow_gransabio:
+                    if conversation_scratchpad:
+                        yield f"data: {orjson.dumps({'error_code': SCRATCHPAD_UNAVAILABLE_CODE, 'error': 'GranSabio is not available in the scratchpad.'}).decode()}\n\n"
+                        return
                     from gransabio_service import generate_via_gransabio
                     from gransabio_config import get_gransabio_config
 
@@ -2763,6 +2928,31 @@ async def get_ai_response(
                     current_user.id, conversation_id, machine, model, web_search_mode,
                     application_tool_context, filtered_tools, tools)
 
+                is_external_channel = (
+                    bound_channel is not None
+                    and bound_channel.context.input_origin != "web.message"
+                )
+                allow_scratchpad_search = bool(
+                    conversation_scratchpad
+                    and application_tool_context is None
+                    and not is_external_channel
+                )
+                if conversation_scratchpad:
+                    # Scratchpad is non-deletable and thread-isolated: never lock it
+                    # permanently or read across all threads via dream_of_consciousness.
+                    filtered_tools = [
+                        t
+                        for t in filtered_tools
+                        if t.get("function", {}).get("name")
+                        not in {"zipItDrEvil", "dream_of_consciousness"}
+                    ]
+                if not allow_scratchpad_search:
+                    filtered_tools = [
+                        t
+                        for t in filtered_tools
+                        if t.get("function", {}).get("name") != "search_scratchpad_history"
+                    ]
+
                 if runtime_kind == "openai_realtime":
                     if machine != "GPT":
                         raise ValueError(
@@ -2818,6 +3008,26 @@ async def get_ai_response(
                     provider_tools = None  # Chat-only: no Aurvek tools through GPTSub
                 else:
                     raise ValueError(f"Unknown machine type: {machine}")
+
+                if (
+                    allow_scratchpad_search
+                    and provider_tools
+                    and any(
+                        t.get("function", {}).get("name") == "search_scratchpad_history"
+                        for t in filtered_tools
+                    )
+                ):
+                    scratchpad_guidance = (
+                        "SCRATCHPAD MODE:\n"
+                        "- This conversation is an isolated quick-question scratchpad; each new thread starts with no prior history.\n"
+                        "- Do NOT assume you lack context if the user refers to an earlier question or topic from this scratchpad: call `search_scratchpad_history` to check.\n"
+                        "- Do NOT call `search_scratchpad_history` for self-contained questions with no reference to earlier threads."
+                    )
+                    full_prompt = (
+                        f"{full_prompt}\n\n{scratchpad_guidance}"
+                        if full_prompt
+                        else scratchpad_guidance
+                    )
 
                 # Build kwargs for API call
                 kwargs = {
@@ -3213,10 +3423,29 @@ async def get_ai_response(
                             max_tool_rounds = await application_tool_rounds(application_tool_context)
                             if max_tool_rounds > 1:
                                 tool_loop = ToolLoop(max_tool_rounds)
+                    elif (tool_loop is None and runtime_kind == "standard"
+                          and (bound_channel is None
+                               or bound_channel.context.input_origin not in LIVE_VOICE_INPUT_ORIGINS)
+                          and (collected_tool_call['name'] == "query_perplexity"
+                               or (conversation_scratchpad
+                                   and collected_tool_call['name'] == "search_scratchpad_history"))):
+                        if collected_tool_call['name'] == "search_scratchpad_history":
+                            tool_loop = ToolLoop(MAX_SCRATCHPAD_SEARCH_ROUNDS)
+                        else:
+                            tool_loop = ToolLoop(MAX_NATIVE_SEARCH_ROUNDS)
+                        # Native chat continuations may research further; other
+                        # actions keep their existing single-call behavior.
+                        continuation_names = {"query_perplexity"}
+                        if allow_scratchpad_search:
+                            continuation_names.add("search_scratchpad_history")
+                        filtered_tools = [tool for tool in filtered_tools
+                            if tool.get("function", {}).get("name") in continuation_names]
+                        provider_tools = [tool for tool in provider_tools or []
+                            if (tool.get("name") or tool.get("function", {}).get("name")) in continuation_names]
                     function_name = collected_tool_call['name']
                     function_arguments = collected_tool_call['arguments']
                     application_tool_budget = None
-                    if application_tool_context is not None and function_name != "transfer_to_assistant":
+                    if (application_tool_context is not None or tool_loop is not None) and function_name != "transfer_to_assistant":
                         from ai_runtime.tooling.context_budget import prepare_application_tool_budget
                         # Later calls keep this reply's earlier call/result pairs intact.
                         application_tool_budget = await prepare_application_tool_budget(api_messages, collected_tool_call,
@@ -3305,8 +3534,9 @@ async def get_ai_response(
                         return None
 
                     async def _stream_lookup_follow_up():
-                        """Answer after a lookup or a repeated call. A chaining assistant may
-                        call another tool; otherwise only the bound Live session can close."""
+                        """Answer or continue a permitted tool/search chain after a lookup."""
+                        if stop_signals.get(conversation_id, False):
+                            return
                         chaining = tool_loop is not None and tool_loop.offers_tools()
                         closing_tools = []
                         if (not chaining and bound_channel is not None and live_tools_for_context(
@@ -3334,8 +3564,9 @@ async def get_ai_response(
                             second_kwargs.pop("tool_choice", None)
                         else:
                             closing_tools = []
-                            if machine == "Claude":
+                            if machine in ("Claude", "Gemini"):
                                 # Keep signed tool-use history valid without allowing another action.
+                                second_kwargs["tools"] = provider_tools
                                 second_kwargs["tool_choice"] = {"type": "none"}
                             else:
                                 second_kwargs.pop("tools", None)
@@ -3346,6 +3577,8 @@ async def get_ai_response(
                             yield 'data: {"error_code":"insufficient_balance","error":"Insufficient balance"}\n\n'
                             return
                         await _revalidate_application_provider_call()
+                        if stop_signals.get(conversation_id, False):
+                            return
 
                         next_tool = None
                         next_content = ""
@@ -3434,7 +3667,7 @@ async def get_ai_response(
                             _build_tool_response_messages(api_messages, collected_tool_call,
                                                           REPEATED_TOOL_CALL_RESULT, machine)
                         if pre_tool_content:
-                            yield f"data: {orjson.dumps({'content': '\n\n'}).decode()}\n\n"
+                            yield "data: " + orjson.dumps({'content': '\n\n'}).decode() + "\n\n"
                         async for chunk in _stream_lookup_follow_up():
                             yield _tool_round_chunk(chunk)
 
@@ -3554,7 +3787,7 @@ async def get_ai_response(
                             yield f"data: {orjson.dumps({'error': follow_up_error}).decode()}\n\n"
                             return
                         if pre_tool_content:
-                            yield f"data: {orjson.dumps({'content': '\n\n'}).decode()}\n\n"
+                            yield "data: " + orjson.dumps({'content': '\n\n'}).decode() + "\n\n"
                         async for chunk in _stream_lookup_follow_up():
                             yield _tool_round_chunk(chunk)
 
@@ -3660,9 +3893,16 @@ async def get_ai_response(
                 reply or None, 0, 0, 0, conversation_id, user_id, model, user_message=user_message,
                 prompt_id=prompt_id, llm_id=llm_id, pending_attachment_refs=pending_attachment_refs,
                 strip_device_action_blocks=strip_device_action_blocks, persistence_only=True)
-            persisted = ({"message_ids": {"user": user_message_id, "bot": bot_message_id}}
-                         if user_message_id or bot_message_id
-                         else persistence_result_payload(user_message_id, bot_message_id))
+            if user_message_id and bot_message_id:
+                persisted = persistence_result_payload(user_message_id, bot_message_id)
+            elif user_message_id or bot_message_id:
+                persisted = {"message_ids": {"user": user_message_id, "bot": bot_message_id}}
+                turn = current_scratchpad_turn()
+                if turn is not None and turn.resolved_thread is not None:
+                    persisted["thread_id"] = turn.resolved_thread["id"]
+                    persisted["thread"] = dict(turn.resolved_thread)
+            else:
+                persisted = persistence_result_payload(user_message_id, bot_message_id)
             yield f"data: {orjson.dumps(persisted).decode()}\n\n"
         # A transfer tool has no second provider call. Only after the source
         # transcript and every reservation are committed can its session move.
@@ -3675,3 +3915,8 @@ async def get_ai_response(
                     yield f"data: {orjson.dumps({'application_handoff': transferred}).decode()}\n\n"
             except EmbedError as exc:
                 yield f"data: {orjson.dumps({'application_handoff_failed': {'code': exc.code}}).decode()}\n\n"
+        if scratchpad_turn_token is not None:
+            try:
+                _current_scratchpad_turn.reset(scratchpad_turn_token)
+            except ValueError:
+                _current_scratchpad_turn.set(None)

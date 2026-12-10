@@ -1,4 +1,5 @@
 {
+  "application_context_in_app": "アプリでコンテキストを選択してから、ここに戻って続けてください。",
   "phone_unknown": "この電話番号はプラットフォームに登録されていません。",
   "insufficient_balance": "残高が不足しています。アカウントにチャージしてください。",
   "conversation_unavailable": "この会話は利用できません。",
@@ -44,6 +45,7 @@
   "phone_required": "アカウントに電話番号がありません。先にアカウント設定で追加してください。",
   "remove_devices": "この会話をWhatsAppまたはTelegramに割り当てる前に、外部デバイスのアクセスを解除してください。",
   "conversation_locked": "会話 #{id} はロックされています。!new で新しい会話を開始してください。",
+  "conversation_scratchpad": "スクラッチパッドは外部チャネルに割り当てられません。",
   "conversation_moved": "{platform}を会話 #{id}「{name}」に移動しました。",
   "conversation_assigned": "会話 #{id}「{name}」を{platform}に割り当てました。",
   "conversation_switched": "{platform}で会話 #{id}「{name}」に切り替えました。",

@@ -68,6 +68,7 @@ async def _load_requested_conversation_row(cursor, user_id: int, conversation_id
         LEFT JOIN prompts p ON c.role_id = p.id
         WHERE c.id = ? AND c.user_id = ?
           AND COALESCE(c.hidden_from_history, 0) = 0
+          AND COALESCE(c.is_scratchpad, 0) = 0
         """,
         (conversation_id, user_id),
     )
@@ -159,6 +160,7 @@ async def handle_get_request(request, user_id, current_user, conn, admin_view=Fa
                  FROM conversations
                  WHERE user_id = u.id
                    AND COALESCE(hidden_from_history, 0) = 0
+                   AND COALESCE(is_scratchpad, 0) = 0
                    {count_application_exclude}) AS conversation_count,
                 c.id AS conversation_id,
                 c.start_date AS start_date,
@@ -174,6 +176,7 @@ async def handle_get_request(request, user_id, current_user, conn, admin_view=Fa
             LEFT JOIN conversations c
               ON c.user_id = u.id
              AND COALESCE(c.hidden_from_history, 0) = 0
+             AND COALESCE(c.is_scratchpad, 0) = 0
              {application_exclude}
             LEFT JOIN (
                 SELECT ep.value
@@ -263,6 +266,7 @@ async def handle_get_request(request, user_id, current_user, conn, admin_view=Fa
             LEFT JOIN CONVERSATIONS c
               ON cf.id = c.folder_id
              AND COALESCE(c.hidden_from_history, 0) = 0
+             AND COALESCE(c.is_scratchpad, 0) = 0
              {application_exclude}
             WHERE cf.user_id = ?
             GROUP BY cf.id, cf.name, cf.color, cf.created_at, cf.updated_at
@@ -305,6 +309,7 @@ async def handle_get_request(request, user_id, current_user, conn, admin_view=Fa
                 LEFT JOIN prompts p ON c.role_id = p.id
                 WHERE c.id IN ({placeholders}) AND c.user_id = ?
                   AND COALESCE(c.hidden_from_history, 0) = 0
+                  AND COALESCE(c.is_scratchpad, 0) = 0
                   {application_exclude}
                 ORDER BY c.last_activity DESC, c.id DESC
                 """,
@@ -322,6 +327,7 @@ async def handle_get_request(request, user_id, current_user, conn, admin_view=Fa
             LEFT JOIN prompts p ON c.role_id = p.id
             WHERE c.user_id = ? AND (c.folder_id IS NULL OR c.folder_id = 0){initial_ext_exclude}
               AND COALESCE(c.hidden_from_history, 0) = 0
+              AND COALESCE(c.is_scratchpad, 0) = 0
               {application_exclude}
             ORDER BY c.last_activity DESC, c.id DESC
             LIMIT ?

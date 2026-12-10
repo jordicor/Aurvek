@@ -28,7 +28,7 @@ from .runtime import authorize_application_read
 router = APIRouter()
 MAX_UTTERANCE_SECONDS = 60
 MAX_AUDIO_BYTES = 16_000 * 2 * MAX_UTTERANCE_SECONDS + 256
-MAX_SESSION_SECONDS = 600
+MAX_IDLE_SECONDS = 600
 
 
 def decode_utterance(encoded: str) -> tuple[bytes, float]:
@@ -220,6 +220,11 @@ class BrowserVoiceSession:
         self.segment_id = None
         self.closed = False
         self.recording = None
+        self.idle_timeout = None
+
+    def _record_activity(self):
+        if self.idle_timeout is not None and not self.idle_timeout.expired():
+            self.idle_timeout.reschedule(asyncio.get_running_loop().time() + MAX_IDLE_SECONDS)
 
     async def send(self, event, **data):
         if not self.closed:
@@ -247,7 +252,9 @@ class BrowserVoiceSession:
     async def run(self):
         await self.send("ready", conversation_id=self.conversation_id)
         try:
-            async with asyncio.timeout(MAX_SESSION_SECONDS):
+            # Only admitted input or playback of this turn extends the
+            # monotonic deadline; ignored WebSocket traffic is not activity.
+            async with asyncio.timeout(MAX_IDLE_SECONDS) as self.idle_timeout:
                 while True:
                     raw = await self.websocket.receive_text()
                     if len(raw) > ((MAX_AUDIO_BYTES + 2) // 3) * 4 + 512:
@@ -259,7 +266,10 @@ class BrowserVoiceSession:
                     if event == "stop":
                         break
                     if event == "interrupt":
-                        self._interrupt()
+                        if (self.turn_task is not None and not self.turn_task.done()
+                                and not self.interrupted.is_set()):
+                            self._interrupt()
+                            self._record_activity()
                     elif event == "played":
                         played_ms = message.get("played_ms")
                         if (self.ack is not None and not self.ack.done()
@@ -267,6 +277,7 @@ class BrowserVoiceSession:
                                 and type(played_ms) in {int, float}
                                 and math.isfinite(played_ms) and 0 < played_ms <= 60_000):
                             self.ack.set_result(int(played_ms))
+                            self._record_activity()
                     elif event == "utterance":
                         if message.get("generation") != self.generation:
                             await self.send("ready", message="The assistant changed. Please repeat your message.")
@@ -335,6 +346,7 @@ class BrowserVoiceSession:
                 voice = await voice_configuration(connection, scope, model_id)
             async with contextlib.AsyncExitStack() as stack:
                 operation = await stack.enter_async_context(_voice_operation(scope, principal))
+                self._record_activity()
                 # Cleanup precedes releasing the source's admission and billing
                 # context, including when the microphone socket disappears.
                 stack.push_async_callback(finish_runtime)

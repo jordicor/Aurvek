@@ -1,4 +1,10 @@
 {
+  "action.sync_models": "Actualizar modelos de mi suscripción",
+  "action.manage_subscription": "Abrir mi suscripción",
+  "help.model_sync": "Los modelos de las cuentas vinculadas se actualizan una vez al día mientras el acceso por suscripción está activado. Puedes actualizar tu cuenta aquí o en Credenciales de API.",
+  "status.syncing": "Actualizando modelos...",
+  "notice.models_synced": "Modelos de la suscripción actualizados.",
+  "error.models_sync_failed": "No se pudieron actualizar los modelos de la suscripción. Reinténtalo desde los ajustes de tu suscripción.",
   "action.close": "Cerrar",
   "action.enable": "Activar autenticación de suscripción",
   "action.save": "Guardar configuración",

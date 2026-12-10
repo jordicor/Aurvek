@@ -16,6 +16,7 @@ from database import (
     is_lock_error,
 )
 from chat.services.conversations import create_conversation_core
+from chat.services.scratchpad import is_scratchpad_conversation, scratchpad_column_exists
 from log_config import logger
 
 
@@ -327,6 +328,13 @@ async def set_external_conversation(
                 "error": "conversation_locked",
                 "message": tr.t("channel_notices.conversation_locked", id=conv_id),
             }
+        if await is_scratchpad_conversation(conn, conv_id):
+            await conn.rollback()
+            return {
+                "success": False,
+                "error": "conversation_scratchpad",
+                "message": tr.t("channel_notices.conversation_scratchpad"),
+            }
 
         try:
             await cursor.execute(
@@ -442,13 +450,18 @@ async def get_chats_list(
     platforms = orjson.loads(ep_row[0]) if ep_row and ep_row[0] else {}
     wa_conv_id = (platforms.get("whatsapp") or {}).get("conversation_id")
     tg_conv_id = (platforms.get("telegram") or {}).get("conversation_id")
+    scratchpad_filter = (
+        " AND COALESCE(c.is_scratchpad, 0) = 0"
+        if await scratchpad_column_exists(cursor)
+        else ""
+    )
 
     await cursor.execute(
-        """
+        f"""
         SELECT c.id, c.chat_name, c.last_activity, c.locked,
                (SELECT COUNT(*) FROM MESSAGES m WHERE m.conversation_id = c.id) AS msg_count
         FROM CONVERSATIONS c
-        WHERE c.user_id = ?
+        WHERE c.user_id = ?{scratchpad_filter}
         ORDER BY c.last_activity DESC, c.id DESC
         LIMIT 15
         """,

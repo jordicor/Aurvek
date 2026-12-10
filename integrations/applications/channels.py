@@ -262,13 +262,14 @@ class ApplicationChannelService:
             route = await _one(connection, "SELECT * FROM APPLICATION_CHANNEL_ROUTES WHERE route_id=?", (route_id,))
             return await self._snapshot(connection, route, receiver)
 
-    async def resolve_inbound(self, envelope: VerifiedChannelEnvelope):
-        async with self.store.transaction() as connection:
+    async def resolve_inbound(self, envelope: VerifiedChannelEnvelope, *, connection=None, existing_only=False):
+        async with self.store.transaction(connection) as connection:
             receiver = await self._receiver(connection, envelope)
             if receiver is None:
                 return ChannelResolution("native")
-            await connection.execute("DELETE FROM APPLICATION_CHANNEL_CHALLENGES WHERE receiver_id=? AND expires_at<=?",
-                                     (receiver["receiver_id"], self.store.now()))
+            if not existing_only:
+                await connection.execute("DELETE FROM APPLICATION_CHANNEL_CHALLENGES WHERE receiver_id=? AND expires_at<=?",
+                                         (receiver["receiver_id"], self.store.now()))
             route = await _one(connection, """SELECT * FROM APPLICATION_CHANNEL_ROUTES
                 WHERE receiver_id=? AND provider_identity=? AND session_key=?""",
                 (receiver["receiver_id"], envelope.provider_identity, envelope.session_key))
@@ -282,6 +283,10 @@ class ApplicationChannelService:
                     if error.code == 'phone_proof_required':
                         return ChannelResolution('proof_required')
                     raise
+            if existing_only:
+                # Retain media under an existing route without opening a new
+                # conversation or selecting a person on receipt of an attachment.
+                return ChannelResolution("proof_required")
             links = await (await connection.execute("""SELECT link_id FROM APPLICATION_CHANNEL_LINKS
                 WHERE receiver_id=? AND provider_identity=? AND active=1""",
                 (receiver["receiver_id"], envelope.provider_identity))).fetchall()
@@ -405,13 +410,13 @@ class ApplicationChannelService:
             await connection.execute("UPDATE APPLICATION_CHANNEL_CHALLENGES SET attempts=attempts+1 WHERE challenge_id=?", (gate,))
         return True
 
-    async def consume_proof(self, envelope, code, *, challenge_id=None):
+    async def consume_proof(self, envelope, code, *, challenge_id=None, connection=None):
         """An invitation binds once; a personal PIN authenticates a new session."""
         if isinstance(code, str) and "." in code and challenge_id is None:
             challenge_id, code = code.split(".", 1)
         if not isinstance(code, str) or not code.isascii() or not code.isdigit() or not 6 <= len(code) <= 10:
             return ChannelResolution("proof_required")
-        async with self.store.transaction() as connection:
+        async with self.store.transaction(connection) as connection:
             receiver = await self._receiver(connection, envelope)
             if receiver is None:
                 return ChannelResolution("native")
@@ -551,8 +556,8 @@ class ApplicationChannelService:
                          "display_name": value["context_ref"] or "Personal"} for key, value in payload.items() if key.isdigit())
         return ChannelResolution("context_required", challenge_id=challenge_id, choices=choices)
 
-    async def select_context(self, envelope, challenge_id, choice_id):
-        async with self.store.transaction() as connection:
+    async def select_context(self, envelope, challenge_id, choice_id, *, connection=None):
+        async with self.store.transaction(connection) as connection:
             receiver = await self._receiver(connection, envelope)
             challenge = await _one(connection, "SELECT * FROM APPLICATION_CHANNEL_CHALLENGES WHERE challenge_id=?", (challenge_id,))
             if (receiver is None or not challenge or challenge["purpose"] != "context"
@@ -635,9 +640,9 @@ class ApplicationChannelService:
         route = await _one(connection, "SELECT * FROM APPLICATION_CHANNEL_ROUTES WHERE route_id=?", (admission.route_id,))
         return await self._snapshot(connection, route)
 
-    async def open_conversation(self, admission, request: OpenConversationRequest):
+    async def open_conversation(self, admission, request: OpenConversationRequest, *, connection=None):
         request = OpenConversationRequest.model_validate(request)
-        async with self.store.transaction() as connection:
+        async with self.store.transaction(connection) as connection:
             await self.revalidate(connection, admission)
             participant = await _one(connection, "SELECT context_ref FROM APPLICATION_PARTICIPANTS WHERE app_id=? AND subject=? AND context_id=?",
                 (admission.scope.app_id, admission.scope.subject, admission.scope.context_id))
@@ -651,19 +656,20 @@ class ApplicationChannelService:
             target = await self.applications._authorize_actor_destination(connection, admission.scope, opened["conversation_id"])
             return await self.move_route_in_transaction(connection, admission, target, request.operation_id)
 
-    async def reset_entry(self, admission, operation_id):
+    async def reset_entry(self, admission, operation_id, *, connection=None):
         from .handoff import resolve_entry_assistant
-        async with self.store.connection(readonly=True) as connection:
+        async with self.store.transaction(connection) as connection:
             await self.revalidate(connection, admission)
             receiver = await _one(connection, "SELECT channel FROM APPLICATION_CHANNEL_RECEIVERS WHERE receiver_id=?", (admission.receiver_id,))
             assistant = await resolve_entry_assistant(self.applications, connection, admission.scope, admission.scope.context_id, receiver["channel"],
                                                       required_capability=receiver["channel"])
-        return await self.open_conversation(admission, OpenConversationRequest(operation_id=operation_id, assistant_id=assistant))
+            return await self.open_conversation(admission,
+                OpenConversationRequest(operation_id=operation_id, assistant_id=assistant), connection=connection)
 
-    async def set_response_mode(self, admission, mode):
+    async def set_response_mode(self, admission, mode, *, connection=None):
         if mode not in {"text", "voice"}:
             raise EmbedError("invalid_request", 400)
-        async with self.store.transaction() as connection:
+        async with self.store.transaction(connection) as connection:
             await self.revalidate(connection, admission, capability="tts" if mode == "voice" else None)
             await connection.execute("UPDATE APPLICATION_CHANNEL_ROUTES SET response_mode=?,version=version+1,updated_at=? WHERE route_id=? AND version=?",
                 (mode, self.store.now(), admission.route_id, admission.route_version))

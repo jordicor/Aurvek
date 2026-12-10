@@ -265,3 +265,185 @@ def test_embed_voice_socket_requires_frame_and_checks_csrf_before_start(monkeypa
             with client.websocket_connect(path.replace("/101/", "/102/")):
                 pass
     assert entered == [101]
+
+
+@pytest.mark.asyncio
+async def test_browser_voice_active_session_outlives_ninety_minutes(monkeypatch):
+    """Advance only the transport clock; no ASR, model or TTS is invoked."""
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    elapsed = 0
+    received = 0
+    audio = base64.b64encode(recording()).decode()
+
+    async def receive():
+        nonlocal elapsed, received
+        if received == 182:
+            return json.dumps({"event": "stop"})
+        elapsed += 30
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        received += 1
+        return json.dumps({"event": "utterance", "generation": 0, "audio": audio})
+
+    socket = SimpleNamespace(receive_text=receive, send_json=AsyncMock())
+    active = voice.BrowserVoiceSession(socket, 1, SimpleNamespace(id=5), object())
+    recordings = []
+    def admitted(recording):
+        recordings.append(recording)
+        active._record_activity()
+    monkeypatch.setattr(active, "_start", admitted)
+    with monkeypatch.context() as context:
+        context.setattr(loop, "time", lambda: clock() + elapsed)
+        await active.run()
+    assert received == len(recordings) == 182
+    assert elapsed > 90 * 60 and active.closed
+    assert all(duration == 0.2 for _, duration in recordings)
+
+
+@pytest.mark.asyncio
+async def test_browser_voice_still_closes_idle_transport_and_owned_turn(monkeypatch):
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    elapsed = 0
+    cleaned = asyncio.Event()
+    turn_started = asyncio.Event()
+
+    async def turn():
+        turn_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaned.set()
+
+    async def receive():
+        nonlocal elapsed
+        await turn_started.wait()
+        elapsed = voice.MAX_IDLE_SECONDS + 1
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        await asyncio.Event().wait()
+
+    socket = SimpleNamespace(receive_text=receive, send_json=AsyncMock())
+    active = voice.BrowserVoiceSession(socket, 1, SimpleNamespace(id=5), object())
+    active.turn_task = asyncio.create_task(turn())
+    with monkeypatch.context() as context:
+        context.setattr(loop, "time", lambda: clock() + elapsed)
+        with pytest.raises(TimeoutError):
+            await active.run()
+    assert active.closed and active.turn_task.done() and cleaned.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event", [
+    {"event": "ignored"},
+    {"event": "played", "id": "another-segment", "played_ms": 200},
+    {"event": "utterance", "generation": -1, "audio": "not-decoded"},
+    {"event": "interrupt"},
+])
+async def test_browser_voice_ignored_traffic_does_not_extend_idle_deadline(monkeypatch, event):
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    elapsed = 0
+    received = 0
+    cleaned = asyncio.Event()
+    started = asyncio.Event()
+
+    async def turn():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaned.set()
+
+    async def receive():
+        nonlocal elapsed, received
+        await started.wait()
+        elapsed += 100
+        received += 1
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        # A broken implementation still ends the test with an assertion failure.
+        if received == 10:
+            return json.dumps({"event": "stop"})
+        return json.dumps(event)
+
+    socket = SimpleNamespace(receive_text=receive, send_json=AsyncMock())
+    active = voice.BrowserVoiceSession(socket, 1, SimpleNamespace(id=5), object())
+    active.turn_task = asyncio.create_task(turn())
+    active.segment_id = "current-segment"
+    active.ack = loop.create_future()
+    # Repeated interruption of an already interrupted turn is no activity.
+    active.interrupted.set()
+    with monkeypatch.context() as context:
+        context.setattr(loop, "time", lambda: clock() + elapsed)
+        with pytest.raises(TimeoutError):
+            await active.run()
+    assert voice.MAX_IDLE_SECONDS <= elapsed <= voice.MAX_IDLE_SECONDS + 100
+    assert active.closed and active.turn_task.done() and cleaned.is_set()
+    assert not active.ack.done()
+
+
+@pytest.mark.asyncio
+async def test_browser_voice_interrupt_without_a_turn_does_not_extend_deadline(monkeypatch):
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    elapsed = 0
+
+    async def receive():
+        nonlocal elapsed
+        elapsed += 100
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        return json.dumps({"event": "interrupt" if elapsed < 1000 else "stop"})
+
+    active = voice.BrowserVoiceSession(SimpleNamespace(receive_text=receive, send_json=AsyncMock()),
+        1, SimpleNamespace(id=5), object())
+    with monkeypatch.context() as context:
+        context.setattr(loop, "time", lambda: clock() + elapsed)
+        with pytest.raises(TimeoutError):
+            await active.run()
+    assert voice.MAX_IDLE_SECONDS <= elapsed <= voice.MAX_IDLE_SECONDS + 100
+    assert active.closed and not active.interrupted.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event", [
+    {"event": "played", "id": "current-segment", "played_ms": 200},
+    {"event": "interrupt"},
+])
+async def test_browser_voice_current_playback_or_first_interrupt_extends_deadline(monkeypatch, event):
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    elapsed = 0
+    started = asyncio.Event()
+    cleaned = asyncio.Event()
+
+    async def turn():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaned.set()
+
+    async def receive():
+        nonlocal elapsed
+        await started.wait()
+        elapsed = 500 if elapsed == 0 else 800
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        return json.dumps(event if elapsed == 500 else {"event": "stop"})
+
+    active = voice.BrowserVoiceSession(SimpleNamespace(receive_text=receive, send_json=AsyncMock()),
+        1, SimpleNamespace(id=5), object())
+    active.turn_task = asyncio.create_task(turn())
+    active.segment_id = "current-segment"
+    active.ack = loop.create_future()
+    with monkeypatch.context() as context:
+        context.setattr(loop, "time", lambda: clock() + elapsed)
+        await active.run()
+    assert elapsed == 800 and active.closed and cleaned.is_set()
+    if event["event"] == "played":
+        assert active.ack.result() == 200
+    else:
+        assert active.interrupted.is_set()

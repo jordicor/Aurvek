@@ -1,9 +1,9 @@
 """Application-owned text accounting through an authenticated control plane.
 
-Aurvek keeps its native chat and immutable application operation. The external
-application owns tariffs, reservations and customer debits. No provider keys or
-conversation content leave Aurvek through this accounting protocol. BYOK secrets
-remain in the existing encrypted store and are resolved only at dispatch.
+Aurvek keeps its native chat and immutable application operation. Managed local
+v2 turns borrow Aurvek's executor and ledger; remote and legacy turns retain the
+existing accounting bridge. Provider keys and conversation content never enter
+the control protocol. BYOK secrets remain in the existing encrypted store.
 """
 from __future__ import annotations
 
@@ -31,6 +31,8 @@ from .execution_protocol import (
 )
 
 _authorized_turn = ContextVar("external_authorized_turn", default=None)
+# Advisory process-local progress, independent of event loops and durable history.
+_local_evidence_cursor: tuple[str, str] | None = None
 
 
 @lru_cache(maxsize=1)
@@ -57,6 +59,13 @@ def current():
     return operation if operation is not None and operation.mode == "external" else None
 
 
+def local_v2_turn():
+    """Resolve only the current privately admitted local v2 turn."""
+    operation, bound = current(), _authorized_turn.get()
+    return (bound[1] if operation is not None and bound is not None
+            and bound[0] == operation.operation_id and bound[1].get("protocol_version") == 2 else None)
+
+
 def reject_unsupported(capability: str) -> None:
     """Block paid helpers that do not yet emit authoritative attempt evidence."""
     if current() is not None:
@@ -68,7 +77,7 @@ async def control(operation, action: str, payload: dict) -> dict:
     from importlib.util import find_spec
     if find_spec("application_saas") is not None:
         from application_saas.chat import local_control, local_enabled
-        if await local_enabled(operation.scope.app_id):
+        if await local_enabled(operation.scope.app_id, operation=operation):
             return await local_control(operation, action, payload)
     profile = profiles().get(operation.scope.app_id)
     if profile is None:
@@ -102,13 +111,27 @@ async def open_turn(operation) -> dict:
         "model_identity": {"GPT": "openai", "Claude": "anthropic", "Gemini": "gemini", "xAI": "xai", "OpenRouter": "openrouter"}.get(model["machine"], "unsupported") + ":" + model["model"]})
 
 
-async def guarded_response(operation, awaitable):
+async def guarded_response(operation, awaitable, *, request=None):
     """Reserve before preflight and close in the native producer after persistence."""
     if operation.mode != "external":
         return await awaitable
     opened = None
+    async def finish():
+        if opened.get("protocol_version") == 2:
+            from application_saas.execution import ApplicationExecution
+            from application_saas.executor import _complete
+            from integrations.embed.identity import get_embed_store
+            _, cancelled = await _complete(asyncio.create_task(ApplicationExecution(get_embed_store()).close_chat_v2(
+                operation, execution_id=opened["execution_id"])))
+            if cancelled:
+                raise asyncio.CancelledError
+        else:
+            await asyncio.shield(control(operation, "close", {"execution_id": opened["execution_id"]}))
     try:
         opened = await open_turn(operation)
+        if opened.get("protocol_version") == 2:
+            from application_saas.chat import chat_executor
+            opened["_executor"] = chat_executor(request)
         if opened["funding"] == "byok":
             opened["runtime_keys"] = {}
             for provider in opened["credential_bindings"]:
@@ -117,15 +140,13 @@ async def guarded_response(operation, awaitable):
         if hasattr(awaitable, "close"):
             awaitable.close()
         if opened is not None:
-            await asyncio.shield(control(operation, "close", {"execution_id": opened["execution_id"]}))
+            await finish()
         raise
-    async def finish():
-        await control(operation, "close", {"execution_id": opened["execution_id"]})
     token = _authorized_turn.set((operation.operation_id, opened))
     try:
         response = await awaitable
     except BaseException:
-        await asyncio.shield(finish())
+        await finish()
         raise
     finally:
         _authorized_turn.reset(token)
@@ -140,7 +161,7 @@ async def guarded_response(operation, awaitable):
                 yield item
         finally:
             try:
-                await asyncio.shield(finish())
+                await finish()
             finally:
                 _authorized_turn.reset(token)
     response.body_iterator = stream()
@@ -212,13 +233,96 @@ async def admit_request(url: str, payload: dict):
     return operation, payload, protocol, report, key
 
 
+async def _deliver_local_evidence(store, operation, report) -> bool:
+    """Accept locally owned v1 evidence using durable identity, never current routing."""
+    from .billing import binding_contextmanager, verify_operation
+    from integrations.embed.store import _one
+    async with store.connection(readonly=True) as connection:
+        table = await _one(connection, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='APPLICATION_SAAS_EXECUTIONS'")
+        if table is None:
+            return False
+        owners = await (await connection.execute("""SELECT * FROM APPLICATION_SAAS_EXECUTIONS
+            WHERE execution_id=? OR (app_id=? AND operation_id=?)""",
+            (report["execution_id"], operation.scope.app_id, operation.operation_id))).fetchall()
+        if not owners:
+            return False
+        if len(owners) != 1 or owners[0]["execution_id"] != report["execution_id"]:
+            raise EmbedError("external_execution_evidence_scope_mismatch", 409)
+        row = owners[0]
+        await verify_operation(connection, operation, operation.scope.user_id)
+        account = await _one(connection, """SELECT subject FROM APPLICATION_ACCOUNTS
+            WHERE app_id=? AND external_user_id=?""", (row["app_id"], row["external_user_id"]))
+        attempt = await _one(connection, """SELECT 1 FROM APPLICATION_SAAS_ATTEMPTS
+            WHERE execution_id=? AND attempt_id=?""", (row["execution_id"], report["attempt_id"]))
+        if ((row["app_id"], row["operation_id"]) != (operation.scope.app_id, operation.operation_id)
+                or not account or account["subject"] != operation.scope.subject or not attempt):
+            raise EmbedError("external_execution_evidence_scope_mismatch", 409)
+    # This producer currently emits only v1 evidence. The service guard rejects
+    # v2 rows: their admitted private finalizer also needs the stored authority.
+    from application_saas.execution import ApplicationExecution
+    with binding_contextmanager(None):
+        await ApplicationExecution(store).record(operation.scope.app_id,
+            execution_id=report["execution_id"], attempt_id=report["attempt_id"], evidence=report["evidence"])
+    return True
+
+
+async def _deliver_evidence(operation, report):
+    from importlib.util import find_spec
+    if find_spec("application_saas") is not None:
+        from integrations.embed.identity import get_embed_store
+        if await _deliver_local_evidence(get_embed_store(), operation, report):
+            return
+    await control(operation, "record", report)
+
+
+async def replay_local_evidence(store, *, limit: int) -> int:
+    """Recover local callbacks in bounded row batches, wrapping after the tail."""
+    global _local_evidence_cursor
+    from .billing import load_application_operation
+    from log_config import logger
+    position = _local_evidence_cursor
+    async with store.connection(readonly=True) as connection:
+        while True:
+            after = "AND (q.created_at,q.attempt_id)>(?,?)" if position is not None else ""
+            rows = await (await connection.execute(f"""SELECT q.attempt_id,q.operation_id,q.payload,
+                    q.created_at,e.execution_id
+                FROM APPLICATION_EXTERNAL_EVIDENCE q
+                JOIN APPLICATION_BILLING_OPERATIONS o ON o.operation_id=q.operation_id AND o.mode='external'
+                JOIN APPLICATION_SAAS_EXECUTIONS e ON e.operation_id=o.operation_id AND e.app_id=o.app_id
+                WHERE q.delivered=0 {after} ORDER BY q.created_at,q.attempt_id LIMIT ?""",
+                (*position, limit) if position is not None else (limit,))).fetchall()
+            if rows or position is None:
+                break
+            position = None
+    # Progress is per evidence row, even for malformed/no-change callbacks.
+    # Concurrent/restarted workers can safely replay the same durable evidence.
+    _local_evidence_cursor = (rows[-1]["created_at"], rows[-1]["attempt_id"]) if rows else None
+    delivered = 0
+    for row in rows:
+        try:
+            async with store.connection(readonly=True) as connection:
+                operation = await load_application_operation(connection, row["operation_id"])
+            report = json_codec.loads(row["payload"])
+            if report["attempt_id"] != row["attempt_id"] or report["execution_id"] != row["execution_id"]:
+                raise EmbedError("external_execution_evidence_scope_mismatch", 409)
+            if not await _deliver_local_evidence(store, operation, report):
+                continue
+            async with store.transaction() as connection:
+                changed = await connection.execute("UPDATE APPLICATION_EXTERNAL_EVIDENCE SET delivered=1 WHERE attempt_id=? AND delivered=0",
+                                                   (row["attempt_id"],))
+            delivered += int(changed.rowcount == 1)
+        except Exception:
+            logger.exception("Could not replay local application evidence %s", row["attempt_id"])
+    return delivered
+
+
 async def retain_and_report(operation, report) -> None:
     """Persist evidence before callback; callback failure never frees funds."""
     async with get_db_connection() as connection:
         await connection.execute("INSERT INTO APPLICATION_EXTERNAL_EVIDENCE (attempt_id,operation_id,payload) VALUES (?,?,?)",
             (report["attempt_id"], operation.operation_id, json_codec.dumps(report)))
         await connection.commit()
-    await control(operation, "record", report)
+    await _deliver_evidence(operation, report)
     async with get_db_connection() as connection:
         await connection.execute("UPDATE APPLICATION_EXTERNAL_EVIDENCE SET delivered=1 WHERE attempt_id=?", (report["attempt_id"],))
         await connection.commit()
@@ -259,12 +363,60 @@ class ObservedResponse:
         return getattr(self.response, name)
 
 
+class _HTTPXContent:
+    """Mechanical byte adapter for existing aiohttp parsers; no usage observer."""
+    def __init__(self, response):
+        self.response = response
+
+    async def iter_chunked(self, size):
+        # aiohttp yields available bytes, rather than waiting to fill size.
+        async for chunk in self.response.aiter_bytes():
+            for offset in range(0, len(chunk), size):
+                yield chunk[offset:offset + size]
+
+    def iter_any(self):
+        return self.response.aiter_bytes()
+
+    async def __aiter__(self):
+        pending = b""
+        async for chunk in self.response.aiter_bytes():
+            pending += chunk
+            while b"\n" in pending:
+                line, pending = pending.split(b"\n", 1)
+                yield line + b"\n"
+        if pending:
+            yield pending
+
+
+class _HTTPXResponse:
+    def __init__(self, response):
+        self.response, self.status = response, response.status_code
+        self.headers, self.content = response.headers, _HTTPXContent(response)
+
+    async def json(self, **kwargs):
+        await self.response.aread()
+        return self.response.json()
+
+    async def text(self, **kwargs):
+        await self.response.aread()
+        return self.response.text
+
+    async def read(self):
+        return await self.response.aread()
+
+
 @asynccontextmanager
 async def provider_request(session, url, *, headers, json):
     """Account the existing OpenAI, Claude, xAI and OpenRouter aiohttp dispatches."""
     if current() is None:
         async with session.post(url, headers=headers, json=json) as response:
             yield response
+        return
+    opened = local_v2_turn()
+    if opened is not None:
+        from application_saas.chat import execute_chat_request
+        async with execute_chat_request(current(), opened, url, json) as response:
+            yield _HTTPXResponse(response)
         return
     operation, payload, protocol, report, key = await admit_request(url, json)
     headers = _credential_headers(headers, endpoint(url)[0], key)
@@ -282,6 +434,42 @@ async def provider_request(session, url, *, headers, json):
         if observed is not None and observed.content.observed.complete:
             report["evidence"] = observed.content.observed.evidence
         await asyncio.shield(retain_and_report(operation, report))
+
+
+class _LocalGeminiTransport(httpx.AsyncBaseTransport):
+    """SDK facade borrowing the local executor; SDK close never owns its pool."""
+    async def handle_async_request(self, request):
+        from application_saas.chat import execute_chat_request
+        opened = local_v2_turn()
+        if opened is None:
+            raise EmbedError("external_execution_turn_not_admitted", 409)
+        manager = execute_chat_request(current(), opened, str(request.url), json_codec.loads(await request.aread()))
+        response = await manager.__aenter__()
+        if response.is_stream_consumed:
+            await manager.__aexit__(None, None, None)
+        else:
+            response.stream = _LocalGeminiStream(response.stream, manager)
+        return response
+
+
+class _LocalGeminiStream(httpx.AsyncByteStream):
+    def __init__(self, stream, manager):
+        self.stream, self.manager, self.closed = stream, manager, False
+
+    async def __aiter__(self):
+        try:
+            async for chunk in self.stream:
+                yield chunk
+        finally:
+            await self.aclose()
+
+    async def aclose(self):
+        if not self.closed:
+            self.closed = True
+            try:
+                await self.stream.aclose()
+            finally:
+                await self.manager.__aexit__(None, None, None)
 
 
 class AccountedGeminiTransport(httpx.AsyncBaseTransport):
@@ -349,6 +537,10 @@ def gemini_http_options():
     if current() is None:
         return None
     from google.genai import types
+    if local_v2_turn() is not None:
+        return types.HttpOptions(retry_options=types.HttpRetryOptions(attempts=1),
+            httpx_async_client=httpx.AsyncClient(transport=_LocalGeminiTransport(), timeout=300,
+                                               follow_redirects=False, trust_env=False))
     return types.HttpOptions(retry_options=types.HttpRetryOptions(attempts=1),
         httpx_async_client=httpx.AsyncClient(transport=AccountedGeminiTransport(httpx.AsyncHTTPTransport()),
                                            timeout=300, follow_redirects=False))
@@ -367,7 +559,7 @@ async def replay_evidence(operation_id: str) -> int:
             (operation_id,))
         rows = await cursor.fetchall()
     for row in rows:
-        await control(operation, "record", json_codec.loads(row["payload"]))
+        await _deliver_evidence(operation, json_codec.loads(row["payload"]))
         async with get_db_connection() as connection:
             await connection.execute("UPDATE APPLICATION_EXTERNAL_EVIDENCE SET delivered=1 WHERE attempt_id=?", (row["attempt_id"],))
             await connection.commit()

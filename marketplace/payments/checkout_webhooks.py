@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 import json
 import math
 
@@ -192,12 +193,6 @@ async def _handle_pack_checkout_completed(session, metadata: dict) -> dict:
                 logger.warning("Pack %s: creator_net negative (%.2f), clamping to 0", pack_id, creator_net)
                 creator_net = 0
             if creator_id and creator_net > 0:
-                await cursor.execute(
-                    "UPDATE USER_DETAILS SET pending_earnings = COALESCE(pending_earnings, 0) + ? WHERE user_id = ?",
-                    (creator_net, creator_id),
-                )
-                if cursor.rowcount != 1:
-                    raise ValueError("Creator details unavailable for purchase earnings")
                 # Record the sale in the creator ledger alongside the wallet increment.
                 # Idempotent via the PACK_PURCHASES existence guard above (this block runs
                 # only on first fulfillment) plus the partial UNIQUE index on source_ref.
@@ -217,11 +212,7 @@ async def _handle_pack_checkout_completed(session, metadata: dict) -> dict:
                         pack_id=pack_id,
                     )
                 else:
-                    logger.warning(
-                        "Pack %s purchase: no active prompt to attribute CREATOR_EARNINGS row (session=%s)",
-                        pack_id,
-                        session_id,
-                    )
+                    raise ValueError("Paid pack has no active prompt for earnings attribution")
 
             await cursor.execute(
                 """
@@ -414,12 +405,6 @@ async def _handle_prompt_checkout_completed(session, metadata: dict) -> dict:
                 logger.warning("Prompt %s: creator_net negative (%.2f), clamping to 0", prompt_id, creator_net)
                 creator_net = 0
             if creator_id and creator_net > 0:
-                await cursor.execute(
-                    "UPDATE USER_DETAILS SET pending_earnings = COALESCE(pending_earnings, 0) + ? WHERE user_id = ?",
-                    (creator_net, creator_id),
-                )
-                if cursor.rowcount != 1:
-                    raise ValueError("Creator details unavailable for purchase earnings")
                 # Record the sale in the creator ledger alongside the wallet increment.
                 # Idempotent via the PROMPT_PURCHASES existence guard above (this block runs
                 # only on first fulfillment) plus the partial UNIQUE index on source_ref.
@@ -533,15 +518,20 @@ def _refund_evidence_error(reason: str) -> HTTPException:
     return HTTPException(status_code=409, detail=f"Purchase refund requires reconciliation: {reason}")
 
 
-async def handle_marketplace_chargeback(session, metadata: dict, payment_intent_id: str):
+async def handle_marketplace_chargeback(session, metadata: dict, payment_intent_id: str,
+                                       *, disputed_units=1, paid_units=1):
     checkout_type = metadata.get("type")
     if checkout_type not in MARKETPLACE_CHECKOUT_TYPES:
         return {"status": "ignored", "reason": "not_marketplace_checkout"}
     asset_type = ASSET_TYPE_PACK if checkout_type == "pack_purchase" else ASSET_TYPE_PROMPT
-    return await _handle_product_chargeback(session, metadata, payment_intent_id, asset_type)
+    return await _handle_product_chargeback(session, metadata, payment_intent_id, asset_type,
+                                           disputed_units=disputed_units, paid_units=paid_units)
 
 
-async def _handle_product_chargeback(session, metadata: dict, payment_intent_id: str, asset_type: str) -> dict:
+async def _handle_product_chargeback(session, metadata: dict, payment_intent_id: str, asset_type: str,
+                                    *, disputed_units=1, paid_units=1) -> dict:
+    if not 0 < disputed_units <= paid_units:
+        raise ValueError("Invalid disputed payment amount")
     session_id = _session_id(session)
     asset_id = int(metadata[f"{asset_type}_id"])
     buyer_user_id = int(metadata["buyer_user_id"])
@@ -551,6 +541,9 @@ async def _handle_product_chargeback(session, metadata: dict, payment_intent_id:
     async with get_db_connection() as conn:
         await conn.execute("BEGIN IMMEDIATE")
         try:
+            from billing.earnings_ledger import source_was_reinstated
+            if await source_was_reinstated(conn, session_id):
+                return {"status": "already_reinstated"}
             cursor = await conn.execute(
                 f"SELECT id, status, buyer_user_id, {asset_type}_id, amount FROM {purchase_table} WHERE payment_reference = ?",
                 (session_id,),
@@ -570,7 +563,7 @@ async def _handle_product_chargeback(session, metadata: dict, payment_intent_id:
                 raise _refund_evidence_error("original purchase is not completed")
 
             cursor = await conn.execute(
-                """SELECT metadata_json FROM ENTITLEMENTS
+                """SELECT metadata_json,status FROM ENTITLEMENTS
                    WHERE user_id = ? AND asset_type = ? AND asset_id = ?
                      AND source_ref_type = 'stripe_session' AND source_ref_id = ?""",
                 (buyer_user_id, asset_type, asset_id, session_id),
@@ -642,17 +635,19 @@ async def _handle_product_chargeback(session, metadata: dict, payment_intent_id:
             buyer = await cursor.fetchone()
             if buyer is None:
                 raise _refund_evidence_error("buyer details are missing")
+            from billing.earnings_ledger import UNITS_PER_USD, reverse_wallet_funding, units
+            credit_target_units = units(balance_credit) * disputed_units // paid_units
             balance_before = float(buyer[0] or 0)
-            balance_after = max(0, balance_before - balance_credit)
+            balance_after = await reverse_wallet_funding(
+                conn,
+                buyer_user_id,
+                session_id,
+                Decimal(credit_target_units) / UNITS_PER_USD,
+                balance_before=balance_before,
+                disputed_units=disputed_units,
+                paid_units=paid_units,
+            )
             balance_debit = balance_before - balance_after
-            await conn.execute("UPDATE USER_DETAILS SET balance = ? WHERE user_id = ?", (balance_after, buyer_user_id))
-            if creator_net > 0:
-                cursor = await conn.execute(
-                    "UPDATE USER_DETAILS SET pending_earnings = COALESCE(pending_earnings, 0) - ? WHERE user_id = ?",
-                    (creator_net, creator_id),
-                )
-                if cursor.rowcount != 1:
-                    raise _refund_evidence_error("creator details are missing")
             if earning is not None:
                 # Preserve the sale and offset it, so existing earnings reports
                 # show the reversal. A paid-out sale becomes local pending debt.
@@ -661,9 +656,10 @@ async def _handle_product_chargeback(session, metadata: dict, payment_intent_id:
                        (creator_id, prompt_id, consumer_id, referral_id, tokens_consumed,
                         gross_amount, platform_commission, net_earnings, earning_type, source_ref, pack_id)
                        SELECT creator_id, prompt_id, consumer_id, referral_id, 0,
-                              -gross_amount, -platform_commission, -net_earnings, ?, ?, pack_id
+                              -gross_amount * ?, -platform_commission * ?, -net_earnings * ?, ?, ?, pack_id
                        FROM CREATOR_EARNINGS WHERE id = ?""",
-                    (purchase_type + "_refund", "refund:" + session_id, earning[0]),
+                    (disputed_units / paid_units, disputed_units / paid_units, disputed_units / paid_units,
+                     purchase_type + "_refund", "refund:" + session_id, earning[0]),
                 )
             await conn.execute(
                 """INSERT INTO TRANSACTIONS
@@ -675,7 +671,7 @@ async def _handle_product_chargeback(session, metadata: dict, payment_intent_id:
             await refund_entitlement(
                 conn, user_id=buyer_user_id, asset_type=asset_type, asset_id=asset_id,
                 source_ref_type="stripe_session", source_ref_id=session_id,
-                metadata={"event": "charge.dispute.created"},
+                metadata={"event": "charge.dispute.created", "dispute_previous_status": entitlement[1]},
             )
             await conn.execute(f"UPDATE {purchase_table} SET status = 'refunded' WHERE id = ?", (purchase[0],))
             await _revoke_unsupported_acquisition_billing(conn, buyer_user_id)

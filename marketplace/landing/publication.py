@@ -80,3 +80,26 @@ async def _set_welcome_page_publication(
         else:
             await conn.execute("UPDATE PACKS SET has_welcome_page = ? WHERE id = ?", (int(published), pack_id))
         await conn.commit()
+
+
+async def _get_target_publication_state(
+    prompt_id: int = 0, *, pack_id: int | None = None, target: str = "landing",
+) -> tuple | None:
+    """Read the target-scoped publication flags to detect concurrent manual updates."""
+    async with get_db_connection(readonly=True) as conn:
+        if pack_id is None:
+            sql = (
+                "SELECT has_welcome_page FROM PROMPTS WHERE id = ?"
+                if target == "welcome"
+                else "SELECT has_landing_page, landing_trusted FROM PROMPTS WHERE id = ?"
+            )
+            cursor = await conn.execute(sql, (prompt_id,))
+        else:
+            sql = (
+                "SELECT has_welcome_page FROM PACKS WHERE id = ?"
+                if target == "welcome"
+                else "SELECT has_custom_landing FROM PACKS WHERE id = ?"
+            )
+            cursor = await conn.execute(sql, (pack_id,))
+        row = await cursor.fetchone()
+    return tuple(row) if row is not None else None

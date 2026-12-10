@@ -125,7 +125,9 @@ async def password_flow(tmp_path, monkeypatch):
     async def current_user():
         return state.user
 
+    from starlette.middleware.sessions import SessionMiddleware
     application = FastAPI()
+    application.add_middleware(SessionMiddleware, secret_key="password-flow-test-secret")
     application.add_api_route(
         "/change-password", app_module.show_change_password_form, methods=["GET"]
     )
@@ -141,6 +143,9 @@ async def password_flow(tmp_path, monkeypatch):
         transport=httpx.ASGITransport(app=application),
         base_url="https://i18n-fixture.test",
     ) as client:
+        page = await client.get("/change-password")
+        csrf = re.search(r'<meta name="aurvek-csrf-token" content="([^"]+)"', page.text).group(1)
+        client.headers.update({"X-GPTSub-CSRF": csrf, "Origin": "https://i18n-fixture.test"})
         yield SimpleNamespace(
             path=database_path,
             client=client,

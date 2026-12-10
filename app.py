@@ -59,7 +59,7 @@ from mutagen.oggopus import OggOpus
 from reportlab.pdfgen import canvas
 from reportlab.lib.units import inch
 from passlib.context import CryptContext
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from reportlab.lib.pagesizes import letter
 from fastapi import UploadFile, File, Form
 from fastapi.staticfiles import StaticFiles
@@ -122,7 +122,7 @@ from auth_constants import SESSION_COOKIE_NAME
 from i18n import LANGUAGES, Translator, get_translator, normalize_language
 from babel.numbers import format_decimal
 from auth import get_current_user_from_websocket, get_user_id_from_conversation, get_user_by_token, create_user_info, create_login_response, generate_magic_link
-from auth import get_user_by_google_id, get_user_by_email, update_user_google_id
+from auth import get_user_by_google_id, get_user_by_email, update_user_google_id, confirm_google_email
 from auth_flows import (
     generate_username_from_email,
     generate_unique_username,
@@ -155,7 +155,7 @@ from user_languages import (
     selectable_user_languages,
     serialize_preferred_languages,
 )
-from billing.usage_reservations import reconcile_stale_usage_reservations
+from billing.usage_reservations import reconcile_stale_usage_reservations, billing_reservation_maintenance
 from phone_verification import (
     PURPOSE_CREATE_USER,
     PURPOSE_PROFILE_PHONE_CHANGE,
@@ -457,6 +457,14 @@ async def lifespan(app: FastAPI):
     )
 
     await ensure_integration_schema()
+    # Durable WhatsApp receipts survive a broker publication gap or restart.
+    # Recovery only enqueues IDs; the actor revalidates authority and never
+    # regenerates an uncertain native turn or resends an uncertain POST.
+    try:
+        from tasks import recover_whatsapp_receipts_task
+        recover_whatsapp_receipts_task.send()
+    except Exception:
+        logger.exception("WhatsApp receipt recovery could not be queued")
 
     # Create system tables if not exists
     async with get_db_connection() as conn:
@@ -659,7 +667,16 @@ async def lifespan(app: FastAPI):
         logger.exception("Native telephone lifecycle failed closed during startup")
 
     try:
-        yield
+        from importlib.util import find_spec
+        async with billing_reservation_maintenance(), AsyncExitStack() as stack:
+            if _SUBSCRIPTION_AUTH_MODULE_AVAILABLE:
+                from subscription_auth.seeding import subscription_catalog_maintenance
+
+                await stack.enter_async_context(subscription_catalog_maintenance())
+            if find_spec("application_saas") is not None:
+                from application_saas.execution_api import execution_http_lifespan
+                await stack.enter_async_context(execution_http_lifespan(app))
+            yield
     finally:
         if _telephony_runtime is not None:
             try:
@@ -791,7 +808,9 @@ app.include_router(applications_api_router)
 from importlib.util import find_spec as _find_private_module
 if _find_private_module("application_saas") is not None:
     from application_saas.api import router as application_saas_router
+    from application_saas.execution_admin import router as application_execution_admin_router
     app.include_router(application_saas_router)
+    app.include_router(application_execution_admin_router)
 app.include_router(application_voice_router)
 from integrations.live.routes import router as native_live_router
 app.include_router(native_live_router)
@@ -845,7 +864,15 @@ SECRET_KEY = os.getenv('APP_SECRET_KEY')
 static_directory = Path("data/static")
 
 # Mount static files at the "/static" path of our application
-app.mount("/static", StaticFiles(directory=static_directory), name="static")
+class PublicStaticFiles(StaticFiles):
+    async def get_response(self, path, scope):
+        normalized = os.path.normpath(path.replace("\\", "/")).replace("\\", "/")
+        if normalized == "files" or normalized.startswith("files/"):
+            raise HTTPException(status_code=404)
+        return await super().get_response(path, scope)
+
+
+app.mount("/static", PublicStaticFiles(directory=static_directory), name="static")
 
 # Voice samples to choose from
 VOICE_SAMPLES_DIR = os.path.join(static_directory, 'audio', 'voice_samples')
@@ -1160,6 +1187,8 @@ async def add_user(
     phone_verification_actor_id=None,
     allow_unverified_phone=False,
     ui_language=None,
+    email_verified=False,
+    registration_token=None,
 ):
     """Compatibility entry point for the shared native account factory."""
     from account_creation import create_user
@@ -1295,6 +1324,11 @@ async def change_password(
         return unauthenticated_response()
 
     t = get_translator(request, current_user).t
+    from request_security import validate_mutation_request
+    rejection = validate_mutation_request(request)
+    if rejection is not None:
+        return rejection
+
     user_id = current_user.id
 
     # Check if user can change password
@@ -1355,6 +1389,11 @@ async def set_initial_password(
         return unauthenticated_response()
 
     t = get_translator(request, current_user).t
+    from request_security import validate_mutation_request
+    rejection = validate_mutation_request(request)
+    if rejection is not None:
+        return rejection
+
     if not current_user.can_change_password:
         raise HTTPException(status_code=403, detail=t("account.password.error.set_forbidden"))
     if not has_recent_authentication(current_user):
@@ -1846,6 +1885,9 @@ async def test_api_key(request: Request, current_user: User = Depends(get_curren
     if current_user is None:
         return unauthenticated_response()
 
+    from rate_limiter import require_user_action_limit
+    require_user_action_limit(current_user, "provider_key_test", (10, 60))
+
     try:
         data = await request.json()
         provider = data.get("provider")
@@ -1859,21 +1901,21 @@ async def test_api_key(request: Request, current_user: User = Depends(get_curren
             from openai import OpenAI
             test_client = OpenAI(api_key=key)
             # Make a simple API call to verify the key
-            test_client.models.list()
+            await asyncio.to_thread(test_client.models.list)
             return JSONResponse(content={"success": True, "message": t("account.credentials.valid", provider="OpenAI")})
 
         elif provider == "anthropic":
             import anthropic as anthropic_test
             test_client = anthropic_test.Anthropic(api_key=key)
             # Make an authenticated, read-only request without consuming tokens.
-            test_client.models.list(limit=1)
+            await asyncio.to_thread(test_client.models.list, limit=1)
             return JSONResponse(content={"success": True, "message": t("account.credentials.valid", provider="Anthropic")})
 
         elif provider == "google":
             from google import genai as genai_test
             test_client = genai_test.Client(api_key=key)
             # List models to verify the key works
-            list(test_client.models.list())
+            await asyncio.to_thread(lambda: list(test_client.models.list()))
             return JSONResponse(content={"success": True, "message": t("account.credentials.valid", provider="Google AI")})
 
         elif provider == "xai":
@@ -2038,6 +2080,12 @@ async def save_user_credential(request: Request, current_user: User = Depends(ge
     if current_user is None:
         return unauthenticated_response()
 
+    from request_security import validate_mutation_request
+    rejection = validate_mutation_request(request)
+    if rejection is not None:
+        return rejection
+
+
     # Check if user can configure own keys
     from common import user_can_configure_own_keys
     if not await user_can_configure_own_keys(current_user.id):
@@ -2103,6 +2151,12 @@ async def save_user_credentials_batch(request: Request, current_user: User = Dep
     if current_user is None:
         return unauthenticated_response()
 
+    from request_security import validate_mutation_request
+    rejection = validate_mutation_request(request)
+    if rejection is not None:
+        return rejection
+
+
     # Check if user can configure own keys
     from common import user_can_configure_own_keys
     if not await user_can_configure_own_keys(current_user.id):
@@ -2166,6 +2220,12 @@ async def delete_user_credential(provider: str, request: Request, current_user: 
     if current_user is None:
         return unauthenticated_response()
 
+    from request_security import validate_mutation_request
+    rejection = validate_mutation_request(request)
+    if rejection is not None:
+        return rejection
+
+
     try:
         async with get_db_connection() as conn:
             cursor = await conn.cursor()
@@ -2206,6 +2266,12 @@ async def delete_all_user_credentials(request: Request, current_user: User = Dep
     t = get_translator(request, current_user).t
     if current_user is None:
         return unauthenticated_response()
+
+    from request_security import validate_mutation_request
+    rejection = validate_mutation_request(request)
+    if rejection is not None:
+        return rejection
+
 
     try:
         async with get_db_connection() as conn:
@@ -3750,6 +3816,11 @@ async def edit_profile(
     if current_user is None:
         return templates.TemplateResponse("login.html", {"request": request, "captcha": get_captcha_config(), "google_oauth_available": bool(GOOGLE_CLIENT_ID)})
 
+    from request_security import validate_mutation_request
+    rejection = validate_mutation_request(request, supplied_token=(await request.form()).get("csrf_token"))
+    if rejection is not None:
+        return rejection
+
     user_id = current_user.id
     is_ajax = request.headers.get("X-Requested-With") == "XMLHttpRequest"
     phone_number_changed = False
@@ -4032,10 +4103,14 @@ async def edit_profile(
 
 @app.post("/api/check-username")
 async def check_username(request: Request):
+    current_user = await get_current_user(request)
+    if current_user is None:
+        return unauthenticated_response()
+    from rate_limiter import require_user_action_limit
+    require_user_action_limit(current_user, "username_lookup", (30, 5))
     try:
         data = await request.json()
         username = data.get('username')
-        current_user = await get_current_user(request)
 
         if not username:
             return JSONResponse(
@@ -4578,6 +4653,9 @@ async def check_phone_number(
     if current_user is None:
         return unauthenticated_response()
 
+    from rate_limiter import require_user_action_limit
+    require_user_action_limit(current_user, "phone_lookup", (30, 5))
+
     data = await request.json()
     try:
         phone_number = normalize_phone_number(data.get("phone"))
@@ -4900,7 +4978,7 @@ async def dashboard(request: Request, current_user: User = Depends(get_current_u
 
 
 @app.get("/api/get-ip-info")
-async def get_ip_info(current_user: User = Depends(get_current_user)):
+async def get_ip_info(request: Request, current_user: User = Depends(get_current_user)):
     if current_user is None:
         return templates.TemplateResponse("login.html", {"request": request, "captcha": get_captcha_config(), "google_oauth_available": bool(GOOGLE_CLIENT_ID)})
 
@@ -4961,11 +5039,22 @@ async def magic_link_recovery(request: Request):
                 _build_recovery_context(t("account.recovery.email_invalid"), "danger", next_url)
             )
 
-        # Find user by email
+        # Find user by email: verified account first, otherwise a unique unverified match.
         async with get_db_connection(readonly=True) as conn:
             cursor = await conn.cursor()
-            await cursor.execute('SELECT id, username FROM USERS WHERE email = ?', (email,))
+            await cursor.execute(
+                'SELECT id, username FROM USERS WHERE lower(email) = lower(?) AND email_verified_at IS NOT NULL',
+                (email,),
+            )
             user_result = await cursor.fetchone()
+            if not user_result:
+                await cursor.execute(
+                    'SELECT id, username FROM USERS WHERE lower(email) = lower(?) AND email_verified_at IS NULL LIMIT 2',
+                    (email,),
+                )
+                unverified_rows = await cursor.fetchall()
+                if len(unverified_rows) == 1:
+                    user_result = unverified_rows[0]
 
         if not user_result:
             # Don't reveal if email exists or not for security
@@ -4993,9 +5082,11 @@ async def magic_link_recovery(request: Request):
                 )
             )
 
-        # Generate new magic link
+        # Generate new magic link bound to the destination email address.
         try:
-            magic_link = await generate_magic_link(user_id, 'login', request, next_url=next_url)
+            magic_link = await generate_magic_link(
+                user_id, 'login', request, next_url=next_url, emailed_to=email
+            )
 
             # Get branding for this user (from their creator)
             from common import get_branding_for_user
@@ -5038,7 +5129,22 @@ async def magic_link_recovery(request: Request):
     return templates.TemplateResponse("magic_link_recovery.html", _build_recovery_context(current_next_url=next_url))
 
 @app.get("/logout", response_class=HTMLResponse)
-async def logout(request: Request, current_user: User = Depends(get_current_user)):
+async def logout_confirmation(request: Request, current_user: User = Depends(get_current_user)):
+    if current_user is None:
+        return RedirectResponse("/login", status_code=303)
+    return templates.TemplateResponse("logout.html", await get_template_context(request, current_user))
+
+
+@app.post("/logout", response_class=HTMLResponse)
+async def logout(request: Request, current_user: User = Depends(get_current_user),
+                 csrf_token: Optional[str] = Form(None)):
+    from request_security import validate_mutation_request
+    rejected = validate_mutation_request(request, supplied_token=csrf_token)
+    if rejected:
+        return rejected
+    if current_user is not None:
+        from auth import revoke_native_session
+        await revoke_native_session(current_user)
     source_token = request.cookies.get(SESSION_COOKIE_NAME)
     if source_token:
         from integrations.embed.identity import get_embed_store
@@ -5147,6 +5253,11 @@ async def create_user_post(
     t = get_translator(request, current_user).t
     if current_user is None:
         return templates.TemplateResponse("login.html", {"request": request, "captcha": get_captcha_config(), "google_oauth_available": bool(GOOGLE_CLIENT_ID)})
+
+    from request_security import validate_mutation_request
+    rejection = validate_mutation_request(request)
+    if rejection is not None:
+        return rejection
 
     async with get_db_connection(readonly=True) as conn:
         actor_role = await get_live_user_role(conn, current_user.id)
@@ -5560,6 +5671,11 @@ async def update_user(
     if current_user is None:
         return templates.TemplateResponse("login.html", {"request": request, "captcha": get_captcha_config(), "google_oauth_available": bool(GOOGLE_CLIENT_ID)})
 
+    from request_security import validate_mutation_request
+    rejection = validate_mutation_request(request)
+    if rejection is not None:
+        return rejection
+
     pending_admin_role_audit = None
     async with get_db_connection() as conn:
         cursor = await conn.cursor()
@@ -5910,7 +6026,7 @@ async def update_user(
                     # Changing an admin's role requires Ultra Admin+ elevation
                     is_target_admin = (role_id == 1)
                     is_role_change = (user_role_id != role_id)
-                    if is_target_admin and is_role_change:
+                    if is_role_change and (is_target_admin or user_role_id == 1):
                         req_ip = get_client_ip(request)
                         if not await is_elevated(current_user.id, request_ip=req_ip):
                             return JSONResponse(content={"success": False, "error": t('admin_users.response.ultra_admin_elevation_required_to_change_an_admin_s_role')})
@@ -6074,6 +6190,14 @@ async def update_user(
         update_details_query += " WHERE user_id = ?"
         update_details_params.append(user_id)
 
+        if balance != previous_balance:
+            from billing.earnings_ledger import credit_funding, spend_funding
+            difference = balance - previous_balance
+            if difference > 0:
+                await credit_funding(conn, user_id, difference, "admin-credit:" + secrets.token_hex(16), review_required=True)
+            else:
+                await spend_funding(conn, user_id, -difference)
+
         await cursor.execute(update_details_query, update_details_params)
 
         if authentication_mode == "password_only":
@@ -6101,10 +6225,21 @@ async def update_user(
                 f'admin_{current_user.id}_{user_id}_{secrets.token_hex(8)}'
             ))
 
+        if pending_admin_role_audit:
+            await log_admin_action(**pending_admin_role_audit, connection=conn)
+        if management_access.is_admin and (
+            balance != previous_balance or authentication_mode != current_authentication_mode or api_key_mode
+        ):
+            await log_admin_action(
+                current_user.id, "updated_account_security", request=request, target_user_id=user_id,
+                details=orjson.dumps({
+                    "balance_before": previous_balance, "balance_after": balance,
+                    "authentication_mode_before": current_authentication_mode,
+                    "authentication_mode_after": authentication_mode,
+                    "requested_api_key_mode": api_key_mode,
+                }).decode(), connection=conn,
+            )
         await conn.commit()
-
-    if pending_admin_role_audit:
-        await log_admin_action(**pending_admin_role_audit)
 
     return JSONResponse(content={"success": True, "message": t('admin_users.response.user_updated_successfully')})
 
@@ -6144,7 +6279,10 @@ async def users_list(request: Request, current_user: User = Depends(get_current_
             LEFT JOIN (
                 SELECT user_id, token, expires_at
                 FROM MAGIC_LINKS
-                WHERE id IN (SELECT MAX(id) FROM MAGIC_LINKS GROUP BY user_id)
+                WHERE id IN (
+                    SELECT MAX(id) FROM MAGIC_LINKS
+                    WHERE emailed_to IS NULL GROUP BY user_id
+                )
             ) m ON u.id = m.user_id
             LEFT JOIN CONVERSATIONS c
               ON u.id = c.user_id
@@ -6177,7 +6315,10 @@ async def users_list(request: Request, current_user: User = Depends(get_current_
             LEFT JOIN (
                 SELECT user_id, token, expires_at
                 FROM MAGIC_LINKS
-                WHERE id IN (SELECT MAX(id) FROM MAGIC_LINKS GROUP BY user_id)
+                WHERE id IN (
+                    SELECT MAX(id) FROM MAGIC_LINKS
+                    WHERE emailed_to IS NULL GROUP BY user_id
+                )
             ) m ON u.id = m.user_id
             LEFT JOIN CONVERSATIONS c
               ON u.id = c.user_id
@@ -6260,13 +6401,18 @@ async def renew_token(request: Request, username: str, current_user: User = Depe
     if current_user is None:
         return templates.TemplateResponse("login.html", {"request": request, "captcha": get_captcha_config(), "google_oauth_available": bool(GOOGLE_CLIENT_ID)})
 
+    from request_security import validate_mutation_request
+    rejection = validate_mutation_request(request)
+    if rejection is not None:
+        return rejection
+
     if not (await current_user.is_admin or await current_user.is_user):
         return JSONResponse(content={"error": t('admin_users.response.you_do_not_have_permission_to_access_this_action')}, status_code=403)
 
     async with get_db_connection() as conn:
         cursor = await conn.cursor()
 
-        await cursor.execute("SELECT id, is_enabled FROM USERS WHERE LOWER(username) = LOWER(?)", (username,))
+        await cursor.execute("SELECT id, is_enabled, role_id FROM USERS WHERE LOWER(username) = LOWER(?)", (username,))
         user = await cursor.fetchone()
         if user:
             user_id = user[0]
@@ -6281,16 +6427,21 @@ async def renew_token(request: Request, username: str, current_user: User = Depe
                 if not await ucr_check.fetchone():
                     return JSONResponse(content={"error": t('admin_users.response.you_do_not_have_permission_to_renew_the_token_for_this_user')}, status_code=403)
 
+            if user[2] == 1 and user_id != current_user.id:
+                if not await is_elevated(current_user.id, request_ip=get_client_ip(request)):
+                    raise HTTPException(status_code=403, detail="Ultra Admin elevation required")
+
             new_token = secrets.token_urlsafe(20)
             new_expires_at = datetime.now() + timedelta(days=1)
             try:
                 await cursor.execute(
                     """
-                    INSERT INTO magic_links (user_id, token, expires_at)
-                    VALUES (?, ?, ?)
+                    INSERT INTO magic_links (user_id, token, expires_at, emailed_to)
+                    VALUES (?, ?, ?, NULL)
                     ON CONFLICT(user_id) DO UPDATE SET
                         token = excluded.token,
-                        expires_at = excluded.expires_at
+                        expires_at = excluded.expires_at,
+                        emailed_to = NULL
                     """,
                     (user_id, new_token, new_expires_at)
                 )
@@ -6299,16 +6450,20 @@ async def renew_token(request: Request, username: str, current_user: User = Depe
                     raise
                 query = """
                 UPDATE magic_links
-                SET token = ?, expires_at = ?
+                SET token = ?, expires_at = ?, emailed_to = NULL
                 WHERE user_id = ?
                 """
                 await cursor.execute(query, (new_token, new_expires_at, user_id))
                 if cursor.rowcount == 0:
                     await cursor.execute(
-                        "INSERT INTO magic_links (user_id, token, expires_at) VALUES (?, ?, ?)",
+                        "INSERT INTO magic_links (user_id, token, expires_at, emailed_to) VALUES (?, ?, ?, NULL)",
                         (user_id, new_token, new_expires_at)
                     )
             await bump_session_version(conn, user_id)
+            await log_admin_action(
+                current_user.id, "renewed_login_token", request=request,
+                target_user_id=user_id, connection=conn,
+            )
             await conn.commit()
             url_path = 'login?token='
             full_magic_link = f"{get_auth_base_url(request).rstrip('/')}/{url_path}{new_token}"
@@ -6542,6 +6697,7 @@ async def refresh_session(request: Request, current_user: User = Depends(get_cur
                 "sub": user_info["username"],
                 "user_info": user_info,
                 "auth_time": current_user.auth_time,
+                "session_id": current_user.native_session_id,
             },
             expires_delta=expires_delta
         )
@@ -6856,6 +7012,14 @@ async def delete_account(request: Request, current_user: User = Depends(get_curr
     t = get_translator(request, current_user).t
     if not current_user:
         return unauthenticated_response()
+
+    from request_security import validate_mutation_request
+    rejection = validate_mutation_request(request)
+    if rejection is not None:
+        return rejection
+
+    if not has_recent_authentication(current_user):
+        raise HTTPException(status_code=403, detail=t("account.deletion.reauthenticate"))
 
     try:
         await delete_user(current_user.username, current_user, request_ip=None)
@@ -8153,6 +8317,8 @@ async def admin_subscription_auth_get(request: Request, current_user: User = Dep
     context["runtime_ready"] = await runtime_ready()
 
     linked_count = 0
+    context["my_subscription_linked"] = False
+    context["my_subscription_sync_status"] = None
     state_counts: dict[str, int] = {}
     async with get_db_connection(readonly=True) as conn:
         cursor = await conn.execute(
@@ -8170,6 +8336,9 @@ async def admin_subscription_auth_get(request: Request, current_user: User = Dep
         state_counts[status] = state_counts.get(status, 0) + 1
         if status == "linked":
             linked_count += 1
+            if int(candidate["user_id"]) == current_user.id:
+                context["my_subscription_linked"] = True
+                context["my_subscription_sync_status"] = blob.get("models_sync_status")
     context["linked_count"] = linked_count
     context["link_state_counts"] = state_counts
     return templates.TemplateResponse("admin_subscription_auth.html", context)
@@ -9925,6 +10094,9 @@ async def inspect_redis_key(key: str, current_user: User = Depends(get_current_u
     if not await current_user.is_admin:
         raise HTTPException(status_code=403, detail=translator.t('management_operations_errors.admin_required'))
 
+    if key.startswith("ultra_admin:"):
+        raise HTTPException(status_code=403, detail=translator.t('management_operations_errors.admin_required'))
+
     try:
         key_type = (await redis_client.type(key)).decode('utf-8')
 
@@ -10325,12 +10497,15 @@ async def admin_watchdog_events(request: Request, current_user: User = Depends(g
     params_tuple = tuple(params)
 
     async with get_db_connection(readonly=True) as conn:
-        # Total count for pagination
+        # Pagination and stats use the same full filtered dataset.
         cursor = await conn.execute(
-            f"SELECT COUNT(*) FROM WATCHDOG_EVENTS we{where_clause}",
+            f"""SELECT COUNT(*),
+                       COUNT(CASE WHEN we.action_taken = 'hint_generated' THEN 1 END),
+                       COUNT(CASE WHEN we.action_taken = 'error' THEN 1 END)
+                FROM WATCHDOG_EVENTS we{where_clause}""",
             params_tuple,
         )
-        total_events = (await cursor.fetchone())[0]
+        total_events, hints, errors = await cursor.fetchone()
         total_pages = max(1, math.ceil(total_events / per_page))
 
         # Clamp page to valid range
@@ -10338,22 +10513,6 @@ async def admin_watchdog_events(request: Request, current_user: User = Depends(g
             page = total_pages
 
         offset = (page - 1) * per_page
-
-        # Stats across the full filtered dataset (not just current page)
-        stat_base = f"SELECT COUNT(*) FROM WATCHDOG_EVENTS we{where_clause}"
-        stat_condition = " AND " if conditions else " WHERE "
-
-        cursor = await conn.execute(
-            f"{stat_base}{stat_condition}we.action_taken = ?",
-            params_tuple + ("hint_generated",),
-        )
-        hints = (await cursor.fetchone())[0]
-
-        cursor = await conn.execute(
-            f"{stat_base}{stat_condition}we.action_taken = ?",
-            params_tuple + ("error",),
-        )
-        errors = (await cursor.fetchone())[0]
 
         # Paginated event rows
         cursor = await conn.execute(
@@ -10888,8 +11047,8 @@ async def _auth_google_callback_inner(request: Request, code: str, state: str, e
         email = id_info.get("email", "").lower()
         name = id_info.get("name", "")
 
-        if not email:
-            logger.error("Google did not provide email")
+        if not email or id_info.get("email_verified") is not True:
+            logger.error("Google did not provide a verified email")
             record_failure(request, "oauth_callback")
             return RedirectResponse(url="/login?error=no_email")
 
@@ -10915,6 +11074,10 @@ async def _auth_google_callback_inner(request: Request, code: str, state: str, e
                 redirect_url = oauth_next
 
             # Direct login
+            await confirm_google_email(user.id, google_id, email)
+            user = await get_user_by_id(user.id)
+            if user is None:
+                raise RuntimeError("Verified Google account could not be reloaded")
             logger.info(f"Google OAuth login for existing user {user.id}")
             user_info = await create_user_info(user, used_magic_link=False)
             default_redirect = await get_after_login_redirect(user.id)
@@ -11060,7 +11223,7 @@ async def _auth_google_callback_inner(request: Request, code: str, state: str, e
         # Create user with pack config if available, otherwise with defaults
         if embed_signup:
             user_id = await create_scoped_account(
-                embed_signup, add_user, username=username, email=email,
+                embed_signup, add_user, username=username, email=email, email_verified=True,
                 llm_id=default_llm_id, authentication_mode="magic_link_password",
                 ui_language=oauth_ui_language,
             )
@@ -11087,7 +11250,7 @@ async def _auth_google_callback_inner(request: Request, code: str, state: str, e
                 authentication_mode="magic_link_password",
                 initial_password=None,
                 can_change_password=True,
-                email=email,
+                email=email, email_verified=True,
                 company_id=None,
                 current_user=None,
                 category_access=category_access,
@@ -11119,7 +11282,7 @@ async def _auth_google_callback_inner(request: Request, code: str, state: str, e
                 authentication_mode="magic_link_password",
                 initial_password=None,
                 can_change_password=True,
-                email=email,
+                email=email, email_verified=True,
                 company_id=None,
                 current_user=None
             )
@@ -11248,12 +11411,47 @@ async def _auth_google_callback_inner(request: Request, code: str, state: str, e
 # =============================================================================
 # Email Verification (must be before catch-all route)
 # =============================================================================
+_VERIFY_EMAIL_RESPONSE_HEADERS = {
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "strict-origin",
+}
+
+
 @app.get("/verify-email/{token}", response_class=HTMLResponse)
-async def verify_email(request: Request, token: str):
-    """
-    Verify email and create the user account.
-    """
+async def verification_form(request: Request, token: str):
+    pending = await get_pending_registration(token)
+    valid = bool(pending and pending["expires_at"] > datetime.now())
+    if valid:
+        request.state.i18n = Translator(pending["ui_language"])
+    from request_security import ensure_csrf_token
+    return templates.TemplateResponse("verify_email.html", {
+        "request": request, "verification_token": token if valid else None,
+        "csrf_token": ensure_csrf_token(request), "success": False,
+        "error": None if valid else get_translator(request).t("account.verification.invalid"),
+    }, headers=_VERIFY_EMAIL_RESPONSE_HEADERS)
+
+
+@app.post("/verify-email/{token}", response_class=HTMLResponse)
+async def verify_email(request: Request, token: str, password: str = Form(..., max_length=72),
+                       password_confirm: str = Form(..., max_length=72), csrf_token: str = Form(...)):
+    from request_security import validate_mutation_request
+    rejected = validate_mutation_request(request, supplied_token=csrf_token)
+    if rejected:
+        return rejected
     t = get_translator(request).t
+    password_error = None
+    if password != password_confirm:
+        password_error = t("account.password.error.no_match")
+    elif len(password) < 8:
+        password_error = t("account.password.error.min_length", count=8)
+    elif len(password.encode("utf-8")) > 72:
+        password_error = t("account.password.error.too_long")
+    if password_error:
+        return templates.TemplateResponse("verify_email.html", {
+            "request": request, "verification_token": token, "csrf_token": csrf_token,
+            "success": False, "error": password_error,
+        }, status_code=400, headers=_VERIFY_EMAIL_RESPONSE_HEADERS)
+
     # Rate limiting
     rate_error = check_rate_limits(
         request,
@@ -11265,7 +11463,7 @@ async def verify_email(request: Request, token: str):
             "request": request,
             "success": False,
             "error": rate_error["message"]
-        })
+        }, headers=_VERIFY_EMAIL_RESPONSE_HEADERS)
 
     # Check failure limit
     fail_error = check_failure_limit(request, "verify_email", RLC.VERIFY_FAILURES)
@@ -11274,7 +11472,7 @@ async def verify_email(request: Request, token: str):
             "request": request,
             "success": False,
             "error": fail_error["message"]
-        })
+        }, headers=_VERIFY_EMAIL_RESPONSE_HEADERS)
 
     # Get pending registration
     pending = await get_pending_registration(token)
@@ -11285,7 +11483,7 @@ async def verify_email(request: Request, token: str):
             "request": request,
             "success": False,
             "error": t("account.verification.invalid")
-        })
+        }, headers=_VERIFY_EMAIL_RESPONSE_HEADERS)
 
     request.state.i18n = Translator(normalize_language(pending["ui_language"]) or "en")
     t = get_translator(request).t
@@ -11298,7 +11496,7 @@ async def verify_email(request: Request, token: str):
             "request": request,
             "success": False,
             "error": t("account.verification.expired")
-        })
+        }, headers=_VERIFY_EMAIL_RESPONSE_HEADERS)
 
     # Check again if email was registered in the meantime
     existing_user = await get_user_by_email_record(pending["email"])
@@ -11308,7 +11506,7 @@ async def verify_email(request: Request, token: str):
             "request": request,
             "success": False,
             "error": t("account.verification.already_registered")
-        })
+        }, headers=_VERIFY_EMAIL_RESPONSE_HEADERS)
 
     # Create the user
     try:
@@ -11331,7 +11529,7 @@ async def verify_email(request: Request, token: str):
                 "request": request,
                 "success": False,
                 "error": t("account.verification.unavailable")
-            })
+            }, headers=_VERIFY_EMAIL_RESPONSE_HEADERS)
 
         # Get landing registration config if this is a landing page registration
         # Default values (used if no config or not a landing registration)
@@ -11461,6 +11659,7 @@ async def verify_email(request: Request, token: str):
                 embed_signup, add_user, username=pending["username"], email=pending["email"],
                 llm_id=default_llm_id, authentication_mode="password_only",
                 ui_language=pending["ui_language"],
+                email_verified=True, registration_token=token, initial_password=password,
             )
         else:
             user_id = await add_user(
@@ -11469,7 +11668,8 @@ async def verify_email(request: Request, token: str):
                 email=pending["email"],
                 role_name=pending["target_role"],
                 authentication_mode="password_only",
-                initial_password=None,  # We'll set the hash directly
+                initial_password=password, email_verified=True, registration_token=token,
+                can_change_password=True,
                 prompt_id=prompt_id if not is_user else None,
                 all_prompts_access=False,
                 public_prompts_access=landing_config.get("public_prompts_access", True) if not is_user else True,
@@ -11537,19 +11737,6 @@ async def verify_email(request: Request, token: str):
                         await revert_conn.commit()
                 except Exception as revert_err:
                     logger.error(f"Failed to revert captive status for user {user_id}: {revert_err}")
-
-        # Update password hash directly (since add_user might not handle pre-hashed passwords)
-        async with get_db_connection() as conn:
-            await conn.execute(
-                """
-                UPDATE USERS
-                SET password = ?,
-                    session_version = COALESCE(session_version, 1) + 1
-                WHERE id = ?
-                """,
-                (pending["password_hash"], user_id)
-            )
-            await conn.commit()
 
         # Grant pack access if this was a pack registration
         if pack_id:
@@ -11638,7 +11825,7 @@ async def verify_email(request: Request, token: str):
             "success": True,
             "error": None,
             "message": t("account.verification.created")
-        })
+        }, headers=_VERIFY_EMAIL_RESPONSE_HEADERS)
 
     except Exception as e:
         logger.error(f"Error creating user during verification: {e}")
@@ -11646,7 +11833,7 @@ async def verify_email(request: Request, token: str):
             "request": request,
             "success": False,
             "error": t("account.verification.failed")
-        })
+        }, headers=_VERIFY_EMAIL_RESPONSE_HEADERS)
 
 
 @app.get("/get-user-directory")
@@ -11662,10 +11849,7 @@ async def get_user_directory_endpoint(
     client_host = request.client.host if request.client else None
     is_internal = client_host in ("127.0.0.1", "::1", "localhost") if client_host else False
 
-    # Also check for X-Internal-Request header that nginx can set
-    is_nginx_internal = request.headers.get("X-Internal-Request") == "true"
-
-    if not is_internal and not is_nginx_internal:
+    if not is_internal:
         return Response(content="", status_code=403)
 
     try:
@@ -11692,12 +11876,21 @@ async def get_user_directory_endpoint(
 
         # Build the relative base path using pathlib
         padded_id = f"{prompt_id_int:07d}"
+        if any(character in prompt_name for character in ("/", "\\", "\x00")) or prompt_name in {".", ".."}:
+            return Response(status_code=400)
         relative_base_path = Path("users") / hash_prefix1 / hash_prefix2 / user_hash / "prompts" / padded_id[:3] / f"{padded_id[3:]}_{prompt_name}"
+        prompt_root = (DATA_DIR / relative_base_path).resolve()
+        if not prompt_root.is_relative_to(DATA_DIR.resolve()):
+            return Response(status_code=403)
 
         # Clean landing_section
         clean_section = landing_section.strip('/')
         if not clean_section:
             clean_section = 'home'
+        if "\\" in clean_section or "\x00" in clean_section:
+            return Response(status_code=400)
+        if not (prompt_root / clean_section).resolve().is_relative_to(prompt_root):
+            return Response(status_code=403)
 
         # Build and verify paths
         if '/' not in clean_section:
@@ -11705,7 +11898,7 @@ async def get_user_directory_endpoint(
             html_path = relative_base_path / f"{clean_section}.html"
             full_html_path = DATA_DIR / html_path
 
-            if full_html_path.is_file():
+            if full_html_path.resolve().is_relative_to(prompt_root) and full_html_path.is_file():
                 return Response(
                     content="",
                     media_type="application/json",
@@ -11719,7 +11912,7 @@ async def get_user_directory_endpoint(
         resource_path = relative_base_path / clean_section
         full_resource_path = DATA_DIR / resource_path
 
-        if full_resource_path.exists():
+        if full_resource_path.resolve().is_relative_to(prompt_root) and full_resource_path.is_file():
             return Response(
                 content="",
                 media_type="application/json",
@@ -11748,8 +11941,6 @@ async def get_user_directory_endpoint(
 async def register_submit(
     request: Request,
     email: str = Form(...),
-    password: str = Form(...),
-    password_confirm: str = Form(...),
     username: str = Form(None),
     prompt_id: int = Form(None),
     prompt_public_id: str = Form(None),
@@ -11813,25 +12004,9 @@ async def register_submit(
         prompt_id = None
         prompt_public_id = None
 
-    # Validate passwords match
-    if password != password_confirm:
-        record_failure(request, "register", email_clean)
-        return JSONResponse({
-            "status": "error",
-            "message": t("account.password.error.no_match")
-        }, status_code=400)
-
-    # Validate password strength
-    if len(password) < 8:
-        record_failure(request, "register", email_clean)
-        return JSONResponse({
-            "status": "error",
-            "message": t("account.password.error.min_length", count=8)
-        }, status_code=400)
-
     # Validate email (format + disposable domain check + MX records)
     email = email.strip().lower()
-    is_valid_email, email_error = validate_email_robust(email)
+    is_valid_email, email_error = await asyncio.to_thread(validate_email_robust, email)
     if not is_valid_email:
         record_failure(request, "register", email_clean)
         return JSONResponse({
@@ -11943,9 +12118,6 @@ async def register_submit(
         # Generate username from email
         username = generate_username_from_email(email)
 
-    # Hash password
-    password_hash = hash_password(password)
-
     # Generate verification token
     token = secrets.token_urlsafe(32)
     expires_at = datetime.now() + timedelta(hours=24)
@@ -11954,7 +12126,6 @@ async def register_submit(
     success = await create_pending_registration(
         email=email,
         username=username,
-        password_hash=password_hash,
         token=token,
         target_role=target_role,
         prompt_id=prompt_id,
@@ -12574,6 +12745,8 @@ async def update_prompt_categories(
     current_user: User = Depends(get_current_user)
 ):
     """Assign categories to a prompt."""
+    if current_user is None:
+        return unauthenticated_response()
     t = get_translator(request, current_user).t
     data = await request.json()
     category_ids = data.get("category_ids", [])
@@ -12634,6 +12807,8 @@ async def get_prompt_forced_llm(
     Returns the forced_llm_id if the prompt has a forced model configured,
     otherwise returns null. Used by create_user.html to auto-select LLM.
     """
+    if current_user is None:
+        return unauthenticated_response()
     t = Translator(getattr(current_user, "ui_language", None) or "en").t
     async with get_db_connection(readonly=True) as conn:
         async with conn.execute(
@@ -13794,6 +13969,7 @@ async def get_home_pack(pack_id: int, request: Request, current_user: User = Dep
             LEFT JOIN PROMPT_EXTENSIONS pe ON c.active_extension_id = pe.id
             WHERE c.user_id = ? AND pi.is_active = 1
               AND COALESCE(c.hidden_from_history, 0) = 0
+              AND COALESCE(c.is_scratchpad, 0) = 0
             ORDER BY c.last_activity DESC
             LIMIT 10
         ''', (pack_id, current_user.id))
@@ -13880,6 +14056,7 @@ async def get_home_prompt(prompt_id: int, request: Request, current_user: User =
             LEFT JOIN PROMPT_EXTENSIONS pe ON c.active_extension_id = pe.id
             WHERE c.user_id = ? AND c.role_id = ?
               AND COALESCE(c.hidden_from_history, 0) = 0
+              AND COALESCE(c.is_scratchpad, 0) = 0
             ORDER BY c.last_activity DESC
             LIMIT 10
         ''', (current_user.id, prompt_id))

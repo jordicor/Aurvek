@@ -17,7 +17,7 @@ from log_config import logger
 from models import User
 from integrations.applications.runtime import authorize_application_read
 from integrations.embed.models import EmbedError
-from storage_quota import StorageQuotaExceededError
+from storage_quota import StorageQuotaExceededError, get_effective_quota_bytes, get_total_usage_bytes
 
 from chat.services.attachment_uploads import (
     AttachmentValidationError, attachment_error_text,
@@ -79,6 +79,48 @@ def _write_upload_metadata_once(meta_path, metadata):
 
 def _upload_metadata_matches(existing, metadata):
     return all(existing.get(key) == metadata.get(key) for key in COMPARABLE_UPLOAD_METADATA_KEYS)
+
+
+def _staging_reservations(user_root):
+    directories = [path for path in user_root.glob("*/*") if path.is_dir()]
+    reserved = 0
+    for directory in directories:
+        meta = directory / "meta.json"
+        if meta.is_file():
+            reserved += int(_read_upload_metadata(meta)["total_size"])
+    return len(directories), reserved
+
+
+async def _reserve_staging_upload(upload_dir, metadata, current_user):
+    """Serialize new uploads with the quota ledger, across workers."""
+    async with get_db_connection() as conn:
+        await conn.execute("BEGIN IMMEDIATE")
+        meta_path = upload_dir / "meta.json"
+        if await asyncio.to_thread(meta_path.exists):
+            try:
+                existing = await asyncio.to_thread(_read_upload_metadata, meta_path)
+            except (ValueError, OSError) as exc:
+                await delete_attachment_upload_dir(upload_dir)
+                raise AttachmentValidationError("upload_corrupted") from exc
+            if not _upload_metadata_matches(existing, metadata):
+                await delete_attachment_upload_dir(upload_dir)
+                raise AttachmentValidationError("upload_changed")
+            return
+        await asyncio.to_thread(
+            prune_stale_attachment_upload_dirs,
+            ATTACHMENT_UPLOAD_CHUNK_ROOT, ATTACHMENT_UPLOAD_TTL_SECONDS,
+        )
+        count, reserved = await asyncio.to_thread(_staging_reservations, upload_dir.parent.parent)
+        if count >= 8:
+            raise AttachmentValidationError("upload_invalid")
+        quota = await get_effective_quota_bytes(conn, current_user.id)
+        if quota:
+            usage = await get_total_usage_bytes(conn, current_user.id)
+            if usage + reserved + metadata["total_size"] > quota:
+                raise StorageQuotaExceededError.web_upload(usage + reserved, quota)
+        await asyncio.to_thread(_ensure_upload_dir, upload_dir)
+        await asyncio.to_thread(_write_upload_metadata_once, meta_path, metadata)
+        await conn.commit()
 
 
 def _store_chunk_part_idempotent(part_path, data):
@@ -191,8 +233,6 @@ async def upload_attachment_chunk(
             return json_error(attachment_error_text(current_user, message), status_code=400)
 
     try:
-        upload_dir_created = await asyncio.to_thread(_ensure_upload_dir, upload_dir)
-        meta_path = upload_dir / "meta.json"
         metadata = {
             "upload_id": upload_id,
             "filename": filename,
@@ -203,28 +243,12 @@ async def upload_attachment_chunk(
             "user_id": int(current_user.id),
             "conversation_id": int(conversation_id),
         }
-        if upload_dir_created:
-            # The first arriving chunk creates the upload dir; prune here so
-            # resume sessions that skip index 0 still trigger opportunistic cleanup.
-            await asyncio.to_thread(
-                prune_stale_attachment_upload_dirs,
-                ATTACHMENT_UPLOAD_CHUNK_ROOT,
-                ATTACHMENT_UPLOAD_TTL_SECONDS,
-            )
-
-        metadata_created = await asyncio.to_thread(_write_upload_metadata_once, meta_path, metadata)
-        if not metadata_created:
-            try:
-                existing = await asyncio.to_thread(_read_upload_metadata, meta_path)
-            except Exception:
-                await delete_attachment_upload_dir(upload_dir)
-                return json_error(chat_text(current_user, "upload_corrupted"), status_code=400)
-            if not _upload_metadata_matches(existing, metadata):
-                await delete_attachment_upload_dir(upload_dir)
-                return json_error(chat_text(current_user, "upload_changed"), status_code=400)
+        await _reserve_staging_upload(upload_dir, metadata, current_user)
 
         part_path = upload_dir / f"{chunk_index:06d}.part"
         await asyncio.to_thread(_store_chunk_part_idempotent, part_path, data)
+    except StorageQuotaExceededError:
+        return json_error(chat_text(current_user, "storage_quota_exceeded"), status_code=413)
     except ValueError as exc:
         return json_error(attachment_error_text(current_user, exc), status_code=400)
     except Exception as exc:

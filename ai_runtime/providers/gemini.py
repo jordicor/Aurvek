@@ -10,6 +10,7 @@ from billing.usage_reservations import BillingReservationError
 from billing.hosted_search import prepare_hosted_search
 from ai_runtime.reasoning import ReasoningSelection, parse_reasoning_selection
 from ai_runtime.providers.gemini_capabilities import gemini_supports_temperature
+from integrations.embed.models import EmbedError
 
 
 def _gemini_thinking_config(
@@ -52,7 +53,8 @@ async def call_gemini_api(messages, model, temperature, max_tokens, prompt, conv
                           pending_attachment_refs: Optional[list[str]] = None,
                           strip_device_action_blocks: bool = False,
                           billing_reservation_id: str | None = None,
-                          reasoning_selection: ReasoningSelection | dict | str | None = None):
+                          reasoning_selection: ReasoningSelection | dict | str | None = None,
+                          tool_choice: dict | None = None):
     global stop_signals
     logger.info("Entering call_gemini_api")
     user_id = current_user.id
@@ -60,7 +62,6 @@ async def call_gemini_api(messages, model, temperature, max_tokens, prompt, conv
     hosted_prompt_billing = web_search_mode == 'native' and str(model).startswith('gemini-2.5')
     if web_search_mode == 'native' and not hosted_prompt_billing:
         from integrations.applications.billing import current_application_operation
-        from integrations.embed.models import EmbedError
         if current_application_operation(user_id) is not None:
             raise EmbedError('application_search_connector_required', 403)
 
@@ -95,6 +96,13 @@ async def call_gemini_api(messages, model, temperature, max_tokens, prompt, conv
         config.tools = [genai_types.Tool(function_declarations=tools)]
         config.automatic_function_calling = genai_types.AutomaticFunctionCallingConfig(disable=True)
         logger.info(f"[call_gemini_api] - Initialized with {len(tools)} tool declarations")
+
+    if tool_choice is not None:
+        config.tool_config = genai_types.ToolConfig(
+            function_calling_config=genai_types.FunctionCallingConfig(
+                mode=tool_choice["type"].upper(),
+            ),
+        )
 
     # Build contents from messages (can be string or structured Content objects)
     contents = messages
@@ -265,6 +273,9 @@ async def call_gemini_api(messages, model, temperature, max_tokens, prompt, conv
                     yield build_citation_event(citations, search_queries or None, widget_html)
                     logger.info(f"[call_gemini_api] - Native search: {len(citations)} citations from {len(search_queries)} queries")
 
+    except EmbedError as e:
+        yield f"data: {orjson.dumps({'error': e.code, 'error_code': e.code}).decode()}\n\n"
+        error_yielded = True
     except BillingReservationError as e:
         yield f"data: {orjson.dumps({'error': str(e), 'error_code': 'hosted_search_billing_unavailable'}).decode()}\n\n"
         error_yielded = True

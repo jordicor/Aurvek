@@ -1368,6 +1368,7 @@ test('disabled-model refusals restore the draft without overwriting another chat
             currentConversationId: activeId,
             currentModelAvailability: null,
             sendConversationId: 91,
+            scratchpadTurn: null,
             expectedLlmId: 41,
             body: { error_code: 'model_unavailable', llm_id: 41 },
             messageText_raw: 'Unsent message',

@@ -430,6 +430,10 @@ const SessionManager = {
             'X-Requested-With': 'XMLHttpRequest',
             ...options.headers
         };
+        if (isMutating && new URL(url, window.location.href).origin === window.location.origin) {
+            const csrfToken = document.querySelector('meta[name="aurvek-csrf-token"]')?.content;
+            if (csrfToken) headers['X-GPTSub-CSRF'] = csrfToken;
+        }
 
         // Add user API keys if available (for AI calls)
         // Only add to message/AI related endpoints
@@ -675,3 +679,21 @@ if (document.readyState === 'loading') {
 window.SessionManager = SessionManager;
 window.withSession = withSession;
 window.secureFetch = secureFetch;
+
+// Submit an authenticated logout without putting the CSRF proof in a URL.
+window.aurvekLogout = function (event) {
+    if (event) event.preventDefault();
+    const token = document.querySelector('meta[name="aurvek-csrf-token"]')?.content;
+    if (!token) throw new Error('The logout CSRF token is missing');
+    const form = document.createElement('form');
+    form.method = 'post';
+    form.action = '/logout';
+    const input = document.createElement('input');
+    input.type = 'hidden';
+    input.name = 'csrf_token';
+    input.value = token;
+    form.appendChild(input);
+    document.body.appendChild(form);
+    window.FormGuard?.disableUntilUnload();
+    form.submit();
+};

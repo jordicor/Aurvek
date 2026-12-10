@@ -14,6 +14,7 @@ from integrations.embed.models import EmbedError
 from log_config import logger
 from .configuration import configuration
 from .session import LiveMediaSession
+from .errors import LiveContinuityError
 
 router = APIRouter()
 _active_conversations = set()
@@ -49,6 +50,25 @@ def error_message(code):
         "live_session_already_active": "You already have a call open in this conversation. End that call first.",
         "conversation_busy": "This conversation is busy. Wait for it to finish and try again.",
         "unauthenticated": "Sign in again to start a call.",
+        "live_continuity_unconfirmed": (
+            "The voice connection could not continue safely. Your saved conversation is still here. "
+            "Start the call again to continue; you may need to repeat your last words."),
+        "live_capture_retention_failed": (
+            "Recording storage failed and the call stopped. Pending capture is kept privately for retry. "
+            "Make storage available, then start again to save it before continuing."),
+        "live_context_preparation_required": (
+            "The saved conversation needs a new context preparation before this call can continue. "
+            "Your messages and existing preparation have been kept; no history was clipped."),
+        "live_context_changed": (
+            "The saved context changed while this call was active. Start the call again to use the current authorized context."),
+        "prepared_context_source_changed": (
+            "The conversation or its access changed after preparation. Prepare the current context before continuing."),
+        "live_startup_rejected": (
+            "The voice provider rejected the session configuration. Your messages and prepared context are still saved. "
+            "Review the provider configuration and prepare a compatible context before retrying."),
+        "live_capture_origin_changed": (
+            "A pending recording belongs to an earlier assistant or access context. "
+            "Restore that authorized context before retrying this call."),
     }.get(code, "The call couldn't continue. Please try again.")
 
 
@@ -80,7 +100,8 @@ async def _serve(websocket, **kwargs):
 async def _finish(websocket, exc=None):
     if exc is not None:
         # Do not expose provider responses, credentials, or recorded media.
-        code = exc.code if isinstance(exc, EmbedError) else "live_session_failed"
+        from integrations.telephony.openai_live import OpenAILiveStartupRejected
+        code = exc.code if isinstance(exc, (EmbedError, LiveContinuityError, OpenAILiveStartupRejected)) else "live_session_failed"
         logger.warning("Native voice closed: %s (%s)", code, type(exc).__name__)
         with contextlib.suppress(Exception):
             await websocket.send_json({"event": "error", "code": code, "message": error_message(code)})

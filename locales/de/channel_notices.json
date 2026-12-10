@@ -1,4 +1,5 @@
 {
+  "application_context_in_app": "Wähle deinen Kontext in der Anwendung und kehre dann hierher zurück, um fortzufahren.",
   "phone_unknown": "Diese Telefonnummer ist auf der Plattform nicht registriert.",
   "insufficient_balance": "Unzureichendes Guthaben. Bitte lade dein Konto auf.",
   "conversation_unavailable": "Diese Unterhaltung ist nicht verfügbar.",
@@ -44,6 +45,7 @@
   "phone_required": "In deinem Konto ist keine Telefonnummer hinterlegt. Füge sie zuerst in den Kontoeinstellungen hinzu.",
   "remove_devices": "Entferne den Zugriff externer Geräte, bevor du diese Unterhaltung WhatsApp oder Telegram zuweist.",
   "conversation_locked": "Unterhaltung #{id} ist gesperrt. Verwende !new, um eine neue zu starten.",
+  "conversation_scratchpad": "Der Notizblock kann keinem externen Kanal zugewiesen werden.",
   "conversation_moved": "{platform} wurde zur Unterhaltung #{id} „{name}“ verschoben.",
   "conversation_assigned": "Unterhaltung #{id} „{name}“ wurde {platform} zugewiesen.",
   "conversation_switched": "Auf {platform} zur Unterhaltung #{id} „{name}“ gewechselt.",

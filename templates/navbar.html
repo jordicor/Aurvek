@@ -109,12 +109,7 @@
 
 <script>
   function handleLogout(event) {
-    event.preventDefault();
-    if (typeof FormGuard !== 'undefined') {
-      FormGuard.navigate('/logout', { bypass: true });
-    } else {
-      window.location.href = '/logout';
-    }
+    window.aurvekLogout(event);
   }
 </script>
 <script src="{{ get_static_url('/static/js/themeManager.js') }}"></script>

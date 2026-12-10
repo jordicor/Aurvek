@@ -43,7 +43,13 @@ async def context_db(tmp_path, monkeypatch):
             CREATE TABLE LLM(id INTEGER PRIMARY KEY, machine TEXT, model TEXT, enabled INTEGER,
                 capabilities_json TEXT);
             CREATE TABLE MESSAGES(id INTEGER PRIMARY KEY, conversation_id INTEGER,
-                type TEXT, message TEXT);
+                type TEXT, message TEXT, user_id INTEGER DEFAULT 5, date TEXT, llm_id INTEGER);
+            CREATE TABLE FILE_BLOBS(id INTEGER PRIMARY KEY, mime_detected TEXT, size_bytes INTEGER, sha256 TEXT, status TEXT);
+            CREATE TABLE FILE_ATTACHMENTS(id INTEGER PRIMARY KEY, blob_id INTEGER, conversation_id INTEGER,
+                user_id INTEGER, message_id INTEGER, status TEXT);
+            CREATE TABLE MESSAGE_VOICE_NOTES(message_id INTEGER, original_transcript TEXT, active_transcript TEXT,
+                duration_seconds REAL, retention_status TEXT);
+            CREATE TABLE PHONE_CALL_MESSAGE_LINKS(message_id INTEGER, participant TEXT, origin_channel TEXT);
             CREATE TABLE SYSTEM_PROMPT_BLOCKS(id INTEGER PRIMARY KEY, system_key TEXT,
                 content TEXT, position TEXT, condition TEXT, is_enabled INTEGER,
                 is_system INTEGER, display_order INTEGER);
@@ -66,7 +72,7 @@ async def context_db(tmp_path, monkeypatch):
                 (1, 'GPT', 'gpt-5.6-luna', 1, '{}'),
                 (2, 'Gemini', 'gemini-3.8-live', 1, '{}'),
                 (3, 'GPT', 'gpt-live-1', 1, '{}');
-            INSERT INTO MESSAGES VALUES
+            INSERT INTO MESSAGES(id,conversation_id,type,message) VALUES
                 (1, 1, 'user', '[{"type":"text","text":"Prior question"}]'),
                 (2, 1, 'bot', 'Prior confirmed answer'),
                 (3, 2, 'user', 'Another conversation private history');
@@ -170,13 +176,13 @@ async def bind_application(connection, monkeypatch, *, empty_profile=False):
     await connection.executescript("""
         CREATE TABLE APPLICATION_CONVERSATIONS(conversation_id INTEGER PRIMARY KEY,
             app_id TEXT, subject TEXT, user_id INTEGER, context_id TEXT, assistant_id TEXT,
-            prompt_id INTEGER);
+            prompt_id INTEGER, prepared_context_json TEXT);
         CREATE TABLE APPLICATION_ACCOUNTS(app_id TEXT, subject TEXT, preferences_json TEXT,
             display_name TEXT);
         CREATE TABLE APPLICATION_ASSISTANTS(app_id TEXT, assistant_id TEXT, prompt_id INTEGER,
             config_json TEXT);
         CREATE TABLE EMBED_APPS(app_id TEXT PRIMARY KEY, config_json TEXT);
-        INSERT INTO APPLICATION_CONVERSATIONS VALUES(1, 'host', 'member', 5, 'project', 'guide', 10);
+        INSERT INTO APPLICATION_CONVERSATIONS VALUES(1, 'host', 'member', 5, 'project', 'guide', 10, NULL);
     """)
     profile = {} if empty_profile else {
         "preferred_name": "Host member", "about_me": "Host-scoped biography",
@@ -305,3 +311,85 @@ async def test_live_explicitly_delegates_kb_search_and_close_without_claiming_un
     assert "confirmed final_message has not been spoken" in text
     assert "speak it in full exactly once" in text
     assert "close the session after playback completes" in text
+
+
+@pytest.mark.asyncio
+async def test_application_live_keeps_full_history_beyond_old_bootstrap_limits(context_db, monkeypatch):
+    await bind_application(context_db, monkeypatch)
+    early = "Complete earliest passage " * 400
+    await context_db.execute("UPDATE MESSAGES SET message=? WHERE id=1", (early,))
+    await context_db.executemany("INSERT INTO MESSAGES(id,conversation_id,type,message) VALUES(?,1,'user',?)",
+        [(mid, "Native turn " + str(mid) + " " + "literal " * 100) for mid in range(10, 70)])
+    config = await live_config(context_db)
+    texts = [item["content"][0]["text"] for item in config["input"]]
+    assert len(texts) == 62 and texts[0] == early
+    assert sum(map(len, texts)) > 24000
+    assert texts[-1].startswith("Native turn 69 ")
+
+
+def test_openai_live_startup_limit_is_explicit_and_never_clips():
+    rows = [{"role": "user", "content": [{"type": "input_text", "text": str(i)}]} for i in range(129)]
+    with pytest.raises(EmbedError, match="live_context_preparation_required"):
+        live.validate_openai_startup_history(rows)
+    assert len(rows) == 129 and rows[0]["content"][0]["text"] == "0"
+    live.validate_openai_startup_history(rows[:128])
+
+
+def test_live_history_text_preserves_json_literals_and_excludes_native_captures():
+    literal = '{"type":"audio_file","text":"Literal quoted JSON"}'
+    assert live.application_history_text(literal) == literal
+    assert live.application_history_text('["uno","dos"]') == '["uno","dos"]'
+    assert live.application_history_text('[{"type":"audio_file","audio_file":{"live_capture":{}}}]') == ""
+
+
+@pytest.mark.asyncio
+async def test_application_live_uses_delivered_prefix_and_each_confirmed_tail(context_db, monkeypatch):
+    from integrations.applications.prepared_context import ApplicationPreparedContextService
+    from integrations.embed import identity
+
+    await bind_application(context_db, monkeypatch)
+    # The independent delivery tests exercise actual authorization, hashes and
+    # SQLite persistence. Here the local adapter receives that trusted contract;
+    # no AI generation or provider success is simulated.
+    delivered = {"text": "Synthetic application-authored continuity note", "messages": [{"message_id": 2}]}
+    load = AsyncMock(return_value=delivered)
+    monkeypatch.setattr(ApplicationPreparedContextService, "load", load)
+    monkeypatch.setattr(identity, "get_embed_store", lambda: None)
+    await context_db.execute("UPDATE APPLICATION_CONVERSATIONS SET prepared_context_json='{}'")
+    await context_db.execute("INSERT INTO MESSAGES(id,conversation_id,type,message) VALUES(10,1,'user','New confirmed question')")
+    await context_db.execute("INSERT INTO MESSAGES(id,conversation_id,type,message) VALUES(11,1,'bot','New heard answer')")
+    await context_db.execute("INSERT INTO MESSAGES(id,conversation_id,type,message,user_id) VALUES(12,1,'user','Different owner',999)")
+    config = await live_config(context_db)
+    texts = [item["content"][0]["text"] for item in config["input"]]
+    assert len(texts) == 3 and texts[0].endswith(delivered["text"])
+    assert texts[1:] == ["New confirmed question", "New heard answer"]
+    assert [item["role"] for item in config["input"]] == ["user", "user", "assistant"]
+    load.assert_awaited_once_with(context_db, conversation_id=1, user_id=5)
+    assert (await (await context_db.execute("SELECT message FROM MESSAGES WHERE id=1")).fetchone())[0]
+
+
+
+@pytest.mark.asyncio
+async def test_general_live_keeps_legacy_single_text_object_without_auxiliary_fields(context_db):
+    await context_db.execute("UPDATE MESSAGES SET message=? WHERE id=1", (
+        json.dumps({"type": "text", "text": "Literal spoken words", "metadata": {"private": "auxiliary-only"}}),))
+    config = await live_config(context_db)
+    assert config["input"][0]["content"][0]["text"] == "Literal spoken words"
+    assert "auxiliary-only" not in str(config["input"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", ["", "Active retained transcript", "Different body wording"])
+async def test_application_live_keeps_active_transcript_and_assistant_role(context_db, monkeypatch, body):
+    await bind_application(context_db, monkeypatch)
+    content = json.dumps([{"type": "audio_file", "audio_file": {"live_capture": {"turn": 1}}},
+                          {"type": "text", "text": body}])
+    await context_db.execute("UPDATE MESSAGES SET message=?,type='assistant' WHERE id=1", (content,))
+    await context_db.execute("INSERT INTO MESSAGE_VOICE_NOTES VALUES(1,?,?,1,'retained')",
+        ("Old superseded transcript", "Active retained transcript"))
+    config = await live_config(context_db)
+    turn = config["input"][0]
+    expected = "Different body wording\n\nActive retained transcript" if body == "Different body wording" else "Active retained transcript"
+    assert turn["role"] == "assistant" and turn["content"][0]["text"] == expected
+    assert "Old superseded transcript" not in str(config["input"])
+    assert "live_capture" not in str(config["input"]) and "duration_seconds" not in str(config["input"])

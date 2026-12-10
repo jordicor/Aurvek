@@ -65,6 +65,7 @@ async def read_bounded_body(request: Request, max_bytes: int = 32768) -> bytes:
 
 class PrivateRoute(APIRoute):
     contract_version = CONTRACT_VERSION
+    max_body_bytes = 32768
 
     def get_route_handler(self):
         handler = super().get_route_handler()
@@ -72,7 +73,7 @@ class PrivateRoute(APIRoute):
         async def private_handler(request: Request):
             try:
                 if request.method == "POST":
-                    await read_bounded_body(request)
+                    await read_bounded_body(request, self.max_body_bytes)
                 response = await handler(request)
             except EmbedError as error:
                 principal = getattr(request.state, "embed_principal", None)

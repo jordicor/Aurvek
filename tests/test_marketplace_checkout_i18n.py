@@ -15,6 +15,7 @@ from markupsafe import escape
 from starlette.requests import Request
 
 from billing import discounts, usage_reservations
+from tests.financial_fixtures import fund_existing_wallets
 from i18n import LANGUAGES, Translator, get_translator
 from marketplace import config
 from marketplace.payments import checkout_webhooks
@@ -28,7 +29,9 @@ def request(payload=None, language="en", ios=False):
         return {"type": "http.request", "body": json.dumps(payload or {}).encode(), "more_body": False}
     return Request({"type": "http", "method": "POST", "path": "/checkout", "scheme": "https",
                     "server": ("fixture.test", 443), "query_string": b"",
-                    "headers": [(b"accept-language", language.encode()), (b"x-aurvek-client", b"ios" if ios else b"web")]}, receive)
+                    "session": {"gptsub_csrf_token": "c" * 40},
+                    "headers": [(b"host", b"fixture.test"), (b"origin", b"https://fixture.test"),
+                                (b"x-gptsub-csrf", b"c" * 40), (b"accept-language", language.encode()), (b"x-aurvek-client", b"ios" if ios else b"web")]}, receive)
 
 
 @pytest.fixture
@@ -43,6 +46,7 @@ def checkout_db(tmp_path, monkeypatch):
         conn.execute("INSERT INTO PACKS(id,name,slug,description,is_public,is_paid,price,status,created_by_user_id,public_id) VALUES(20,'Pack <name>','test-pack','Pack description',1,1,10,'published',1,'public-pack')")
         conn.execute("INSERT INTO PACK_ITEMS(pack_id,prompt_id) VALUES(20,10)")
         conn.execute("INSERT INTO DISCOUNTS(code,discount_value,active,usage_count,unlimited_validity) VALUES('HALF',50,1,5,1),('FREE',100,1,5,1),('TINY',99,1,5,1),('EXPIRED',50,1,5,0)")
+        fund_existing_wallets(conn)
         conn.execute("UPDATE DISCOUNTS SET validity_date='2000-01-01' WHERE code='EXPIRED'")
 
     @asynccontextmanager
@@ -91,7 +95,7 @@ async def test_checkout_locale_keeps_usd_amount_discount_reservation_and_creator
     assert args["line_items"][0]["price_data"]["currency"] == "usd"
     assert args["line_items"][0]["price_data"]["unit_amount"] == 500
     assert args["line_items"][0]["price_data"]["product_data"]["name"] == ("Prompt <name>" if kind == "prompt" else "Pack <name>")
-    assert args["metadata"]["final_amount"] == "5.0"
+    assert args["metadata"]["final_amount"] == "5.00"
     assert args["metadata"]["discount_claimed"] == "1"
     with closing(sqlite3.connect(checkout_db[0])) as conn:
         assert conn.execute("SELECT usage_count FROM DISCOUNTS WHERE code='HALF'").fetchone()[0] == 4
@@ -297,6 +301,26 @@ async def refund_purchase(kind, session_id=None, **overrides):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("previously_revoked", [False, True])
+async def test_won_purchase_dispute_restores_money_and_only_dispute_revoked_access(checkout_db, monkeypatch, previously_revoked):
+    from billing import stripe_webhooks
+    monkeypatch.setattr(stripe_webhooks, "get_db_connection", checkout_db[1])
+    set_landing_config(checkout_db[0], "pack", {"initial_balance": 4})
+    await complete_purchase("pack")
+    with closing(sqlite3.connect(checkout_db[0])) as conn, conn:
+        if previously_revoked:
+            conn.execute("UPDATE ENTITLEMENTS SET status='revoked',revoked_by_user_id=1,revoked_at=CURRENT_TIMESTAMP")
+        before = conn.execute("SELECT user_id,balance,pending_earnings FROM USER_DETAILS ORDER BY user_id").fetchall()
+    await refund_purchase("pack")
+    await stripe_webhooks._reinstate_won_dispute("checkout-pack")
+    await stripe_webhooks._reinstate_won_dispute("checkout-pack")
+    with closing(sqlite3.connect(checkout_db[0])) as conn:
+        assert conn.execute("SELECT user_id,balance,pending_earnings FROM USER_DETAILS ORDER BY user_id").fetchall() == before
+        assert conn.execute("SELECT status FROM ENTITLEMENTS").fetchone() == ("revoked" if previously_revoked else "active",)
+        assert conn.execute("SELECT status FROM PACK_PURCHASES").fetchone() == ("completed",)
+
+
+@pytest.mark.asyncio
 async def test_free_prompt_with_unfunded_creator_preserves_its_current_billing_behavior(checkout_db):
     set_landing_config(checkout_db[0], "prompt", paid_landing_config())
     with closing(sqlite3.connect(checkout_db[0])) as conn, conn:
@@ -411,9 +435,12 @@ async def test_paid_config_failure_rolls_back_and_corrected_retry_fulfills_once(
 async def test_chargeback_uses_sale_evidence_after_config_owner_and_commission_change(checkout_db, kind, initial_balance, amount, discount, credit, creator_net):
     set_landing_config(checkout_db[0], kind, paid_landing_config(initial_balance))
     with closing(sqlite3.connect(checkout_db[0])) as conn, conn:
-        conn.execute("UPDATE USER_DETAILS SET pending_earnings=70 WHERE user_id=1")
+        conn.execute("""INSERT INTO CREATOR_LEDGER(creator_id,source_ref,amount_units,kind,available_at)
+            VALUES(1,'fixture-prior-earnings',70000000000,'opening',datetime('now'))""")
         conn.execute("INSERT INTO USERS(id,username) VALUES(3,'Later owner')")
-        conn.execute("INSERT INTO USER_DETAILS(user_id,balance,pending_earnings) VALUES(3,40,45)")
+        conn.execute("INSERT INTO USER_DETAILS(user_id,balance) VALUES(3,40)")
+        conn.execute("""INSERT INTO CREATOR_LEDGER(creator_id,source_ref,amount_units,kind,available_at)
+            VALUES(3,'fixture-other-owner',45000000000,'opening',datetime('now'))""")
     assert await complete_purchase(kind, final_amount=str(amount), discount_value=str(discount), discount_code="HALF" if discount else "") == {"status": "success"}
     with closing(sqlite3.connect(checkout_db[0])) as conn, conn:
         # Legacy sales with both positive ledger records remain reversible.
@@ -469,18 +496,18 @@ async def test_historical_chargeback_requires_evidence_before_mutating_access_or
 
 
 @pytest.mark.asyncio
-async def test_pack_refund_with_no_active_prompt_uses_recorded_pending_credit(checkout_db):
+async def test_pack_without_active_prompt_rolls_back_fulfillment(checkout_db):
     set_landing_config(checkout_db[0], "pack", {"initial_balance": 4})
     with closing(sqlite3.connect(checkout_db[0])) as conn, conn:
         conn.execute("UPDATE PACK_ITEMS SET is_active=0")
-    assert await complete_purchase("pack") == {"status": "success"}
-    set_landing_config(checkout_db[0], "pack", {"initial_balance": 0})
-    assert await refund_purchase("pack") == {"status": "success"}
+    with pytest.raises(HTTPException) as rejected:
+        await complete_purchase("pack")
+    assert rejected.value.status_code == 500
     with closing(sqlite3.connect(checkout_db[0])) as conn:
         assert conn.execute("SELECT balance FROM USER_DETAILS WHERE user_id=2").fetchone()[0] == 30
         assert conn.execute("SELECT pending_earnings FROM USER_DETAILS WHERE user_id=1").fetchone()[0] == 0
-        assert conn.execute("SELECT COUNT(*) FROM CREATOR_EARNINGS").fetchone()[0] == 0
-        assert conn.execute("SELECT status FROM ENTITLEMENTS").fetchone() == ("refunded",)
+        assert conn.execute("SELECT COUNT(*) FROM PACK_PURCHASES").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM CREATOR_LEDGER").fetchone()[0] == 0
 
 
 @pytest.mark.asyncio
@@ -489,7 +516,9 @@ async def test_chargeback_records_creator_debt_after_payout_and_only_debits_avai
     assert await complete_purchase("prompt") == {"status": "success"}
     with closing(sqlite3.connect(checkout_db[0])) as conn, conn:
         # Scoped prerequisites: earnings already transferred; buyer spent funds.
-        conn.execute("UPDATE USER_DETAILS SET pending_earnings=0 WHERE user_id=1")
+        conn.execute("UPDATE CREATOR_LEDGER SET available_at=datetime('now','-1 day')")
+        conn.execute("""INSERT INTO CREATOR_LEDGER(creator_id,source_ref,amount_units,kind,available_at)
+            VALUES(1,'fixture-transfer',-1500000000,'payout',datetime('now'))""")
         conn.execute("INSERT INTO TRANSACTIONS(user_id,type,amount,balance_before,balance_after,reference_id) VALUES(1,'payout_completed',1.5,0,0,'fixture-transfer')")
         conn.execute("UPDATE USER_DETAILS SET balance=1 WHERE user_id=2")
     assert await refund_purchase("prompt") == {"status": "success"}

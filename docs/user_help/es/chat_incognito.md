@@ -13,9 +13,9 @@ keywords:
 required_role: public
 tool_visible: true
 approval_status: approved
-last_reviewed: 2026-09-07
+last_reviewed: 2026-12-09
 locale: es
-base_source_hash: 02baffbd08f98546ad0e1a55b4f8f034ba5276a03ce6f5e973f031c288f6420a
+base_source_hash: 969d9ff6474247c95830185682eb1492017641d0af1f852cb5cbe7fd072ba986
 ---
 
 ## Respuesta breve
@@ -41,8 +41,10 @@ Los chats de incógnito no aparecen en el historial y se eliminan al cerrarlos. 
 - No se pueden mover a carpetas, ramificar ni asignar a WhatsApp, Telegram o llamadas telefónicas.
 - Si el navegador se cierra inesperadamente, los datos restantes se limpian al volver a abrir el chat.
 - No leen tus recuerdos entre chats.
+- Para preguntas rápidas persistentes fuera de la lista de chats, usa el **Cajón de sastre**.
 
 ## Relacionado
 
+- chat_scratchpad
 - chat_branching
 - chat_folders

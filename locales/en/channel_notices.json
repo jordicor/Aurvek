@@ -1,4 +1,5 @@
 {
+  "application_context_in_app": "Choose your context in the application, then return here to continue.",
   "help_telegram": "*Available commands:*\n\n`!help` - Show this help message\n`!text` - Switch to text responses\n`!voice` - Switch to voice responses\n`!chats` - List your recent conversations\n`!set <id> [platform]` - Switch to a conversation\n`!prompt list` - List available prompts\n`!prompt <name|id>` - Switch prompt\n`!new` - Start a new conversation\n`!unlink` - Unlink Telegram from your account",
   "prompts_footer": "\n\nUse *!prompt <id or name>* to switch.",
   "phone_unknown": "This phone number is not registered on the platform.",
@@ -51,6 +52,7 @@
   "phone_required": "No phone number on your account. Set it in your account settings first.",
   "remove_devices": "Remove external device access before assigning this conversation to WhatsApp or Telegram.",
   "conversation_locked": "Conversation #{id} is locked. Use !new to start a fresh one.",
+  "conversation_scratchpad": "The scratchpad cannot be assigned to an external channel.",
   "conversation_moved": "Moved {platform} to conversation #{id} \"{name}\".",
   "conversation_assigned": "Assigned conversation #{id} \"{name}\" to {platform}.",
   "conversation_switched": "Switched to conversation #{id} \"{name}\" on {platform}.",

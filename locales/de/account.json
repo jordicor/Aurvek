@@ -1,4 +1,5 @@
 {
+  "deletion.reauthenticate": "Bitte melde dich erneut an, bevor du dein Konto löschst.",
   "alter_ego.create_failed": "Das Alter Ego konnte nicht erstellt werden",
   "alter_ego.created": "Alter Ego erfolgreich erstellt",
   "alter_ego.delete_failed": "Beim Löschen des Alter Egos ist ein unerwarteter Fehler aufgetreten",
@@ -81,6 +82,7 @@
   },
   "password.error.must_differ": "Das neue Passwort muss sich vom aktuellen Passwort unterscheiden",
   "password.error.no_match": "Die Passwörter stimmen nicht überein.",
+  "password.error.too_long": "Das Passwort ist zu lang.",
   "password.error.reauthenticate_to_set": "Bitte melden Sie sich erneut an, bevor Sie ein Passwort festlegen",
   "password.error.set_failed": "Fehler beim Festlegen des Passworts. Bitte versuchen Sie es erneut.",
   "password.error.set_forbidden": "Sie sind nicht berechtigt, ein Passwort festzulegen",

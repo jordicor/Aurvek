@@ -132,5 +132,9 @@
   "payout_review": "Uma tentativa de transferência anterior precisa de uma análise manual antes de poder solicitar outra transferência.",
   "payout_minimum": "O levantamento mínimo é de {minimum}. Tem {pending} pendentes.",
   "tier.vip": "VIP",
-  "tier.premium": "Premium"
+  "tier.premium": "Premium",
+  "hold_policy": "Os novos rendimentos ficam disponíveis após 30 dias. As contestações são deduzidas antes do levantamento.",
+  "pending_total": "Total pendente: {amount}",
+  "offset_debt": "Saldo a compensar: {amount}",
+  "review_balance": "A aguardar reconciliação: {amount}"
 }

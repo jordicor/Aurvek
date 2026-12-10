@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import json
 import secrets
+import sqlite3
 from datetime import datetime, timezone
 
 from integrations.embed.models import EmbedError
 from integrations.embed.store import _digest, _json, _one
 from .models import ApplicationContext, AssistantConfig, CONTRACT_VERSION, ListConversationsRequest, OpenConversationRequest
 from .schema import (SCHEMA, INTERVIEW_BINDING_SQL, column_statements, default_statements,
-                     legacy_context_id, legacy_statements, matches_interview_binding)
+                     legacy_context_id, legacy_statements, matches_interview_binding, settings_upgrade_statements,
+                     conversation_upgrade_statements)
 
 
 class ApplicationService:
@@ -21,6 +23,14 @@ class ApplicationService:
             from .authentication import initialize_authentication_schema
             await initialize_authentication_schema(connection)
             await connection.executescript(SCHEMA)
+            conversation_columns = {row[1] for row in await (await connection.execute(
+                "PRAGMA table_info(APPLICATION_CONVERSATIONS)")).fetchall()}
+            for sql in conversation_upgrade_statements(conversation_columns):
+                await connection.execute(sql)
+            columns = {row[1]: row for row in await (await connection.execute("PRAGMA table_info(APPLICATION_SETTINGS)")).fetchall()}
+            for sql in settings_upgrade_statements(columns):
+                await connection.execute(sql)
+            await connection.commit()
             from .context_source import SCHEMA as CONTEXT_SOURCE_SCHEMA
             await connection.executescript(CONTEXT_SOURCE_SCHEMA)
             from .interview_copy_schema import SCHEMA as INTERVIEW_COPY_SCHEMA
@@ -100,7 +110,7 @@ class ApplicationService:
                     ON CONFLICT(app_id,assistant_id) DO UPDATE SET
                     prompt_id=excluded.prompt_id,config_json=excluded.config_json""",
                     (app_id, config.assistant_id, config.prompt_id, config.model_dump_json()))
-            await connection.execute("""INSERT INTO APPLICATION_SETTINGS VALUES (?,?)
+            await connection.execute("""INSERT INTO APPLICATION_SETTINGS (app_id,entry_assistant_id) VALUES (?,?)
                 ON CONFLICT(app_id) DO UPDATE SET entry_assistant_id=excluded.entry_assistant_id""",
                 (app_id, entry_assistant_id))
 
@@ -149,18 +159,37 @@ class ApplicationService:
             return context_id
 
     async def find_binding(self, connection, conversation_id):
-        table = await _one(connection, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='APPLICATION_CONVERSATIONS' COLLATE NOCASE")
-        binding = await _one(connection, "SELECT * FROM APPLICATION_CONVERSATIONS WHERE conversation_id=?", (conversation_id,)) if table else None
+        try:
+            binding = await _one(
+                connection,
+                "SELECT * FROM APPLICATION_CONVERSATIONS WHERE conversation_id=?",
+                (conversation_id,),
+            )
+        except sqlite3.OperationalError as exc:
+            if str(exc).strip().lower() != "no such table: application_conversations":
+                raise
+            binding = None
         if binding:
             return binding
-        legacy = await _one(connection, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='EMBED_INTERVIEWS' COLLATE NOCASE")
-        if legacy and await _one(connection, "SELECT 1 FROM EMBED_INTERVIEWS WHERE conversation_id=?", (conversation_id,)):
+        try:
+            legacy = await _one(
+                connection,
+                "SELECT 1 FROM EMBED_INTERVIEWS WHERE conversation_id=?",
+                (conversation_id,),
+            )
+        except sqlite3.OperationalError as exc:
+            if str(exc).strip().lower() != "no such table: embed_interviews":
+                raise
+            legacy = None
+        if legacy:
             raise EmbedError("service_unavailable", 503)
         return None
 
     async def _scope(self, connection, app_id, subject, user_id, context_id, assistant_id):
         _, app = await self.store._app(connection, app_id)
         _, member = await self.store._live(connection, app_id, user_id, subject)
+        if app.prompt_id is None:
+            raise EmbedError("assistant_unavailable", 403)
         participant = await _one(connection, """SELECT p.*,c.beneficiary_ref FROM APPLICATION_PARTICIPANTS p
             JOIN APPLICATION_CONTEXTS c ON c.context_id=p.context_id AND c.app_id=p.app_id
             WHERE p.app_id=? AND p.subject=? AND p.context_id=? AND p.active=1 AND c.active=1""",
@@ -325,6 +354,9 @@ class ApplicationService:
             return await self._open_in_connection(connection, live, request, entry_channel=entry_channel)
 
     async def _open_in_connection(self, connection, live, request, *, record_operation=True, entry_channel="web"):
+        _, app = await self.store._app(connection, live.app_id)
+        if app.prompt_id is None:
+            raise EmbedError("assistant_unavailable", 403)
         # Preserve hashes of historical web opens; only non-web entry adds a key.
         content = request.model_dump(exclude={"operation_id"})
         if entry_channel != "web":
@@ -387,7 +419,9 @@ class ApplicationService:
                 raise EmbedError("membership_inactive", 403) from error
             except ValueError as error:
                 raise EmbedError("service_unavailable", 503) from error
-            await connection.execute("INSERT INTO APPLICATION_CONVERSATIONS VALUES (?,?,?,?,?,?,?,?)",
+            await connection.execute("INSERT INTO APPLICATION_CONVERSATIONS "
+                "(conversation_id,app_id,context_id,subject,user_id,assistant_id,prompt_id,created_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
                 (conversation_id, live.app_id, context_id, live.subject, live.user_id,
                  assistant_id, config.prompt_id, self.store.now()))
         context = await self._authorize_actor_destination(connection, live, conversation_id)

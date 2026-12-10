@@ -132,6 +132,69 @@ async def _grant(connection, context):
         (context.app_id, context.subject, context.context_id, context.beneficiary_ref or ''))
 
 
+def _funding_scope(identity, participant):
+    """Build a financial scope from proven rows, with no invented chat IDs."""
+    participant_capabilities = json.loads(participant["capabilities_json"])
+    return ApplicationContext(app_id=identity["app_id"], subject=identity["subject"],
+        user_id=identity["user_id"], context_id=participant["context_id"],
+        assistant_id=None, prompt_id=None, conversation_id=None,
+        membership_version=identity["membership_version"],
+        beneficiary_ref=participant["beneficiary_ref"], identity_mode=identity["identity_mode"],
+        capabilities={key: True for key, value in identity["capabilities"].items()
+                      if value is True and participant_capabilities.get(key) is True})
+
+
+async def resolve_application_funding(connection, identity, context_ref=None, *, store, payer_ref=None):
+    """Admit server work using the same grants and native reservation attribution.
+
+    The caller owns the transaction and subsequently reserves with this operation
+    bound. This helper creates neither a wallet nor a SaaS payer mapping.
+    """
+    from application_saas.identity import resolve_application_identity
+    from integrations.embed.store import _json
+    current = await resolve_application_identity(connection, identity["app_id"],
+        identity["external_user_id"], store=store, require_policy=True)
+    if (current["subject"], current["user_id"]) != (identity["subject"], identity["user_id"]):
+        raise EmbedError("application_scope_changed", 403)
+    participant = await _one(connection, """SELECT p.*,c.beneficiary_ref FROM APPLICATION_PARTICIPANTS p
+        JOIN APPLICATION_CONTEXTS c ON c.app_id=p.app_id AND c.context_id=p.context_id
+        WHERE p.app_id=? AND p.subject=? AND p.context_ref IS ? AND p.active=1 AND c.active=1""",
+        (current["app_id"], current["subject"], context_ref))
+    if participant is None and context_ref is None:
+        # A disabled personal scope deliberately blocks recreation.
+        prior = await _one(connection, """SELECT 1 FROM APPLICATION_PARTICIPANTS
+            WHERE app_id=? AND subject=? AND context_ref IS NULL""", (current["app_id"], current["subject"]))
+        if prior is None:
+            context_id = secrets.token_urlsafe(24)
+            await connection.execute("INSERT INTO APPLICATION_CONTEXTS VALUES (?,?,NULL,1)",
+                                     (context_id, current["app_id"]))
+            await connection.execute("INSERT INTO APPLICATION_PARTICIPANTS VALUES (?,?,?,NULL,1,?,NULL)",
+                (current["app_id"], context_id, current["subject"], _json(current["capabilities"])))
+            participant = {"context_id": context_id, "beneficiary_ref": None,
+                           "capabilities_json": _json(current["capabilities"])}
+    if participant is None:
+        raise EmbedError("context_unavailable", 403)
+    scope = replace(_funding_scope(current, participant), financial_payer_ref=payer_ref)
+    return await admit_application_billing_in_transaction(connection, scope)
+
+
+async def _revalidate_headless_scope(connection, scope, store):
+    from application_saas.identity import resolve_application_identity
+    account = await _one(connection, """SELECT external_user_id FROM APPLICATION_ACCOUNTS
+        WHERE app_id=? AND subject=?""", (scope.app_id, scope.subject))
+    if not account:
+        raise EmbedError("application_scope_changed", 403)
+    identity = await resolve_application_identity(connection, scope.app_id,
+        account["external_user_id"], store=store, require_policy=True)
+    participant = await _one(connection, """SELECT p.*,c.beneficiary_ref FROM APPLICATION_PARTICIPANTS p
+        JOIN APPLICATION_CONTEXTS c ON c.app_id=p.app_id AND c.context_id=p.context_id
+        WHERE p.app_id=? AND p.subject=? AND p.context_id=? AND p.active=1 AND c.active=1""",
+        (scope.app_id, scope.subject, scope.context_id))
+    if participant is None:
+        raise EmbedError("application_scope_changed", 403)
+    return replace(_funding_scope(identity, participant), financial_payer_ref=scope.financial_payer_ref)
+
+
 async def admit_application_billing_in_transaction(
     connection, context: ApplicationContext, *, expected_operation=None,
 ) -> ApplicationBillingOperation:
@@ -153,17 +216,27 @@ async def admit_application_billing_in_transaction(
     saas_bound = False
     from importlib.util import find_spec
     if find_spec('application_saas') is not None:
-        from application_saas.chat import admit_chat_funding
-        saas_bound = await admit_chat_funding(connection, context, grant)
+        if context.conversation_id is None:
+            from application_saas.admin_wallet import ApplicationAdminWallet
+            from integrations.embed.identity import get_embed_store
+            await ApplicationAdminWallet(get_embed_store()).validate_context_funding(connection, context, grant)
+        else:
+            from application_saas.chat import admit_chat_funding
+            saas_bound = await admit_chat_funding(connection, context, grant)
     payer = grant['payer_user_id']
     if grant['mode'] == 'native':
         member = await _one(connection, 'SELECT COALESCE(billing_account_id,user_id) AS payer FROM USER_DETAILS WHERE user_id=?', (context.user_id,))
         if not member:
             raise EmbedError('application_funding_unavailable', 403)
         payer = member['payer']
+    if context.conversation_id is None:
+        payer_row = await _one(connection, "SELECT is_enabled FROM USERS WHERE id=?", (payer,))
+        if not payer_row or not payer_row["is_enabled"]:
+            raise EmbedError("application_funding_unavailable", 403)
     context = replace(context, payer_user_id=int(payer))
     from .external_execution import profiles
-    external = (context.app_id in profiles() or saas_bound) and grant["mode"] == "sponsored"
+    external = (context.conversation_id is not None
+                and (context.app_id in profiles() or saas_bound) and grant["mode"] == "sponsored")
     operation = ApplicationBillingOperation(
         operation_id=secrets.token_urlsafe(24), scope=context,
         funding_grant_id=grant['grant_id'], funding_version=grant['version'],
@@ -231,6 +304,23 @@ async def verify_operation(connection, operation, user_id):
     return operation
 
 
+async def verify_execution_reservation(connection, operation, reservation_id):
+    """Verify the executor's durable ownership without renewing admission rights."""
+    from billing.usage_reservations import BillingReservationError
+    await verify_operation(connection, operation, operation.scope.user_id)
+    row = await _one(connection, """SELECT e.*,r.actor_user_id,r.billing_operation_id,r.executor,r.protocol_version,r.coordinator_service_id
+        FROM APPLICATION_SAAS_EXECUTIONS e JOIN APPLICATION_SAAS_EXECUTION_RUNTIME r USING(execution_id)
+        WHERE e.reservation_id=?""", (reservation_id,))
+    if (operation.mode != "external" or operation.scope.conversation_id is None or not row
+            or (row["app_id"], row["operation_id"], row["billing_operation_id"], row["actor_user_id"], row["payer_user_id"])
+            != (operation.scope.app_id, operation.operation_id, operation.operation_id,
+                operation.scope.user_id, operation.payer_user_id)
+            or row["source"] != "chat" or row["funding_mode"] != "managed"
+            or row["executor"] != "aurvek" or row["protocol_version"] != 2):
+        raise BillingReservationError("Application executor reservation mismatch")
+    return row
+
+
 async def revalidate_application_operation(operation, *, connection=None):
     """Recheck live admission before new work, keeping settlement independent."""
     from integrations.applications.service import ApplicationService
@@ -239,11 +329,31 @@ async def revalidate_application_operation(operation, *, connection=None):
         async with get_db_connection(readonly=True) as owned_connection:
             return await revalidate_application_operation(operation, connection=owned_connection)
     await verify_operation(connection, operation, operation.scope.user_id)
-    context = await ApplicationService(get_embed_store()).authorize_runtime_conversation(
-        connection, operation.scope.user_id, operation.scope.conversation_id)
+    if operation.scope.conversation_id is None:
+        context = await _revalidate_headless_scope(connection, operation.scope, get_embed_store())
+        payer = await _one(connection, "SELECT is_enabled FROM USERS WHERE id=?", (operation.payer_user_id,))
+        if not payer or not payer["is_enabled"]:
+            raise EmbedError("application_funding_unavailable", 403)
+    else:
+        context = await ApplicationService(get_embed_store()).authorize_runtime_conversation(
+            connection, operation.scope.user_id, operation.scope.conversation_id)
     if context is None or _scope_json(replace(context, payer_user_id=operation.payer_user_id)) != _scope_json(operation.scope):
         raise EmbedError('application_scope_changed', 403)
-    await _revalidate_funding(connection, operation)
+    grant = await _revalidate_funding(connection, operation)
+    if operation.scope.conversation_id is None:
+        from application_saas.admin_wallet import ApplicationAdminWallet
+        await ApplicationAdminWallet(get_embed_store()).validate_context_funding(connection, context, grant)
+    elif operation.mode == "external":
+        from importlib.util import find_spec
+        if find_spec("application_saas") is not None:
+            from application_saas.chat import admit_chat_funding
+            local = await admit_chat_funding(connection, context, grant)
+            if not local and await _one(connection, """SELECT 1 FROM sqlite_master
+                    WHERE type='table' AND name='APPLICATION_SAAS_EXECUTION_RUNTIME'"""):
+                admitted = await _one(connection, """SELECT 1 FROM APPLICATION_SAAS_EXECUTION_RUNTIME
+                    WHERE billing_operation_id=? AND protocol_version=2 AND executor='aurvek'""", (operation.operation_id,))
+                if admitted:
+                    raise EmbedError("application_funding_unavailable", 403)
 
 
 async def _revalidate_funding(connection, operation):
@@ -266,6 +376,7 @@ async def _revalidate_funding(connection, operation):
             or payer != operation.payer_user_id
             or grant['monthly_limit'] != operation.monthly_limit):
         raise EmbedError('application_funding_changed', 403)
+    return grant
 
 
 async def reservation_operation(connection, reservation_id):

@@ -370,7 +370,7 @@ async def call_llm_api(messages, model, temperature, max_tokens, prompt, convers
             chunks.append(str(reasoning_content))
         return chunks
 
-    logger.debug(f"call_llm_api -> messages: {messages}")
+    logger.debug("call_llm_api -> messages: %s", messages)
 
     # Configure timeout: use custom_timeout if provided, otherwise check for reasoning models
     if custom_timeout:

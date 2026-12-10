@@ -269,6 +269,27 @@ async def test_provider_failed_status_is_definitive_not_retryable_502(
 
 
 @pytest.mark.asyncio
+async def test_persistence_failure_keeps_binding_for_recovery(routes_module, monkeypatch):
+    routes, task = routes_module
+    _configure_access(monkeypatch, routes, {"id": 100, "user_id": 1, "locked": 0, "is_incognito": 0})
+    monkeypatch.setattr(routes.elevenlabs_service, "get_bound_session", AsyncMock(return_value={
+        "session_id": "provider-session", "transcript_saved_at": None,
+    }))
+    monkeypatch.setattr(routes.elevenlabs_service, "check_conversation_status", AsyncMock(return_value="done"))
+    monkeypatch.setattr(routes.elevenlabs_service, "fetch_full_transcript", AsyncMock(return_value=[
+        {"role": "user", "message": "Preserve this source"},
+    ]))
+    monkeypatch.setattr(routes.elevenlabs_service, "save_transcript_to_db", AsyncMock(side_effect=RuntimeError("storage unavailable")))
+    mark_failed = AsyncMock()
+    monkeypatch.setattr(routes, "_mark_session_failed", mark_failed)
+    with pytest.raises(routes.HTTPException) as error:
+        await routes.complete_elevenlabs_session(100, JsonRequest({"session_id": "provider-session"}), SimpleNamespace(id=1))
+    assert error.value.status_code == 503
+    mark_failed.assert_not_awaited()
+    task.send.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_completion_reconciles_valid_sdk_correction_before_persisting(
     routes_module,
     monkeypatch,

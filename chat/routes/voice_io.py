@@ -1,5 +1,4 @@
 import asyncio
-import io
 import os
 from datetime import datetime, timezone
 from pathlib import Path
@@ -9,7 +8,7 @@ import jwt
 import orjson
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect, Form
 from fastapi.responses import FileResponse, JSONResponse, Response
-from pydub import AudioSegment
+from audio_decode import MAX_AUDIO_SECONDS, decode_bounded_audio
 
 from auth import (
     get_current_user,
@@ -58,6 +57,7 @@ from chat.services.localization import chat_text, chat_error
 router = APIRouter()
 manager = ConnectionManager()
 DEFAULT_STT_LANGUAGE = "es"
+MAX_STT_UPLOAD_BYTES = 25 * 1024 * 1024
 
 
 class _LocalizedSTTError(HTTPException):
@@ -188,6 +188,9 @@ async def websocket_endpoint(websocket: WebSocket):
 
 @router.post("/api/get-tts-audio")
 async def get_tts_audio_endpoint(request: Request, current_user: User = Depends(get_current_user)):
+    if current_user is None:
+        return unauthenticated_response()
+
     data = await request.json()
     text = data.get("text")
     conversation_id = data.get("conversationId")
@@ -195,6 +198,11 @@ async def get_tts_audio_endpoint(request: Request, current_user: User = Depends(
 
     if conversation_id is None:
         return JSONResponse(status_code=400, content={"error": chat_text(current_user, "conversation_id_required")})
+
+    if not isinstance(text, str) or not 1 <= len(text) <= 100_000 or author not in {"user", "bot"}:
+        return JSONResponse(status_code=400, content={"error": chat_text(current_user, "request_failed")})
+
+    await require_conversation_access(conversation_id, current_user)
 
     try:
         if author == "user":
@@ -204,9 +212,9 @@ async def get_tts_audio_endpoint(request: Request, current_user: User = Depends(
         else:
             voice = await resolve_playback_voice(None)
 
-        text_processed = process_text_for_tts(text)
+        text_processed = await asyncio.to_thread(process_text_for_tts, text)
         profile = await get_tts_profile("webchat")
-        hash_digest = get_tts_cache_digest(text_processed, voice, profile)
+        hash_digest = get_tts_cache_digest(text_processed, voice, profile, cache_scope=f"user:{current_user.id}")
         _, full_path_opus = get_file_path(hash_digest)
 
         if os.path.exists(full_path_opus):
@@ -244,6 +252,9 @@ async def initiate_download_pdf(
         raise HTTPException(status_code=500, detail=chat_text(current_user, "permission_check_failed"))
 
     owner_id = await require_native_export(conversation_id, current_user)
+
+    from rate_limiter import require_user_action_limit
+    require_user_action_limit(current_user, "pdf_export", (20, 60))
 
     # Storage-quota soft pre-check: exports charge the conversation OWNER's
     # quota (an admin may export another user's conversation, but the file lands
@@ -377,10 +388,7 @@ def _decode_audio_duration(
     codec: str | None = None,
 ) -> float:
     """Decode an uploaded recording and return its duration off the event loop."""
-    options = {"format": audio_format}
-    if codec is not None:
-        options["codec"] = codec
-    decoded_audio = AudioSegment.from_file(io.BytesIO(content), **options)
+    decoded_audio = decode_bounded_audio(content, audio_format)
     return decoded_audio.duration_seconds
 
 
@@ -392,7 +400,9 @@ async def transcribe(request: Request, audio: UploadFile = File(None), user_id: 
         content = None
 
         if audio:
-            content = await audio.read()
+            content = await audio.read(MAX_STT_UPLOAD_BYTES + 1)
+            if len(content) > MAX_STT_UPLOAD_BYTES:
+                raise _LocalizedSTTError(status_code=413, detail=chat_text(translator, "request_failed"))
             user_agent = request.headers.get("user-agent")
             browser = get_browser(user_agent)
 
@@ -421,6 +431,8 @@ async def transcribe(request: Request, audio: UploadFile = File(None), user_id: 
 
         if audio_duration <= 0:
             raise _LocalizedSTTError(status_code=400, detail=chat_text(translator, "audio_required"))
+        if audio_duration > MAX_AUDIO_SECONDS:
+            raise _LocalizedSTTError(status_code=413, detail=chat_text(translator, "request_failed"))
 
         duration_min = audio_duration / 60
         primary_engine = (
@@ -566,11 +578,12 @@ async def get_audio(path: str, token: str):
     try:
         payload = decode_jwt_cached(token, SECRET_KEY)
         username = payload.get("username")
-        if not username:
+        if not username or payload.get("purpose") != "tts_audio" or payload.get("path") != path:
             raise HTTPException(status_code=401, detail=chat_text(current_user, "token_invalid"))
 
         current_user = await get_user_by_username(username)
-        if not current_user:
+        if (not current_user or not current_user.is_enabled
+                or payload.get("session_version") != current_user.session_version):
             raise HTTPException(status_code=401, detail=chat_text(current_user, "token_invalid"))
 
         exp = payload.get("exp")
@@ -609,7 +622,7 @@ async def get_audio(path: str, token: str):
             raise HTTPException(status_code=415, detail=chat_text(current_user, "media_type_unsupported"))
 
         response = FileResponse(str(validated_path), media_type=media_type)
-        response.headers["Cache-Control"] = f"public, max-age={int(time_until_expiration.total_seconds())}"
+        response.headers["Cache-Control"] = "private, no-store"
         response.headers["Expires"] = expiration_time.strftime("%a, %d %b %Y %H:%M:%S GMT")
         return response
 

@@ -1,4 +1,6 @@
 {
+  "execution_budget_exceeded": "Se ha alcanzado el límite de gasto aprobado. Revisa el presupuesto antes de continuar.",
+  "managed_budget_exceeded": "Se ha alcanzado el límite de gasto aprobado. Revisa el presupuesto antes de continuar.",
   "request_failed": "No se ha podido completar la solicitud. Inténtalo de nuevo.",
   "invalid_request": "Solicitud no válida. Revisa los datos e inténtalo de nuevo.",
   "unauthenticated": "No has iniciado sesión",
@@ -36,6 +38,9 @@
   "bookmark_access_denied": "No tienes permiso para marcar esta conversación",
   "application_branch_unavailable": "No se puede crear una rama de esta conversación de aplicación.",
   "incognito_branch_unavailable": "No se pueden crear ramas de conversaciones de incógnito",
+  "scratchpad_operation_unavailable": "Esta acción no está disponible en el cajón de sastre.",
+  "scratchpad_thread_not_found": "No se ha encontrado el hilo del cajón de sastre.",
+  "scratchpad_thread_extracted": "Este hilo se ha movido a un chat propio y ya no se puede continuar aquí.",
   "subscription_branch_required": "Esta conversación usa un modelo de una suscripción de ChatGPT. Conecta tu suscripción de ChatGPT para crear una rama.",
   "branch_message_not_found": "No se ha encontrado el mensaje en esta conversación",
   "branch_failed": "No se ha podido crear la rama de la conversación",

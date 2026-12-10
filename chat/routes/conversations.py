@@ -11,7 +11,7 @@ from log_config import logger
 from models import User
 
 from chat.schemas import NewConversationRequest
-from chat.services.conversations import create_conversation_core
+from chat.services.conversations import create_conversation_core, load_conversation_payload
 from chat.services.deletion import (
     close_incognito_conversation_for_user,
     delete_owned_conversation,
@@ -23,6 +23,7 @@ from chat.services.privacy import (
     mark_conversation_incognito,
 )
 from chat.services.stop_signals import stop_signals
+from chat.services.scratchpad import SCRATCHPAD_UNAVAILABLE_CODE, is_scratchpad_conversation
 from chat.services.conversation_channels import (
     channel_summary_with_legacy,
     get_conversation_channel_summaries,
@@ -124,6 +125,7 @@ async def get_conversations(
                         LEFT JOIN prompts p ON c.role_id = p.id
                         WHERE c.id IN ({placeholders}) AND c.user_id = ?{application_filter}
                           AND COALESCE(c.hidden_from_history, 0) = 0
+                          AND COALESCE(c.is_scratchpad, 0) = 0
                         ORDER BY c.last_activity DESC, c.id DESC
                     """
                     ext_params = list(external_ids) + [user_id] + blocked_ids
@@ -146,6 +148,7 @@ async def get_conversations(
                 LEFT JOIN prompts p ON c.role_id = p.id
                 WHERE c.user_id = ?{folder_condition}{external_exclude}{application_filter}
                   AND COALESCE(c.hidden_from_history, 0) = 0
+                  AND COALESCE(c.is_scratchpad, 0) = 0
             """
             params = [user_id] + folder_params + external_exclude_params + blocked_ids
 
@@ -267,101 +270,15 @@ async def start_new_conversation(
                 incognito=True,
             )
 
-        await cursor.execute(
-            """
-            SELECT c.last_activity, c.llm_id, c.role_id, c.active_extension_id,
-                   l.machine, l.model,
-                   p.name, p.forced_llm_id, p.allowed_llms, p.hide_llm_name,
-                   COALESCE(p.extensions_enabled, 0), COALESCE(p.is_paid, 0),
-                   COALESCE(p.disable_web_search, 0), COALESCE(p.force_web_search, 0),
-                   COALESCE(p.extensions_free_selection, 1)
-            FROM CONVERSATIONS c
-            LEFT JOIN LLM l ON l.id = c.llm_id
-            LEFT JOIN PROMPTS p ON p.id = c.role_id
-            WHERE c.id = ? AND c.user_id = ?
-            """,
-            (conversation_id, current_user.id),
+        response_data = await load_conversation_payload(
+            cursor,
+            conversation_id=conversation_id,
+            user_id=current_user.id,
+            default_name=chat_translator(current_user).t("chat_ui.new_chat.action"),
         )
-        conversation_row = await cursor.fetchone()
-        if not conversation_row:
+        if response_data is None:
             raise HTTPException(status_code=500, detail=chat_text(current_user, "conversation_create_failed"))
-
-        conversation_last_activity = conversation_row[0]
-        llm_id = conversation_row[1]
-        prompt_id = conversation_row[2]
-        active_extension_id = conversation_row[3]
-        machine = conversation_row[4]
-        llm_model = conversation_row[5]
-        prompt_name = conversation_row[6]
-        forced_llm_id_value = conversation_row[7]
-        allowed_llms_value = conversation_row[8]
-        hide_llm_name_value = conversation_row[9]
-        extensions_enabled_value = bool(conversation_row[10])
-        is_paid_value = bool(conversation_row[11])
-        disable_web_search_value = bool(conversation_row[12])
-        force_web_search_value = bool(conversation_row[13])
-        extensions_free_selection = bool(conversation_row[14])
-
-        active_extension_data = None
-        extensions_list = []
-        if extensions_enabled_value and prompt_id:
-            if active_extension_id:
-                await cursor.execute(
-                    "SELECT id, name, slug, description FROM PROMPT_EXTENSIONS WHERE id = ?",
-                    (active_extension_id,),
-                )
-                ext_row = await cursor.fetchone()
-                if ext_row:
-                    active_extension_data = {
-                        "id": ext_row[0],
-                        "name": ext_row[1],
-                        "slug": ext_row[2],
-                        "description": ext_row[3] or "",
-                    }
-
-            await cursor.execute(
-                """
-                SELECT id, name, slug, description
-                FROM PROMPT_EXTENSIONS
-                WHERE prompt_id = ?
-                ORDER BY display_order
-                """,
-                (prompt_id,),
-            )
-            ext_rows = await cursor.fetchall()
-            extensions_list = [
-                {"id": row[0], "name": row[1], "slug": row[2], "description": row[3] or ""}
-                for row in ext_rows
-            ]
-
         await conn.commit()
-
-        response_data = {
-            "id": conversation_id,
-            "name": chat_translator(current_user).t("chat_ui.new_chat.action"),
-            "machine": machine,
-            "prompt_name": prompt_name,
-            "locked": False,
-            "llm_id": llm_id,
-            "llm_model": llm_model,
-            "prompt_id": prompt_id,
-            "forced_llm_id": forced_llm_id_value,
-            "hide_llm_name": bool(hide_llm_name_value) if hide_llm_name_value else False,
-            "allowed_llms": orjson.loads(allowed_llms_value) if allowed_llms_value else None,
-            "extensions_enabled": extensions_enabled_value,
-            "is_paid": is_paid_value,
-            "web_search_allowed": not disable_web_search_value,
-            "web_search_forced": force_web_search_value,
-            "last_activity": conversation_last_activity,
-            "is_incognito": bool(request.incognito),
-            "hidden_from_history": bool(request.incognito),
-            "purge_on_close": bool(request.incognito),
-        }
-        if extensions_enabled_value:
-            response_data["active_extension"] = active_extension_data
-            response_data["extensions"] = extensions_list
-            response_data["extensions_free_selection"] = extensions_free_selection
-
         return JSONResponse(content=response_data, status_code=201)
 
 
@@ -607,6 +524,8 @@ async def rename_conversation(
             result = await cursor.fetchone()
             if not result or result[0] != current_user.id:
                 raise HTTPException(status_code=403, detail=chat_text(current_user, "rename_access_denied"))
+        if await is_scratchpad_conversation(conn, conversation_id):
+            raise HTTPException(status_code=400, detail=chat_text(current_user, SCRATCHPAD_UNAVAILABLE_CODE))
 
         await conn.execute(
             "UPDATE conversations SET chat_name = ? WHERE id = ?",

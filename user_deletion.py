@@ -42,6 +42,7 @@ from typing import Any
 import aiosqlite
 
 from atagia_bridge import _aurvek_user_id, get_atagia_erasure_bridge
+from billing.earnings_ledger import UNITS_PER_USD
 from billing.usage_reservations import reconcile_stale_usage_reservations
 from chat.services.privacy import delete_conversation_rows
 from common import PEPPER
@@ -124,6 +125,7 @@ _CASCADE_TABLES: list[tuple[str, str, list[str]]] = [
     ("TELEGRAM_LOG", "user_id = ?", []),
     ("PENDING_ENTITLEMENTS", "user_id = ?", []),
     ("MAGIC_LINKS", "user_id = ?", []),
+    ("NATIVE_SESSION_REVOCATIONS", "user_id = ?", []),
     (
         "PROMPT_SECTION_CONFIGS",
         "prompt_id IN (SELECT id FROM PROMPTS WHERE created_by_user_id = ?)",
@@ -397,20 +399,19 @@ async def delete_user_account(
             subscription_schema_present = True
         # Rows that WOULD be archived on execute (single-party wallet ledger).
         # Overwritten with the real archived count during the write transaction.
-        if await _table_exists(conn, "TRANSACTIONS"):
-            result.archived_transaction_count = await _count(
-                conn, "TRANSACTIONS", "user_id = ?", (uid,)
-            )
-            if result.archived_transaction_count:
-                if not PEPPER:
-                    raise RuntimeError(
-                        "PEPPER is required to pseudonymize archived financial rows"
-                    )
-                if not await _table_exists(conn, "FINANCIAL_ARCHIVE"):
-                    raise RuntimeError(
-                        "FINANCIAL_ARCHIVE table is missing; run "
-                        "migration_financial_archive.py"
-                    )
+        result.archived_transaction_count = result.table_counts.get("transactions", 0)
+        if any(result.table_counts.get(key, 0) for key in (
+            "transactions", "wallet_funds", "wallet_funding_spends"
+        )):
+            if not PEPPER:
+                raise RuntimeError(
+                    "PEPPER is required to pseudonymize archived financial rows"
+                )
+            if not await _table_exists(conn, "FINANCIAL_ARCHIVE"):
+                raise RuntimeError(
+                    "FINANCIAL_ARCHIVE table is missing; run "
+                    "migration_financial_archive.py"
+                )
         held_blob_ids = await _int_ids(
             conn,
             "SELECT DISTINCT blob_id FROM FILE_ATTACHMENTS WHERE user_id = ?",
@@ -543,6 +544,14 @@ async def delete_user_account(
                     result.status = "blocked"
                     result.reason_codes = ["application_memory_changed"]
                     result.summary = "Application memory changed during erasure; retry before deleting the account."
+                    return result
+                # A dispute may have opened while the external erasure ran.
+                result.blocking_tables = await _financial_blocks(conn, uid)
+                if result.blocking_tables:
+                    await conn.rollback()
+                    result.status = "blocked"
+                    result.reason_codes = ["financial_entanglement"]
+                    result.summary = "Financial activity changed during erasure and requires manual review."
                     return result
                 # Re-read conversation ids inside the write transaction: a
                 # conversation created after capture must not strand the USERS FK.
@@ -686,6 +695,48 @@ async def _financial_blocks(
             "creator_id = ? OR consumer_id = ? OR referral_id = ?",
             (user_id, user_id, user_id),
             [],
+        ),
+        (
+            "CREATOR_LEDGER",
+            "creator ledger entries",
+            "creator_id = ?",
+            (user_id,),
+            [],
+        ),
+        (
+            "CREATOR_LEDGER",
+            "creator ledger payout references",
+            "payout_tx_id IN (SELECT id FROM TRANSACTIONS WHERE user_id = ?)",
+            (user_id,),
+            ["TRANSACTIONS"],
+        ),
+        (
+            "REVERSED_FUNDING_SOURCES",
+            "open chargeback dispute",
+            "resolution = 'open' AND disabled_user_id = ?",
+            (user_id,),
+            [],
+        ),
+        (
+            "REVERSED_FUNDING_SOURCES",
+            "open dispute on wallet funding",
+            "resolution = 'open' AND source_ref IN (SELECT source_ref FROM WALLET_FUNDS WHERE user_id = ?)",
+            (user_id,),
+            ["WALLET_FUNDS"],
+        ),
+        (
+            "REVERSED_FUNDING_SOURCES",
+            "open dispute on wallet spend",
+            "resolution = 'open' AND source_ref IN (SELECT source_ref FROM WALLET_FUNDING_SPENDS WHERE user_id = ?)",
+            (user_id,),
+            ["WALLET_FUNDING_SPENDS"],
+        ),
+        (
+            "REVERSED_FUNDING_SOURCES",
+            "open dispute on wallet transaction",
+            "resolution = 'open' AND source_ref IN (SELECT reference_id FROM TRANSACTIONS WHERE user_id = ? AND reference_id IS NOT NULL)",
+            (user_id,),
+            ["TRANSACTIONS"],
         ),
         (
             "PROMPT_PURCHASES",
@@ -855,8 +906,11 @@ async def _capture_counts(conn: aiosqlite.Connection, user_id: int) -> dict[str,
         ("prompts", "PROMPTS", "created_by_user_id = ?"),
         ("packs", "PACKS", "created_by_user_id = ?"),
         ("transactions", "TRANSACTIONS", "user_id = ?"),
+        ("wallet_funds", "WALLET_FUNDS", "user_id = ?"),
+        ("wallet_funding_spends", "WALLET_FUNDING_SPENDS", "user_id = ?"),
         ("chat_folders", "CHAT_FOLDERS", "user_id = ?"),
         ("magic_links", "MAGIC_LINKS", "user_id = ?"),
+        ("native_session_revocations", "NATIVE_SESSION_REVOCATIONS", "user_id = ?"),
     ]
     counts: dict[str, int] = {}
     for label, table, where in specs:
@@ -1063,6 +1117,107 @@ async def _archive_transactions(conn: aiosqlite.Connection, user_id: int) -> int
     return len(rows)
 
 
+async def _archive_wallet_funding_rows(conn: aiosqlite.Connection, user_id: int) -> None:
+    """Pseudonymize and delete the user's owned WALLET_FUNDS and WALLET_FUNDING_SPENDS rows.
+
+    Only rows with user_id = user_id are archived and removed; counterparty wallet
+    lots and surviving dispute records are left intact.
+    """
+    has_funds = await _table_exists(conn, "WALLET_FUNDS")
+    has_spends = await _table_exists(conn, "WALLET_FUNDING_SPENDS")
+    if not has_funds and not has_spends:
+        return
+
+    fund_rows = []
+    if has_funds:
+        cursor = await conn.execute(
+            "SELECT id, source_ref, amount_units, remaining_units, review_required, created_at "
+            "FROM WALLET_FUNDS WHERE user_id = ?",
+            (user_id,),
+        )
+        fund_rows = await cursor.fetchall()
+
+    spend_rows = []
+    if has_spends:
+        cursor = await conn.execute(
+            "SELECT id, operation_ref, source_ref, amount_units, review_required, refunded_at "
+            "FROM WALLET_FUNDING_SPENDS WHERE user_id = ?",
+            (user_id,),
+        )
+        spend_rows = await cursor.fetchall()
+
+    if not fund_rows and not spend_rows:
+        return
+    if not await _table_exists(conn, "FINANCIAL_ARCHIVE"):
+        raise RuntimeError(
+            "FINANCIAL_ARCHIVE table is missing; run migration_financial_archive.py"
+        )
+
+    user_ref = _deleted_user_ref(user_id)
+    for row in fund_rows:
+        source_ref_fingerprint = _archive_field_fingerprint(
+            "transaction-reference",
+            row["source_ref"],
+        )
+        snapshot = {
+            "archive_format_version": 2,
+            "amount_units": row["amount_units"],
+            "remaining_units": row["remaining_units"],
+            "review_required": row["review_required"],
+            "source_ref_fingerprint": source_ref_fingerprint,
+            "created_at": row["created_at"],
+        }
+        await conn.execute(
+            "INSERT INTO FINANCIAL_ARCHIVE ("
+            "deleted_user_ref, source_table, source_row_id, amount, currency, "
+            "payment_reference, occurred_at, row_snapshot"
+            ") VALUES (?, 'WALLET_FUNDS', ?, ?, 'USD', ?, ?, ?)",
+            (
+                user_ref,
+                row["id"],
+                row["amount_units"] / UNITS_PER_USD,
+                source_ref_fingerprint,
+                row["created_at"],
+                json.dumps(snapshot),
+            ),
+        )
+    if fund_rows:
+        await conn.execute("DELETE FROM WALLET_FUNDS WHERE user_id = ?", (user_id,))
+
+    for row in spend_rows:
+        source_ref_fingerprint = _archive_field_fingerprint(
+            "transaction-reference",
+            row["source_ref"],
+        )
+        snapshot = {
+            "archive_format_version": 2,
+            "operation_ref_fingerprint": _archive_field_fingerprint(
+                "wallet-funding-operation",
+                row["operation_ref"],
+            ),
+            "source_ref_fingerprint": source_ref_fingerprint,
+            "amount_units": row["amount_units"],
+            "review_required": row["review_required"],
+            "refunded_at": row["refunded_at"],
+        }
+        await conn.execute(
+            "INSERT INTO FINANCIAL_ARCHIVE ("
+            "deleted_user_ref, source_table, source_row_id, amount, currency, "
+            "payment_reference, occurred_at, row_snapshot"
+            ") VALUES (?, 'WALLET_FUNDING_SPENDS', ?, ?, 'USD', ?, ?, ?)",
+            (
+                user_ref,
+                row["id"],
+                row["amount_units"] / UNITS_PER_USD,
+                source_ref_fingerprint,
+                row["refunded_at"],
+                json.dumps(snapshot),
+            ),
+        )
+    if spend_rows:
+        await conn.execute("DELETE FROM WALLET_FUNDING_SPENDS WHERE user_id = ?", (user_id,))
+
+
 async def _redact_counterparty_balance_transfers(
     conn: aiosqlite.Connection, user_id: int
 ) -> int:
@@ -1132,6 +1287,7 @@ async def _delete_local_rows(
     # Archive single-party wallet rows (pseudonymized) before anything else, so a
     # missing pepper or archive table fails fast before any row is removed.
     archived_transaction_count = await _archive_transactions(conn, user_id)
+    await _archive_wallet_funding_rows(conn, user_id)
 
     prompt_subq = "(SELECT id FROM PROMPTS WHERE created_by_user_id = ?)"
     pack_subq = "(SELECT id FROM PACKS WHERE created_by_user_id = ?)"
@@ -1230,6 +1386,12 @@ async def _delete_local_rows(
         (["USER_DETAILS"], "UPDATE USER_DETAILS SET billing_account_id = NULL WHERE billing_account_id = ?"),
         (["LANDING_PAGE_ANALYTICS"], "UPDATE LANDING_PAGE_ANALYTICS SET converted_user_id = NULL WHERE converted_user_id = ?"),
         (["USER_DETAILS"], "UPDATE USER_DETAILS SET created_by = NULL WHERE created_by = ?"),
+        (
+            ["REVERSED_FUNDING_SOURCES"],
+            "UPDATE REVERSED_FUNDING_SOURCES "
+            "SET disabled_user_id = NULL, disabled_session_version = NULL "
+            "WHERE disabled_user_id = ? AND resolution != 'open'",
+        ),
     ]
     for required, sql in nullifications:
         if await _all_exist(conn, required):

@@ -515,6 +515,160 @@ class SecurityTrackerAsyncTests(unittest.IsolatedAsyncioTestCase):
             await tracker.unblock_ip("203.0.113.51")
             mock_blocklist.remove_ip.assert_called_once_with("203.0.113.51")
 
+    async def test_admin_ddns_refresh_is_non_blocking_deduplicated_and_preserves_policy(self):
+        import asyncio
+        import socket
+        import threading
+        from unittest.mock import patch
+
+        started = threading.Event()
+        release = threading.Event()
+        calls: List[str] = []
+
+        def slow_gethostbyname(host: str) -> str:
+            calls.append(host)
+            started.set()
+            release.wait(timeout=5)
+            mapping = {
+                "ddns-1.example.invalid": "198.51.100.10",
+                "ddns-2.example.invalid": "198.51.100.11",
+            }
+            if host in mapping:
+                return mapping[host]
+            raise socket.gaierror("simulated failure")
+
+        orig_hosts = SecurityConfig.ADMIN_DDNS_HOSTS
+        orig_ips = SecurityConfig._admin_ips
+        orig_ts = SecurityConfig._admin_ips_last_resolved
+        orig_task = SecurityConfig._admin_ips_refresh_task
+        try:
+            SecurityConfig.ADMIN_DDNS_HOSTS = [
+                "ddns-1.example.invalid",
+                "ddns-2.example.invalid",
+            ]
+            SecurityConfig._admin_ips = set()
+            SecurityConfig._admin_ips_last_resolved = 0.0
+            SecurityConfig._admin_ips_refresh_task = None
+
+            with patch("socket.gethostbyname", side_effect=slow_gethostbyname):
+                refresh_tasks = [
+                    asyncio.create_task(SecurityConfig.get_admin_ips_async())
+                    for _ in range(5)
+                ]
+
+                # Other async tasks must continue advancing while DNS blocks in the worker thread.
+                other_task_ticks = 0
+
+                async def concurrent_work():
+                    nonlocal other_task_ticks
+                    for _ in range(5):
+                        other_task_ticks += 1
+                        await asyncio.sleep(0)
+
+                while not started.is_set():
+                    await asyncio.sleep(0.005)
+                await concurrent_work()
+                self.assertEqual(other_task_ticks, 5)
+                self.assertTrue(all(not t.done() for t in refresh_tasks))
+
+                release.set()
+                results = await asyncio.gather(*refresh_tasks)
+
+            expected = {"198.51.100.10", "198.51.100.11"}
+            for result in results:
+                self.assertEqual(result, expected)
+            # Deduplicated: 5 concurrent callers triggered only one lookup per host.
+            self.assertEqual(calls, ["ddns-1.example.invalid", "ddns-2.example.invalid"])
+
+            # Warm cache within interval triggers no DNS call.
+            with patch("socket.gethostbyname", side_effect=AssertionError("DNS should not be called")):
+                cached = await SecurityConfig.get_admin_ips_async()
+            self.assertEqual(cached, expected)
+
+            # After interval expires, total resolution failure preserves prior IPs and resets interval.
+            SecurityConfig._admin_ips_last_resolved = time.time() - SecurityConfig._ADMIN_RESOLVE_INTERVAL - 10
+            failed_calls: List[str] = []
+
+            def failing_gethostbyname(host: str) -> str:
+                failed_calls.append(host)
+                raise socket.gaierror("temporary dns failure")
+
+            with patch("socket.gethostbyname", side_effect=failing_gethostbyname):
+                preserved = await SecurityConfig.get_admin_ips_async()
+            self.assertEqual(preserved, expected)
+            self.assertEqual(failed_calls, ["ddns-1.example.invalid", "ddns-2.example.invalid"])
+
+            with patch("socket.gethostbyname", side_effect=AssertionError("Cooldown should prevent retry")):
+                still_preserved = await SecurityConfig.get_admin_ips_async()
+            self.assertEqual(still_preserved, expected)
+        finally:
+            SecurityConfig.ADMIN_DDNS_HOSTS = orig_hosts
+            SecurityConfig._admin_ips = orig_ips
+            SecurityConfig._admin_ips_last_resolved = orig_ts
+            SecurityConfig._admin_ips_refresh_task = orig_task
+
+    async def test_pack_and_store_routes_remain_exempt_from_instant_pattern_block(self):
+        from fastapi import FastAPI
+        from httpx import ASGITransport, AsyncClient
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        import middleware.security as security_mod
+
+        for path in (
+            "/p/AbCd1234/debug-tools/",
+            "/pack/AbCd1234/debug-tools/",
+            "/store/debug-studio",
+        ):
+            self.assertTrue(security_mod.is_landing_page_route(path), path)
+        self.assertFalse(security_mod.is_landing_page_route("/debug"))
+        self.assertIsNotNone(security_mod.matches_instant_block_pattern("/debug"))
+
+        tracker = SecurityTracker(
+            mode="off",
+            memory_backend=InMemorySecurityBackend(),
+            escalator=NoopEscalator(),
+        )
+        app = FastAPI()
+
+        @app.get("/pack/{pack_id}/{slug}/")
+        async def pack_page(pack_id: str, slug: str):
+            return {"ok": True}
+
+        @app.get("/store/{slug}")
+        async def store_page(slug: str):
+            return {"ok": True}
+
+        app.add_middleware(security_mod.SecurityMiddleware)
+
+        with (
+            patch.object(security_mod, "_tracker", tracker),
+            patch.object(
+                security_mod,
+                "reputation_manager",
+                SimpleNamespace(check_reputation_ban=lambda _ip: None, record_request=lambda *a, **k: None),
+            ),
+            patch.object(
+                security_mod,
+                "nginx_blocklist_manager",
+                SimpleNamespace(maybe_reload=AsyncMock(), add_ip=lambda _ip: None),
+            ),
+            patch.object(security_mod.SecurityConfig, "get_admin_ips_async", AsyncMock(return_value=set())),
+        ):
+            async with AsyncClient(
+                transport=ASGITransport(app, client=("198.51.100.42", 40000)),
+                base_url="http://example.test",
+            ) as client:
+                r1 = await client.get("/pack/AbCd1234/debug-tools/")
+                r2 = await client.get("/store/debug-studio")
+                self.assertEqual(r1.status_code, 200)
+                self.assertEqual(r2.status_code, 200)
+                self.assertFalse(await tracker.is_blocked("198.51.100.42"))
+
+                # Non-exempt /debug path is still instant-blocked.
+                r3 = await client.get("/debug")
+                self.assertEqual(r3.status_code, 403)
+                self.assertTrue(await tracker.is_blocked("198.51.100.42"))
+
 
 if __name__ == "__main__":
     unittest.main()

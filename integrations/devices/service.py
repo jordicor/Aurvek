@@ -22,6 +22,7 @@ from ai_runtime.messages import process_save_message
 from billing.usage_reservations import serialize_user_billing_response
 from chat.services.file_inputs import validate_and_compress_image
 from chat.services.conversations import create_conversation_core
+from chat.services.scratchpad import is_scratchpad_conversation
 from common import MAX_IMAGE_UPLOAD_SIZE, decrypt_api_key
 from database import get_db_connection
 from integrations.telephony.channel_context import capture_non_phone_channel_turn
@@ -314,6 +315,13 @@ async def _validate_conversation_owner(
             status_code=404,
         )
     if not allow_classic_platform:
+        # Every caller in this branch binds external devices to the conversation.
+        if await is_scratchpad_conversation(cursor, conversation_id):
+            raise DeviceValidationError(
+                "External devices cannot be attached to the scratchpad",
+                code="scratchpad_conflict",
+                status_code=409,
+            )
         classic_platform = await _classic_platform_for_conversation(
             cursor,
             conversation_id=conversation_id,

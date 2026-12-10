@@ -386,8 +386,8 @@ async def test_transcribe_audio_decode_runs_in_worker(monkeypatch) -> None:
     settled = []
     provider_calls = []
 
-    def fake_from_file(file_obj, **options):
-        decode_calls.append((file_obj.read(), options))
+    def fake_decode(content, audio_format):
+        decode_calls.append((content, audio_format))
         return SimpleNamespace(duration_seconds=60.0)
 
     async def reserve_stt_attempt(**_kwargs):
@@ -403,8 +403,8 @@ async def test_transcribe_audio_decode_runs_in_worker(monkeypatch) -> None:
     monkeypatch.setattr(voice_io, "asyncio", SimpleNamespace(to_thread=to_thread))
     monkeypatch.setattr(
         voice_io,
-        "AudioSegment",
-        SimpleNamespace(from_file=fake_from_file),
+        "decode_bounded_audio",
+        fake_decode,
     )
     monkeypatch.setattr(voice_io, "get_browser", lambda _user_agent: "chrome")
     monkeypatch.setattr(voice_io, "stt_engine", "deepgram")
@@ -426,7 +426,7 @@ async def test_transcribe_audio_decode_runs_in_worker(monkeypatch) -> None:
 
     assert result == "transcribed"
     assert to_thread.functions == [voice_io._decode_audio_duration]
-    assert decode_calls == [(b"audio", {"format": "webm", "codec": "opus"})]
+    assert decode_calls == [(b"audio", "webm")]
     assert settled == ["reservation"]
     assert provider_calls[0]["language_code"] == "de"
 
@@ -449,12 +449,8 @@ async def test_transcribe_audio_defaults_to_elevenlabs_when_engine_is_unset(
 
     monkeypatch.setattr(
         voice_io,
-        "AudioSegment",
-        SimpleNamespace(
-            from_file=lambda *_args, **_kwargs: SimpleNamespace(
-                duration_seconds=1.0
-            )
-        ),
+        "decode_bounded_audio",
+        lambda *_args, **_kwargs: SimpleNamespace(duration_seconds=1.0),
     )
     monkeypatch.setattr(voice_io, "stt_engine", None)
     monkeypatch.setattr(voice_io, "stt_fallback_enabled", False)
@@ -508,12 +504,8 @@ async def test_elevenlabs_primary_never_falls_back_to_deepgram(
 
     monkeypatch.setattr(
         voice_io,
-        "AudioSegment",
-        SimpleNamespace(
-            from_file=lambda *_args, **_kwargs: SimpleNamespace(
-                duration_seconds=1.0
-            )
-        ),
+        "decode_bounded_audio",
+        lambda *_args, **_kwargs: SimpleNamespace(duration_seconds=1.0),
     )
     monkeypatch.setattr(voice_io, "stt_engine", "elevenlabs")
     monkeypatch.setattr(voice_io, "stt_fallback_enabled", True)

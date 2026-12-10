@@ -1,4 +1,6 @@
 {
+  "execution_budget_exceeded": "Das genehmigte Ausgabenlimit wurde erreicht. Prüfe das Budget, bevor du fortfährst.",
+  "managed_budget_exceeded": "Das genehmigte Ausgabenlimit wurde erreicht. Prüfe das Budget, bevor du fortfährst.",
   "request_failed": "Die Anfrage konnte nicht abgeschlossen werden. Bitte versuchen Sie es erneut.",
   "invalid_request": "Ungültige Anfrage. Prüfen Sie Ihre Eingabe und versuchen Sie es erneut.",
   "unauthenticated": "Nicht authentifiziert",
@@ -36,6 +38,9 @@
   "bookmark_access_denied": "Sie sind nicht berechtigt, diese Unterhaltung zu markieren",
   "application_branch_unavailable": "Von dieser Anwendungsunterhaltung kann keine Verzweigung erstellt werden.",
   "incognito_branch_unavailable": "Von Inkognito-Unterhaltungen können keine Verzweigungen erstellt werden",
+  "scratchpad_operation_unavailable": "Diese Aktion ist im Notizblock nicht verfügbar.",
+  "scratchpad_thread_not_found": "Notizblock-Thread nicht gefunden.",
+  "scratchpad_thread_extracted": "Dieser Thread wurde in einen eigenen Chat verschoben und kann hier nicht mehr fortgesetzt werden.",
   "subscription_branch_required": "Diese Unterhaltung verwendet ein ChatGPT-Abonnementmodell. Verbinden Sie Ihr ChatGPT-Abonnement, um eine Verzweigung zu erstellen.",
   "branch_message_not_found": "Nachricht in dieser Unterhaltung nicht gefunden",
   "branch_failed": "Verzweigung der Unterhaltung fehlgeschlagen",

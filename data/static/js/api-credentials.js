@@ -374,7 +374,8 @@ class UserCredentialsManager {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
-                    'X-Requested-With': 'XMLHttpRequest'
+                    'X-Requested-With': 'XMLHttpRequest',
+                    'X-GPTSub-CSRF': document.querySelector('meta[name="aurvek-csrf-token"]')?.content || ''
                 },
                 credentials: 'include',
                 body: JSON.stringify({ provider, key: normalizedKey })
@@ -411,7 +412,8 @@ class UserCredentialsManager {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
-                    'X-Requested-With': 'XMLHttpRequest'
+                    'X-Requested-With': 'XMLHttpRequest',
+                    'X-GPTSub-CSRF': document.querySelector('meta[name="aurvek-csrf-token"]')?.content || ''
                 },
                 credentials: 'include',
                 body: JSON.stringify({ provider, key })
@@ -470,7 +472,8 @@ class UserCredentialsManager {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
-                    'X-Requested-With': 'XMLHttpRequest'
+                    'X-Requested-With': 'XMLHttpRequest',
+                    'X-GPTSub-CSRF': document.querySelector('meta[name="aurvek-csrf-token"]')?.content || ''
                 },
                 credentials: 'include',
                 body: JSON.stringify({ keys })
@@ -506,7 +509,8 @@ class UserCredentialsManager {
             const response = await fetch(`/api/user-credentials/${provider}`, {
                 credentials: 'include',
                 headers: {
-                    'X-Requested-With': 'XMLHttpRequest'
+                    'X-Requested-With': 'XMLHttpRequest',
+                    'X-GPTSub-CSRF': document.querySelector('meta[name="aurvek-csrf-token"]')?.content || ''
                 }
             });
             const data = await response.json();
@@ -530,7 +534,8 @@ class UserCredentialsManager {
             const response = await fetch('/api/user-credentials', {
                 credentials: 'include',
                 headers: {
-                    'X-Requested-With': 'XMLHttpRequest'
+                    'X-Requested-With': 'XMLHttpRequest',
+                    'X-GPTSub-CSRF': document.querySelector('meta[name="aurvek-csrf-token"]')?.content || ''
                 }
             });
             const data = await response.json();
@@ -567,7 +572,8 @@ class UserCredentialsManager {
                     method: 'DELETE',
                     credentials: 'include',
                     headers: {
-                        'X-Requested-With': 'XMLHttpRequest'
+                        'X-Requested-With': 'XMLHttpRequest',
+                    'X-GPTSub-CSRF': document.querySelector('meta[name="aurvek-csrf-token"]')?.content || ''
                     }
                 });
                 const result = await response.json();
@@ -609,7 +615,8 @@ class UserCredentialsManager {
                     method: 'DELETE',
                     credentials: 'include',
                     headers: {
-                        'X-Requested-With': 'XMLHttpRequest'
+                        'X-Requested-With': 'XMLHttpRequest',
+                    'X-GPTSub-CSRF': document.querySelector('meta[name="aurvek-csrf-token"]')?.content || ''
                     }
                 });
             } catch (error) {

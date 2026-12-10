@@ -1,4 +1,5 @@
 {
+  "subscription.models_auto_sync": "Your subscription models update automatically once a day. You can also update them here.",
   "account.balance": "Balance",
   "account.email": "Email Address",
   "account.email_help": "Required for magic link recovery if your magic link expires",

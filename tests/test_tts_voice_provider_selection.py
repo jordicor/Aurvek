@@ -54,10 +54,10 @@ def test_tts_cache_identity_includes_provider():
     profile = TTSProfile("model", "mp3_44100_128", 0.45, 0.89, True, [120])
 
     openai_digest = tts_module.get_tts_cache_digest(
-        "same text", _voice("openai", "shared-id"), profile
+        "same text", _voice("openai", "shared-id"), profile, cache_scope="user:1"
     )
     elevenlabs_digest = tts_module.get_tts_cache_digest(
-        "same text", _voice("elevenlabs", "shared-id"), profile
+        "same text", _voice("elevenlabs", "shared-id"), profile, cache_scope="user:1"
     )
 
     assert openai_digest != elevenlabs_digest
@@ -73,10 +73,10 @@ def test_tts_cache_identity_changes_with_audible_profile_settings():
         TTSProfile("model", "mp3_44100_128", 0.45, 0.89, False, [120]),
     ]
 
-    base_digest = tts_module.get_tts_cache_digest("text", voice, base)
+    base_digest = tts_module.get_tts_cache_digest("text", voice, base, cache_scope="user:1")
 
     assert all(
-        tts_module.get_tts_cache_digest("text", voice, profile) != base_digest
+        tts_module.get_tts_cache_digest("text", voice, profile, cache_scope="user:1") != base_digest
         for profile in variants
     )
 

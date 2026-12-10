@@ -12,6 +12,28 @@ from tools import dramatiq_tasks
 from tools.download_pdf import generate_and_save_pdf
 from tools.download_mp3 import generate_and_save_mp3
 
+
+@dramatiq.actor(queue_name="default", max_retries=3, min_backoff=5_000,
+                max_age=None, time_limit=28_860_000)
+async def whatsapp_receipt_task(receipt_id: str):
+    from integrations.whatsapp.durable import ReceiptHeld, WORKER_TIMEOUT
+    from integrations.whatsapp.worker import run_receipt
+    try:
+        await asyncio.wait_for(run_receipt(receipt_id), timeout=WORKER_TIMEOUT)
+    except ReceiptHeld as exc:
+        if str(exc) not in {"sender_busy", "receipt_busy"}:
+            raise
+        # Waiting for the previous input does not create another operation.
+        whatsapp_receipt_task.send_with_options(args=(receipt_id,), delay=5_000)
+
+
+@dramatiq.actor(queue_name="default", max_retries=3, max_age=None)
+async def recover_whatsapp_receipts_task(after: str | None = None):
+    from integrations.whatsapp.durable import enqueue_pending
+    result = await enqueue_pending(after=after)
+    if result["next_cursor"]:
+        recover_whatsapp_receipts_task.send(result["next_cursor"])
+
 # Define task to generate PDFs
 @dramatiq.actor
 def generate_pdf_task(conversation_id: int, user_id: int, is_admin: bool, ui_language: str = "en",

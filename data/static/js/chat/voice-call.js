@@ -102,7 +102,6 @@
         let localizedState = null;
         let captionPresentation = {key: 'caption'};
         const maxTrackedVoiceEvents = 100;
-        const maxTrackedVoiceTextCharacters = 8000;
         const defaultVoiceButtonTitle = voiceButton.title || tr('button_title');
         const voiceButtonTitle = () => window.AurvekEmbed ? tr('button_title') : defaultVoiceButtonTitle;
 
@@ -119,7 +118,7 @@
             if (typeof candidate !== 'string') {
                 return '';
             }
-            return candidate.trim().slice(0, maxTrackedVoiceTextCharacters);
+            return candidate.trim();
         }
 
         function normalizeVoiceEventId(value) {
@@ -1140,7 +1139,10 @@
                     } catch (_) {
                         // ignore
                     }
-                    const retryable = response.status === 425 || response.status === 502;
+                    // Retain the session and full corrections on transport or
+                    // persistence failure; never turn a failed save into loss.
+                    const retryable = [408, 413, 425, 429].includes(response.status)
+                        || response.status >= 500;
                     setLocalizedState('error', errorKey, {
                         helperKey: retryable ? 'retry_same_call' : 'cannot_complete'
                     });

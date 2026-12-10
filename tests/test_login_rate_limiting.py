@@ -47,6 +47,7 @@ def _post_login_request(
             "type": "http",
             "method": "POST",
             "path": "/login",
+            "client": ("203.0.113.10", 12345),
             "query_string": b"",
             "headers": [
                 (b"content-type", b"application/x-www-form-urlencoded"),

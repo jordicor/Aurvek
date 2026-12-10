@@ -28,7 +28,10 @@ async def _record_memory_turn_best_effort(
     user_message_id: int | None = None,
     occurred_at: str | None = None,
     incognito: bool | None = None,
+    skip_memory: bool = False,
 ) -> bool:
+    if skip_memory:
+        return False
     try:
         application_scope = await resolve_application_memory(conversation_id, user_id)
         admitted = _admitted_application_memory.get()

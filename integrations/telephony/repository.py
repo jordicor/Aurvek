@@ -868,6 +868,7 @@ class TelephonyRepository:
                 "is_incognito": await self._conversation_is_incognito(
                     conn, int(conversation_id)
                 ),
+                "is_scratchpad": bool(conversation.get("is_scratchpad")),
             }
 
     async def assign_binding(
@@ -894,6 +895,8 @@ class TelephonyRepository:
                 raise TelephonyConflictError("Conversation is locked")
             if await self._conversation_is_incognito(conn, conv_id):
                 raise TelephonyConflictError("Incognito conversations cannot be bound")
+            if bool(conversation.get("is_scratchpad")):
+                raise TelephonyConflictError("Scratchpad conversations cannot be bound")
 
             cursor = await conn.execute(
                 "SELECT * FROM PHONE_CONTACTS WHERE id = ? AND owner_user_id = ? AND active = 1",

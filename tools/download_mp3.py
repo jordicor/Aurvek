@@ -4,7 +4,6 @@ import asyncio
 import logging
 from i18n import Translator
 import os
-import subprocess
 import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -12,6 +11,7 @@ from datetime import datetime, timezone
 from io import BytesIO
 
 from dotenv import load_dotenv
+from audio_decode import decode_bounded_audio
 from pydub import AudioSegment
 
 # Import necessary functions from tts.py
@@ -86,17 +86,7 @@ _MIME_TO_PYDUB_FORMAT = {
 _PHONE_PCMU_BYTES_PER_SECOND = 8_000
 _MAX_REUSED_ORIGINAL_MESSAGE_SECONDS = 15 * 60
 _MAX_REUSED_ORIGINAL_TOTAL_SECONDS = 30 * 60
-_ATTACHMENT_DECODE_SAMPLE_RATE = 16_000
-_ATTACHMENT_DECODE_SAMPLE_WIDTH = 2
-_ATTACHMENT_DECODE_CHANNELS = 1
-_ATTACHMENT_DECODE_TIMEOUT_SECONDS = 120
-_ATTACHMENT_DECODE_MAX_SECONDS = _MAX_REUSED_ORIGINAL_MESSAGE_SECONDS + 1
-_MAX_ATTACHMENT_DECODED_BYTES = (
-    _ATTACHMENT_DECODE_MAX_SECONDS
-    * _ATTACHMENT_DECODE_SAMPLE_RATE
-    * _ATTACHMENT_DECODE_SAMPLE_WIDTH
-    * _ATTACHMENT_DECODE_CHANNELS
-)
+
 
 
 async def _discover_original_audio_sources(
@@ -265,63 +255,6 @@ def _attachment_audio_format(metadata: dict) -> str | None:
     }.get(suffix)
 
 
-def _decode_bounded_attachment_audio(
-    data: bytes,
-    audio_format: str | None,
-) -> AudioSegment:
-    """Decode untrusted compressed audio into bounded, normalized PCM."""
-    command = [
-        AudioSegment.converter,
-        "-v",
-        "error",
-        "-nostdin",
-        "-max_alloc",
-        str(64 * 1024 * 1024),
-        "-threads",
-        "1",
-    ]
-    if audio_format:
-        command.extend(("-f", audio_format))
-    command.extend(
-        (
-            "-i",
-            "pipe:0",
-            "-map",
-            "0:a:0",
-            "-vn",
-            "-sn",
-            "-dn",
-            "-t",
-            str(_ATTACHMENT_DECODE_MAX_SECONDS),
-            "-ac",
-            str(_ATTACHMENT_DECODE_CHANNELS),
-            "-ar",
-            str(_ATTACHMENT_DECODE_SAMPLE_RATE),
-            "-acodec",
-            "pcm_s16le",
-            "-f",
-            "s16le",
-            "pipe:1",
-        )
-    )
-    result = subprocess.run(
-        command,
-        input=data,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        check=False,
-        timeout=_ATTACHMENT_DECODE_TIMEOUT_SECONDS,
-    )
-    if result.returncode != 0 or not result.stdout:
-        raise RuntimeError("bounded attachment audio decode failed")
-    if len(result.stdout) > _MAX_ATTACHMENT_DECODED_BYTES:
-        raise RuntimeError("bounded attachment audio decode exceeded its limit")
-    return AudioSegment(
-        data=result.stdout,
-        sample_width=_ATTACHMENT_DECODE_SAMPLE_WIDTH,
-        frame_rate=_ATTACHMENT_DECODE_SAMPLE_RATE,
-        channels=_ATTACHMENT_DECODE_CHANNELS,
-    )
 
 
 async def _decode_original_audio(
@@ -349,7 +282,7 @@ async def _decode_original_audio(
             data, metadata = result
             audio_format = _attachment_audio_format(metadata)
             return await asyncio.to_thread(
-                _decode_bounded_attachment_audio,
+                decode_bounded_audio,
                 data,
                 audio_format,
             )
@@ -368,7 +301,7 @@ async def _decode_original_audio(
             # greetings and notices. Decode it once; never concatenate the
             # overlapping message windows from this call on success.
             return await asyncio.to_thread(
-                lambda: _decode_bounded_attachment_audio(path.read_bytes(), "mp3")
+                lambda: decode_bounded_audio(path.read_bytes(), "mp3")
             )
 
         if source.kind == "phone":
@@ -538,10 +471,10 @@ async def _resolve_export_voices(conversation, conn) -> tuple[CanonicalVoice, Ca
     return bot_voice, user_voice
 
 
-async def _refund_mp3_charges(user_id: int, charges: dict[str, int]) -> bool:
+async def _refund_mp3_charges(user_id: int, charges: dict[str, tuple[int, int]]) -> bool:
     all_refunded = True
-    for provider, characters in charges.items():
-        if not await refund_tts(user_id, characters, provider=provider):
+    for provider, (characters, charge_id) in charges.items():
+        if not await refund_tts(user_id, characters, provider=provider, charge_id=charge_id):
             all_refunded = False
             logger.critical(
                 "REFUND FAILED user_id=%s provider=%s chars=%d -- manual review needed",
@@ -555,7 +488,7 @@ async def _refund_mp3_charges(user_id: int, charges: dict[str, int]) -> bool:
 async def _charge_mp3_providers(
     user_id: int,
     characters_by_provider: dict[str, int],
-) -> dict[str, int] | None:
+) -> dict[str, tuple[int, int]] | None:
     """Reserve all provider charges, compensating earlier reservations on failure."""
     # FastAPI initializes these process-local service ids in its lifespan, but
     # Dramatiq is a separate process and never runs that lifespan. Lazily load
@@ -580,12 +513,13 @@ async def _charge_mp3_providers(
     if not await has_sufficient_balance(user_id, total_cost):
         return None
 
-    charged: dict[str, int] = {}
+    charged: dict[str, tuple[int, int]] = {}
     for provider, characters in characters_by_provider.items():
-        if not await cost_tts(user_id, characters, provider=provider):
+        charge_id = await cost_tts(user_id, characters, provider=provider)
+        if not charge_id:
             await _refund_mp3_charges(user_id, charged)
             return None
-        charged[provider] = characters
+        charged[provider] = (characters, charge_id)
     return charged
 
 async def _billed_audio_chunks(generator, chunks, provider, billing_adapter):
@@ -698,7 +632,7 @@ async def generate_and_save_mp3(conversation_id: int, user_id: int, is_admin: bo
         sum(characters_by_provider.values()),
     )
 
-    charged: dict[str, int] = {}
+    charged: dict[str, tuple[int, int]] = {}
     profile = None
     if characters_by_provider:
         profile = await get_tts_profile("mp3")

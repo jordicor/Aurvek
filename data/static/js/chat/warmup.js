@@ -169,6 +169,9 @@
     }
 
     function sendWarmup(activity, metadata) {
+        if (window.AurvekScratchpad && window.AurvekScratchpad.isActive()) {
+            return;
+        }
         const conversationId = getConversationId();
         if (!conversationId) {
             return;
@@ -212,6 +215,9 @@
     }
 
     function signal(activity, metadata) {
+        if (window.AurvekScratchpad && window.AurvekScratchpad.isActive()) {
+            return;
+        }
         const conversationId = getConversationId();
         if (!conversationId) {
             return;

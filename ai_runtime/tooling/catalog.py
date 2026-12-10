@@ -212,6 +212,39 @@ tools_in_app.append({
     "strict": True
 })
 
+tools_in_app.append({
+    "type": "function",
+    "function": {
+        "name": "search_scratchpad_history",
+        "description": (
+            "Look up earlier threads in this scratchpad conversation. "
+            "Use ONLY when the user explicitly or implicitly refers to an earlier "
+            "question or topic from this scratchpad; never call for self-contained questions. "
+            "Pass query to search by keywords, omit both query and thread_id to list recent "
+            "threads, or pass thread_id to read a specific earlier thread in detail."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Keywords to search across earlier threads in this scratchpad."
+                },
+                "thread_id": {
+                    "type": "integer",
+                    "description": "Specific earlier scratchpad thread ID to read in full."
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of threads to return (1-8, default 5)."
+                }
+            },
+            "required": [],
+            "additionalProperties": False
+        }
+    }
+})
+
 
 # Register tools defined in app.py
 for tool in tools_in_app:

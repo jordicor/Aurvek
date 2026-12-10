@@ -55,6 +55,8 @@ def verify_password(stored_password, provided_password) -> bool:
 # Function to create an access token
 def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
     to_encode = data.copy()
+    if "user_info" in to_encode:
+        to_encode.setdefault("session_id", secrets.token_urlsafe(32))
     
     # Use UTC explicitly
     current_time = datetime.now(timezone.utc)
@@ -125,7 +127,10 @@ async def get_current_user(request: Request) -> Optional[User]:
             logger.info("User revoked")
             return None
 
-        live_user = await get_user_by_id(user_id)
+        session_id = payload.get("session_id")
+        if not isinstance(session_id, str) or len(session_id) < 32:
+            return None
+        live_user = await get_user_by_id(user_id, native_session_id=session_id)
         if not live_user or not live_user.is_enabled:
             logger.info("User missing or disabled")
             return None
@@ -144,6 +149,7 @@ async def get_current_user(request: Request) -> Optional[User]:
     live_user.used_magic_link = bool(user_info.get("used_magic_link", False))
     live_user.auth_time = int(payload.get("auth_time", payload.get("iat", 0)))
     live_user.session_expires_at = int(payload.get("exp", 0))
+    live_user.native_session_id = session_id
     get_translator(request, live_user)
     return live_user
 
@@ -196,7 +202,7 @@ def create_user_from_row(row):
         is_user=None,
     )
 
-async def get_user_by_id(user_id: int) -> Optional[User]:
+async def get_user_by_id(user_id: int, *, native_session_id: str | None = None) -> Optional[User]:
     logger.info("entra en get_user_by_id")
     async with get_db_connection(readonly=True) as conn:
         query = '''
@@ -214,7 +220,11 @@ async def get_user_by_id(user_id: int) -> Optional[User]:
         LEFT JOIN VOICES v ON ud.voice_id = v.id
         WHERE u.id = ?
         '''
-        async with conn.execute(query, (user_id,)) as cursor:
+        parameters = [user_id]
+        if native_session_id is not None:
+            query += " AND NOT EXISTS (SELECT 1 FROM NATIVE_SESSION_REVOCATIONS WHERE session_id=?)"
+            parameters.append(native_session_id)
+        async with conn.execute(query, parameters) as cursor:
             row = await cursor.fetchone()
     return create_user_from_row(row) if row else None
 
@@ -295,7 +305,10 @@ async def get_current_user_from_websocket(websocket: WebSocket) -> Optional[User
             logger.info("WebSocket: User revoked")
             return None
 
-        live_user = await get_user_by_id(user_id)
+        session_id = payload.get("session_id")
+        if not isinstance(session_id, str) or len(session_id) < 32:
+            return None
+        live_user = await get_user_by_id(user_id, native_session_id=session_id)
         if not live_user or not live_user.is_enabled:
             logger.info("WebSocket: User missing or disabled")
             return None
@@ -313,6 +326,7 @@ async def get_current_user_from_websocket(websocket: WebSocket) -> Optional[User
     live_user.used_magic_link = bool(user_info.get("used_magic_link", False))
     live_user.auth_time = int(payload.get("auth_time", payload.get("iat", 0)))
     live_user.session_expires_at = int(payload.get("exp", 0))
+    live_user.native_session_id = session_id
     get_translator(websocket, live_user)
     return live_user
     
@@ -385,6 +399,18 @@ async def bump_session_version(conn, user_id: int) -> int:
     return int(row[0])
 
 
+async def revoke_native_session(user) -> None:
+    """Revoke a session family, including cookies issued by session refresh."""
+    now = int(datetime.now(timezone.utc).timestamp())
+    expires = max(user.session_expires_at, now + ACCESS_TOKEN_EXPIRE_MINUTES * 60)
+    async with get_db_connection() as conn:
+        await conn.execute("BEGIN IMMEDIATE")
+        await conn.execute("DELETE FROM NATIVE_SESSION_REVOCATIONS WHERE expires_at<?", (now,))
+        await conn.execute("INSERT OR IGNORE INTO NATIVE_SESSION_REVOCATIONS VALUES (?,?,?)",
+                           (user.native_session_id, user.id, expires))
+        await conn.commit()
+
+
 def has_recent_authentication(user: User, max_age_seconds: int = 600) -> bool:
     """Return whether the current session authenticated recently enough."""
     auth_time = int(getattr(user, "auth_time", 0) or 0)
@@ -442,35 +468,42 @@ def unauthenticated_response():
     return response
 
 
-async def generate_magic_link(user_id: int, url_path: str, request: Request, next_url: Optional[str] = None) -> str:
+async def generate_magic_link(
+    user_id: int,
+    url_path: str,
+    request: Request,
+    next_url: Optional[str] = None,
+    emailed_to: Optional[str] = None,
+) -> str:
     token = secrets.token_urlsafe(20)
     expires_at = datetime.now() + timedelta(days=3)
+    normalized_emailed_to = emailed_to.strip().lower() if emailed_to else None
     async with get_db_connection() as conn:
         cursor = await conn.cursor()
         try:
             await cursor.execute(
                 '''
-                INSERT INTO magic_links (user_id, token, expires_at)
-                VALUES (?, ?, ?)
+                INSERT INTO magic_links (user_id, token, expires_at, emailed_to)
+                VALUES (?, ?, ?, ?)
                 ON CONFLICT(user_id) DO UPDATE SET
                     token = excluded.token,
-                    expires_at = excluded.expires_at
+                    expires_at = excluded.expires_at,
+                    emailed_to = excluded.emailed_to
                 ''',
-                (user_id, token, expires_at)
+                (user_id, token, expires_at, normalized_emailed_to)
             )
         except sqlite3.OperationalError as e:
             if "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint" not in str(e):
                 raise
             await cursor.execute(
-                'UPDATE magic_links SET token = ?, expires_at = ? WHERE user_id = ?',
-                (token, expires_at, user_id)
+                'UPDATE magic_links SET token = ?, expires_at = ?, emailed_to = ? WHERE user_id = ?',
+                (token, expires_at, normalized_emailed_to, user_id)
             )
             if cursor.rowcount == 0:
                 await cursor.execute(
-                    'INSERT INTO magic_links (user_id, token, expires_at) VALUES (?, ?, ?)',
-                    (user_id, token, expires_at)
+                    'INSERT INTO magic_links (user_id, token, expires_at, emailed_to) VALUES (?, ?, ?, ?)',
+                    (user_id, token, expires_at, normalized_emailed_to)
                 )
-        await bump_session_version(conn, user_id)
         await conn.commit()
 
         query_params = {"token": token}
@@ -508,7 +541,7 @@ async def get_user_by_google_id(google_id: str) -> Optional[User]:
 
 
 async def get_user_by_email(email: str) -> Optional[User]:
-    """Get user by email address."""
+    """Resolve a proven login email, never an administrator-entered contact."""
     logger.info(f"Looking up user by email")
     async with get_db_connection(readonly=True) as conn:
         query = '''
@@ -524,11 +557,31 @@ async def get_user_by_email(email: str) -> Optional[User]:
         FROM USERS u
         LEFT JOIN USER_DETAILS ud ON u.id = ud.user_id
         LEFT JOIN VOICES v ON ud.voice_id = v.id
-        WHERE u.email = ?
+        WHERE lower(u.email) = lower(?) AND u.email_verified_at IS NOT NULL
         '''
         async with conn.execute(query, (email.lower(),)) as cursor:
             row = await cursor.fetchone()
     return create_user_from_row(row) if row else None
+
+
+async def confirm_google_email(user_id: int, google_id: str, email: str) -> None:
+    """Establish email proof on an older Google identity without inherited secrets."""
+    async with get_db_connection() as conn:
+        await conn.execute("BEGIN IMMEDIATE")
+        row = await (await conn.execute(
+            "SELECT email,email_verified_at FROM USERS WHERE id=? AND google_id=?",
+            (user_id, google_id),
+        )).fetchone()
+        if row is None:
+            raise ValueError("Google identity changed during authentication")
+        if row[1] is None:
+            # Earlier registrations could keep a password chosen before email proof.
+            await conn.execute("""UPDATE USERS SET password=NULL,
+                session_version=COALESCE(session_version,1)+1,
+                email_verified_at=CASE WHEN lower(email)=lower(?) THEN CURRENT_TIMESTAMP ELSE NULL END
+                WHERE id=?""", (email, user_id))
+            await conn.execute("DELETE FROM magic_links WHERE user_id=?", (user_id,))
+        await conn.commit()
 
 
 async def update_user_google_id(user_id: int, google_id: str, auth_provider: str = "google_linked") -> bool:

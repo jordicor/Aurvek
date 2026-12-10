@@ -132,5 +132,9 @@
   "payout_review": "Une tentative de versement précédente doit être examinée manuellement avant de pouvoir demander un autre versement.",
   "payout_minimum": "Le retrait minimum est de {minimum}. Vous avez {pending} en attente.",
   "tier.vip": "VIP",
-  "tier.premium": "Premium"
+  "tier.premium": "Premium",
+  "hold_policy": "Les nouveaux revenus sont disponibles après 30 jours. Les rétrofacturations sont déduites avant le retrait.",
+  "pending_total": "Total en attente : {amount}",
+  "offset_debt": "Solde à compenser : {amount}",
+  "review_balance": "En attente de rapprochement : {amount}"
 }

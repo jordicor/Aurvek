@@ -22,6 +22,11 @@ from auth import get_current_user
 from i18n import get_translator, template_context, Translator
 from marketplace.services.checkout_localization import discount_error_message
 from marketplace.services.acquisition import apply_landing_config_to_user
+from billing.amounts import (
+    STRIPE_MIN_AMOUNT_CENTS,
+    format_usd_cents,
+    usd_to_cents,
+)
 from billing.discounts import (
     DiscountError,
     claim_discount_usage_for_checkout,
@@ -3216,7 +3221,11 @@ async def api_purchase_pack(pack_id: int, request: Request, current_user: User =
         if not await active_cursor.fetchone():
             raise HTTPException(status_code=400, detail=translator.t("marketplace.checkout.pack_unavailable"))
 
-        original_price = float(pack["price"])
+        original_price_cents = usd_to_cents(pack["price"])
+        if original_price_cents <= 0:
+            raise HTTPException(status_code=400, detail=translator.t("marketplace.checkout.pack_free"))
+        original_price = original_price_cents / 100
+        final_amount_cents = original_price_cents
         final_amount = original_price
         discount_value = 0
 
@@ -3227,17 +3236,18 @@ async def api_purchase_pack(pack_id: int, request: Request, current_user: User =
             except DiscountError as exc:
                 raise HTTPException(status_code=exc.status_code, detail=discount_error_message(exc, translator)) from exc
             discount_value = discount.discount_value
+            final_amount_cents = discount.final_amount_cents
             final_amount = discount.final_amount
 
     # Reject amounts between $0.01-$0.49: below Stripe minimum but not a full discount
-    if 0 < final_amount < 0.50:
+    if 0 < final_amount_cents < STRIPE_MIN_AMOUNT_CENTS:
         raise HTTPException(
             status_code=400,
             detail=translator.t("marketplace.checkout.minimum_amount", amount=translator.format_currency(final_amount), minimum=translator.format_currency(0.50))
         )
 
-    # True 100% discount (final_amount == 0): process immediately without Stripe
-    if final_amount == 0:
+    # True 100% discount (final_amount_cents == 0): process immediately without Stripe
+    if final_amount_cents == 0:
         async with get_db_connection() as conn:
             # Atomic transaction: purchase + access grant + config + discount decrement
             await conn.execute("BEGIN IMMEDIATE")
@@ -3247,7 +3257,7 @@ async def api_purchase_pack(pack_id: int, request: Request, current_user: User =
                         discount = await validate_discount_code(discount_code, original_price, conn=conn)
                     except DiscountError as exc:
                         raise HTTPException(status_code=exc.status_code, detail=discount_error_message(exc, translator)) from exc
-                    if discount.final_amount != 0:
+                    if discount.final_amount_cents != 0:
                         raise HTTPException(status_code=400, detail=translator.t("marketplace.checkout.discount_incomplete"))
 
                 # Inline create_pack_purchase (avoid intermediate commit)
@@ -3352,13 +3362,14 @@ async def api_purchase_pack(pack_id: int, request: Request, current_user: User =
                 raise HTTPException(status_code=exc.status_code, detail=discount_error_message(exc, translator)) from exc
             discount_claimed = True
             discount_value = discount.discount_value
+            final_amount_cents = discount.final_amount_cents
             final_amount = discount.final_amount
-            if final_amount == 0:
+            if final_amount_cents == 0:
                 raise HTTPException(
                     status_code=400,
                     detail=translator.t("marketplace.checkout.discount_now_full"),
                 )
-            if 0 < final_amount < 0.50:
+            if 0 < final_amount_cents < STRIPE_MIN_AMOUNT_CENTS:
                 raise HTTPException(
                     status_code=400,
                     detail=translator.t("marketplace.checkout.minimum_amount", amount=translator.format_currency(final_amount), minimum=translator.format_currency(0.50))
@@ -3370,7 +3381,7 @@ async def api_purchase_pack(pack_id: int, request: Request, current_user: User =
             line_items=[{
                 'price_data': {
                     'currency': 'usd',
-                    'unit_amount': int(final_amount * 100),
+                    'unit_amount': final_amount_cents,
                     'product_data': {
                         'name': pack["name"],
                         'description': (pack["description"] or translator.t("marketplace.purchase.ai_pack"))[:500],
@@ -3386,8 +3397,8 @@ async def api_purchase_pack(pack_id: int, request: Request, current_user: User =
                 'type': 'pack_purchase',
                 'pack_id': str(pack_id),
                 'buyer_user_id': str(current_user.id),
-                'original_price': str(original_price),
-                'final_amount': str(final_amount),
+                'original_price': format_usd_cents(original_price_cents),
+                'final_amount': format_usd_cents(final_amount_cents),
                 'discount_code': discount_code,
                 'discount_value': str(discount_value),
                 'discount_claimed': '1' if discount_claimed else '0',

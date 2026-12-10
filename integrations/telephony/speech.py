@@ -512,7 +512,7 @@ async def _render_native_elevenlabs_phone_speech(
     if not synthesized_text.strip():
         raise PhoneSpeechError("phone speech text has no audible content")
     characters = len(synthesized_text)
-    cache_key = get_tts_cache_digest(synthesized_text, voice, profile)
+    cache_key = get_tts_cache_digest(synthesized_text, voice, profile, cache_scope="internal:phone")
     destination = _phone_cache_destination(cache_root, cache_key)
     cached = await _load_native_phone_cache(
         destination=destination,

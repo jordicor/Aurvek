@@ -25,6 +25,7 @@ from storage_quota import StorageQuotaExceededError, ensure_known_growth_fits
 
 from chat.schemas import BranchConversationRequest
 from chat.services.privacy import delete_message_rows, ensure_conversation_privacy_schema
+from chat.services.scratchpad import SCRATCHPAD_UNAVAILABLE_CODE, is_scratchpad_conversation
 
 from chat.services.localization import chat_text, chat_error
 
@@ -63,6 +64,15 @@ async def rollback_conversation(
         conversation = await cursor.fetchone()
         if not conversation:
             return JSONResponse(content={"success": False, "error": chat_text(current_user, "conversation_inaccessible")}, status_code=404)
+        if await is_scratchpad_conversation(conn, conversation_id):
+            return JSONResponse(
+                content={
+                    "success": False,
+                    "error": chat_text(current_user, SCRATCHPAD_UNAVAILABLE_CODE),
+                    "error_code": SCRATCHPAD_UNAVAILABLE_CODE,
+                },
+                status_code=400,
+            )
 
         cursor = await conn.execute(
             "SELECT id FROM messages WHERE conversation_id = ? AND id > ?",
@@ -113,7 +123,8 @@ async def branch_conversation(
         await cursor.execute(
             """
             SELECT id, role_id, llm_id, active_extension_id, chat_name,
-                   COALESCE(is_incognito, 0) AS is_incognito
+                   COALESCE(is_incognito, 0) AS is_incognito,
+                   COALESCE(is_scratchpad, 0) AS is_scratchpad
             FROM CONVERSATIONS WHERE id = ? AND user_id = ?
             """,
             (conversation_id, current_user.id),
@@ -128,6 +139,8 @@ async def branch_conversation(
         source_chat_name = source_conv["chat_name"]
         if bool(source_conv["is_incognito"]):
             raise HTTPException(status_code=400, detail=chat_text(current_user, "incognito_branch_unavailable"))
+        if bool(source_conv["is_scratchpad"]):
+            raise HTTPException(status_code=400, detail=chat_text(current_user, SCRATCHPAD_UNAVAILABLE_CODE))
 
         if source_role_id and not await can_user_access_prompt(current_user, source_role_id, cursor):
             raise HTTPException(status_code=403, detail=chat_text(current_user, "prompt_access_denied"))

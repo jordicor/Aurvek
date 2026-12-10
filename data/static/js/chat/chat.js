@@ -46,6 +46,14 @@ function conversationIdsMatch(left, right) {
         String(left) === String(right);
 }
 
+function getConversationViewGeneration() {
+    return conversationViewGeneration;
+}
+
+function isCurrentConversationViewGeneration(generation) {
+    return generation === conversationViewGeneration;
+}
+
 function isCurrentConversationView(conversationId, generation) {
     return generation === conversationViewGeneration &&
         conversationIdsMatch(currentConversationId, conversationId);
@@ -106,6 +114,9 @@ function beginConversationViewTransition() {
     }
     if (window.extensionSelector?.cancelPendingRequest) {
         window.extensionSelector.cancelPendingRequest();
+    }
+    if (window.AurvekScratchpad?.cancelPendingRequest) {
+        window.AurvekScratchpad.cancelPendingRequest();
     }
     return conversationViewGeneration;
 }
@@ -1182,7 +1193,7 @@ function addMessage(author, message, timestampInfo = null, isTemporary = false, 
             }
             : null;
         const originalAudio = messageObj?.original_audio_url
-            ? {url: messageObj.original_audio_url, label: window.AurvekI18n.t('chat.audio')}
+            ? {url: messageObj.original_audio_url, label: messageObj.original_audio_label || window.AurvekI18n.t('chat.audio')}
             : retainedPhoneAudio || channelProvenance?.originalAudio || null;
         const audioActionLabel = originalAudio
             ? window.AurvekI18n.t('chat.play_original')
@@ -1310,7 +1321,9 @@ function addMessage(author, message, timestampInfo = null, isTemporary = false, 
         if (retranscriptionIcon) iconContainer.appendChild(retranscriptionIcon);
         iconContainer.appendChild(bookmarkIcon);
 
-        if (author === 'bot') {
+        const isScratchpadMode = Boolean(window.AurvekScratchpad && window.AurvekScratchpad.isActive());
+
+        if (author === 'bot' && !isScratchpadMode) {
             const rollbackIcon = document.createElement('i');
             rollbackIcon.classList.add('fas', 'fa-level-up-alt', 'rollback-icon');
             rollbackIcon.style.cursor = 'pointer';
@@ -1330,8 +1343,8 @@ function addMessage(author, message, timestampInfo = null, isTemporary = false, 
 
         iconContainer.appendChild(copyIcon);
 
-        // Branch icon - appears on all messages (user and bot), hidden in Bookmarks view
-        if (!isMyBookmarksView()) {
+        // Branch icon - appears on all messages (user and bot), hidden in Bookmarks view and Scratchpad
+        if (!isMyBookmarksView() && !isScratchpadMode) {
             const branchIcon = document.createElement('i');
             branchIcon.classList.add('fas', 'fa-code-branch', 'branch-icon');
             branchIcon.style.cursor = 'pointer';
@@ -1346,6 +1359,23 @@ function addMessage(author, message, timestampInfo = null, isTemporary = false, 
             iconContainer.appendChild(branchIcon);
         }
 
+        // Scratchpad per-message reply-to-thread shortcut
+        if (isScratchpadMode && !isMyBookmarksView()) {
+            const replyThreadIcon = document.createElement('i');
+            replyThreadIcon.classList.add('fas', 'fa-reply', 'scratchpad-reply-icon');
+            replyThreadIcon.style.cursor = 'pointer';
+            replyThreadIcon.style.display = 'none';
+            window.AurvekI18n.bindAttribute(replyThreadIcon, 'title', 'chat_ui.scratchpad.reply_thread');
+            replyThreadIcon.onclick = function() {
+                const threadEl = this.closest('.scratchpad-thread');
+                const tid = threadEl ? threadEl.dataset.threadId : null;
+                if (tid && window.AurvekScratchpad) {
+                    window.AurvekScratchpad.anchorThread(tid, { focusComposer: true });
+                }
+            };
+            iconContainer.appendChild(replyThreadIcon);
+        }
+
         // Add arrow icon in bookmarks view
         if (isMyBookmarksView() && conversationId) {
             const goToConversationIcon = document.createElement('i');
@@ -1355,7 +1385,11 @@ function addMessage(author, message, timestampInfo = null, isTemporary = false, 
             window.AurvekI18n.bindAttribute(goToConversationIcon, 'title', 'chat.go_conversation');
 
             goToConversationIcon.onclick = function() {
-                continueConversation(conversationId, window.AurvekI18n.t('chat.chat_id', { id: conversationId }), 'machine', false, messageId);
+                if (messageObj?.is_scratchpad && window.AurvekScratchpad && typeof window.AurvekScratchpad.open === 'function') {
+                    window.AurvekScratchpad.open({ aroundMessageId: messageId });
+                } else {
+                    continueConversation(conversationId, window.AurvekI18n.t('chat.chat_id', { id: conversationId }), 'machine', false, messageId);
+                }
             };
 
             iconContainer.appendChild(goToConversationIcon);
@@ -1429,7 +1463,7 @@ function addMessage(author, message, timestampInfo = null, isTemporary = false, 
 
     divMessage.addEventListener('mouseover', function() {
         const messageId = this.dataset.messageId;
-        this.querySelectorAll('.fa-bookmark, .fa-copy, .fa-code-branch, .fa-level-up-alt, .fa-arrow-right').forEach(icon => {
+        this.querySelectorAll('.fa-bookmark, .fa-copy, .fa-code-branch, .fa-level-up-alt, .fa-arrow-right, .fa-reply').forEach(icon => {
             if (!icon.classList.contains('bookmarked')) {
                 if (icon.classList.contains('fa-bookmark') && !messageId) {
                     icon.style.display = 'none';
@@ -1441,7 +1475,7 @@ function addMessage(author, message, timestampInfo = null, isTemporary = false, 
     });
 
     divMessage.addEventListener('mouseout', function() {
-        this.querySelectorAll('.fa-bookmark, .fa-copy, .fa-code-branch, .fa-level-up-alt, .fa-arrow-right').forEach(icon => {
+        this.querySelectorAll('.fa-bookmark, .fa-copy, .fa-code-branch, .fa-level-up-alt, .fa-arrow-right, .fa-reply').forEach(icon => {
             if (!icon.classList.contains('bookmarked')) {
                 icon.style.display = 'none';
             }
@@ -1754,8 +1788,18 @@ function sendMessage(messageText, options = {}) {
         window.ChatWarmup.cancel();
     }
 
-    // Reset auto-scroll state when user sends a message
-    isUserScrolledUp = false;
+    const scratchpadTurn = (window.AurvekScratchpad && window.AurvekScratchpad.isActive())
+        ? window.AurvekScratchpad.prepareOutgoingTurn()
+        : null;
+    const isInPlaceChronoReply = Boolean(
+        scratchpadTurn &&
+        !scratchpadTurn.isNewThread &&
+        scratchpadTurn.threadEl &&
+        window.AurvekScratchpad?.getSort?.() === 'chronological'
+    );
+
+    // Reset auto-scroll state unless replying in-place to an earlier chronological scratchpad thread
+    isUserScrolledUp = isInPlaceChronoReply;
     updateScrollBottomBtn();
 
     // Send the compressed message with pako
@@ -1774,7 +1818,9 @@ function sendMessage(messageText, options = {}) {
             messageText_raw,
             { timestamp: convertToLocalTime(timestamp), isNewMessage: true },
             false,
-            { type: 'text', text: messageText_raw }
+            { type: 'text', text: messageText_raw },
+            false,
+            scratchpadTurn ? scratchpadTurn.container : null
         );
     }
 
@@ -1785,10 +1831,13 @@ function sendMessage(messageText, options = {}) {
         ? window.AurvekI18n.t('chat.comparing', { count: selectedMultiAiModels.length })
         : '';
 
-    addLoadingIndicator(multiAiLoadingText);
+    addLoadingIndicator(multiAiLoadingText, isInPlaceChronoReply ? scratchpadTurn.container : null);
 
     var formData = new FormData();
     formData.append('expected_llm_id', String(expectedLlmId));
+    if (scratchpadTurn && scratchpadTurn.threadId !== null) {
+        formData.append('thread_id', String(scratchpadTurn.threadId));
+    }
 
     // Compress message with pako (maximum compression level)
     const compressedMessage = pako.deflate(messageText_raw, { level: 9 });
@@ -2153,6 +2202,13 @@ function sendMessage(messageText, options = {}) {
     .then((uploadedElements) => {
         if (uploadedElements && uploadedElements.length) {
             renderedAttachmentElements = uploadedElements;
+            if (scratchpadTurn && scratchpadTurn.container) {
+                uploadedElements.forEach((el) => {
+                    if (el && el.parentElement !== scratchpadTurn.container) {
+                        scratchpadTurn.container.appendChild(el);
+                    }
+                });
+            }
             const refs = (uploadedElements.attachmentRefs || [])
                 .map((attachment) => attachment.attachment_ref)
                 .filter(Boolean);
@@ -2263,6 +2319,9 @@ function sendMessage(messageText, options = {}) {
                     if (body?.error_code === 'model_unavailable') {
                         discardUploadedRefs();
                         removeRetryEcho();
+                        if (scratchpadTurn && window.AurvekScratchpad) {
+                            window.AurvekScratchpad.onTurnFailed(scratchpadTurn, null);
+                        }
                         if (conversationIdsMatch(currentConversationId, sendConversationId)) {
                             document.getElementById('message-text').value = messageText_raw;
                             setCurrentModelAvailability(false, body.llm_id || expectedLlmId);
@@ -2280,6 +2339,9 @@ function sendMessage(messageText, options = {}) {
                     )) {
                         discardUploadedRefs();
                         removeRetryEcho();
+                        if (scratchpadTurn && window.AurvekScratchpad) {
+                            window.AurvekScratchpad.onTurnFailed(scratchpadTurn, null);
+                        }
                         if (conversationIdsMatch(
                             currentConversationId,
                             sendConversationId
@@ -2308,6 +2370,9 @@ function sendMessage(messageText, options = {}) {
                     }
                     discardUploadedRefs();
                     cleanupFailedStream(userMessageElement, botMessageElement, true);
+                    if (scratchpadTurn && window.AurvekScratchpad) {
+                        window.AurvekScratchpad.onTurnFailed(scratchpadTurn, body?.error_code || null);
+                    }
                     const msg = body?.error || body?.message || body?.detail || window.AurvekI18n.t('chat.request_failed', { status: response.status });
                     showProviderAwareError(window.AurvekI18n.t('chat.send_failed'), String(msg), body);
                     return null;
@@ -2315,6 +2380,9 @@ function sendMessage(messageText, options = {}) {
                 .catch(() => {
                     discardUploadedRefs();
                     cleanupFailedStream(userMessageElement, botMessageElement, true);
+                    if (scratchpadTurn && window.AurvekScratchpad) {
+                        window.AurvekScratchpad.onTurnFailed(scratchpadTurn, null);
+                    }
                     return extractServerError(response).then((msg) => {
                         showProviderAwareError(window.AurvekI18n.t('chat.send_failed'), String(msg));
                         return null;
@@ -2405,6 +2473,8 @@ function sendMessage(messageText, options = {}) {
         let endConversation = false;
         let newMessageId = null;
         let newUserMessageId = null;
+        let resolvedScratchpadThreadId = scratchpadTurn ? scratchpadTurn.threadId : null;
+        let resolvedScratchpadThread = null;
         let updatedChatName = null;
         let streamCitations = null;
         let queuedForActivePhone = false;
@@ -2450,7 +2520,10 @@ function sendMessage(messageText, options = {}) {
         // Add message container to main message div
         botMessageElement.appendChild(messageContentContainer);
 
-        document.getElementById('chat-messages-container').appendChild(botMessageElement);
+        const botTargetContainer = (scratchpadTurn && scratchpadTurn.container)
+            ? scratchpadTurn.container
+            : document.getElementById('chat-messages-container');
+        botTargetContainer.appendChild(botMessageElement);
 
         // Add icons to bot message
         const infoContainer = document.createElement('div');
@@ -2496,9 +2569,24 @@ function sendMessage(messageText, options = {}) {
 
         iconContainer.appendChild(audioIcon);
         iconContainer.appendChild(bookmarkIcon);
-        iconContainer.appendChild(rollbackIcon);
+        if (!scratchpadTurn) {
+            iconContainer.appendChild(rollbackIcon);
+        }
         iconContainer.appendChild(copyIcon);
-        iconContainer.appendChild(branchIcon);
+        if (!scratchpadTurn) {
+            iconContainer.appendChild(branchIcon);
+        } else {
+            const replyIcon = createIcon('fa-reply', 'none', function() {
+                const threadEl = this.closest('.scratchpad-thread');
+                const tid = threadEl ? threadEl.dataset.threadId : null;
+                if (tid && window.AurvekScratchpad) {
+                    window.AurvekScratchpad.anchorThread(tid, { focusComposer: true });
+                }
+            });
+            replyIcon.classList.add('scratchpad-reply-icon');
+            window.AurvekI18n.bindAttribute(replyIcon, 'title', 'chat_ui.scratchpad.reply_thread');
+            iconContainer.appendChild(replyIcon);
+        }
 
         const timeSpan = document.createElement('span');
         infoContainer.appendChild(iconContainer);
@@ -2527,11 +2615,26 @@ function sendMessage(messageText, options = {}) {
             return icon;
         }
 
+        let lastChronoScrollAt = 0;
+        function scrollTurnIntoView(force = false) {
+            if (isInPlaceChronoReply) {
+                const now = Date.now();
+                if (!force && now - lastChronoScrollAt < 180) return;
+                lastChronoScrollAt = now;
+                const target = botMessageElement || userMessageElement;
+                if (target && target.isConnected) {
+                    target.scrollIntoView({ behavior: 'auto', block: 'nearest' });
+                }
+                return;
+            }
+            scrollToBottomIfNeeded();
+        }
+
         removeLoadingIndicator();
         // Reset text field to original size
         document.getElementById('message-text').style.height = 'auto';
-        addLoadingIndicator(multiAiLoadingText);
-        scrollToBottomIfNeeded();
+        addLoadingIndicator(multiAiLoadingText, isInPlaceChronoReply ? scratchpadTurn.container : null);
+        scrollTurnIntoView(true);
 
         function readStream() {
             if (currentConversationId !== sendConversationId) {
@@ -2877,13 +2980,19 @@ function sendMessage(messageText, options = {}) {
 
                                 renderMarkdownIntoElement(botMessageParagraph, botMessageText);
                                 initializeNewImages(botMessageElement);
-                                scrollToBottomIfNeeded();
+                                scrollTurnIntoView();
                             } else if (parsedData.message_ids) {
 								if (parsedData.message_ids.bot) {
 									newMessageId = parsedData.message_ids.bot;
 								}
                                 if (parsedData.message_ids.user) {
                                     newUserMessageId = parsedData.message_ids.user;
+                                }
+                                if (parsedData.thread_id) {
+                                    resolvedScratchpadThreadId = parsedData.thread_id;
+                                }
+                                if (parsedData.thread) {
+                                    resolvedScratchpadThread = parsedData.thread;
                                 }
 							} else if (parsedData.type === 'web_search_citations') {
                                 streamCitations = parsedData.citations || [];
@@ -2947,7 +3056,7 @@ function sendMessage(messageText, options = {}) {
             const submitBtnEl = document.querySelector('#form-message button[type="submit"]');
             if (submitBtnEl) submitBtnEl.disabled = false;
             document.getElementById('message-text').focus();
-            scrollToBottomIfNeeded();
+            scrollTurnIntoView(true);
 
             if (streamSucceeded) {
                 isCurrentConversationEmpty = false;
@@ -2985,13 +3094,24 @@ function sendMessage(messageText, options = {}) {
                     window.multiAiManager.afterMessageSent();
                 }
 
-                // Move this conversation to the top of the sidebar
-                moveConversationToTop(sendConversationId);
+                // Move this conversation to the top of the sidebar (normal chats only)
+                if (!scratchpadTurn) {
+                    moveConversationToTop(sendConversationId);
+                } else if (window.AurvekScratchpad) {
+                    window.AurvekScratchpad.onTurnCompleted(scratchpadTurn, {
+                        threadId: resolvedScratchpadThreadId,
+                        thread: resolvedScratchpadThread,
+                        userMessageElement,
+                        botMessageElement,
+                        botText: botMessageText,
+                        userText: messageText_raw,
+                    });
+                }
 
                 // Add event listeners to show/hide icons
                 botMessageElement.addEventListener('mouseover', function() {
                     const messageId = this.dataset.messageId;
-                    this.querySelectorAll('.fa-volume-up, .fa-bookmark, .fa-copy, .fa-code-branch, .fa-level-up-alt').forEach(icon => {
+                    this.querySelectorAll('.fa-volume-up, .fa-bookmark, .fa-copy, .fa-code-branch, .fa-level-up-alt, .fa-reply').forEach(icon => {
                         if (!icon.classList.contains('bookmarked')) {
                             if (icon.classList.contains('fa-bookmark') && !messageId) {
                                 icon.style.display = 'none';
@@ -3003,12 +3123,14 @@ function sendMessage(messageText, options = {}) {
                 });
 
                 botMessageElement.addEventListener('mouseout', function() {
-                    this.querySelectorAll('.fa-volume-up, .fa-bookmark, .fa-copy, .fa-code-branch, .fa-level-up-alt').forEach(icon => {
+                    this.querySelectorAll('.fa-volume-up, .fa-bookmark, .fa-copy, .fa-code-branch, .fa-level-up-alt, .fa-reply').forEach(icon => {
                         if (!icon.classList.contains('bookmarked')) {
                             icon.style.display = 'none';
                         }
                     });
                 });
+            } else if (scratchpadTurn && window.AurvekScratchpad) {
+                window.AurvekScratchpad.onTurnFailed(scratchpadTurn, null);
             }
         });
     })
@@ -3043,6 +3165,9 @@ function sendMessage(messageText, options = {}) {
                 document.getElementById('message-text').value = messageText_raw;
                 userMessageElement.remove();
             }
+            if (scratchpadTurn && window.AurvekScratchpad) {
+                window.AurvekScratchpad.onTurnFailed(scratchpadTurn, null);
+            }
             removeLoadingIndicator();
             toggleSendButton(false);
             document.getElementById('message-text').disabled = false;
@@ -3072,6 +3197,9 @@ function sendMessage(messageText, options = {}) {
                 });
             }
             removeLoadingIndicator();
+            if (scratchpadTurn && window.AurvekScratchpad) {
+                window.AurvekScratchpad.onTurnFailed(scratchpadTurn, null);
+            }
             toggleSendButton(false);
             document.getElementById('message-text').disabled = false;
             const submitBtn = document.querySelector('#form-message button[type="submit"]');
@@ -3095,6 +3223,9 @@ function sendMessage(messageText, options = {}) {
         } else {
             discardUploadedRefs();
             cleanupFailedStream(userMessageElement, botMessageElement, true);
+            if (scratchpadTurn && window.AurvekScratchpad) {
+                window.AurvekScratchpad.onTurnFailed(scratchpadTurn, null);
+            }
             const hadAttachments = hadOutgoingAttachments;
             if (hadAttachments) {
                 showProviderAwareError(window.AurvekI18n.t('chat.message_failed'),
@@ -4652,6 +4783,9 @@ function continueConversation(
     }
 
     removeOverlay();
+    if (window.AurvekScratchpad && window.AurvekScratchpad.isActive()) {
+        window.AurvekScratchpad.exitMode();
+    }
     if (window.ChatWarmup && typeof window.ChatWarmup.resetForConversation === 'function') {
         window.ChatWarmup.resetForConversation(conversationId);
     }
@@ -5021,10 +5155,23 @@ function processMessage(
         : {};
     const messageMetadata = {
         original_audio_url: message.original_audio_url,
+        original_audio_label: message.original_audio_label,
+        is_scratchpad: Boolean(message.is_scratchpad),
         ...phoneMetadata,
         ...channelMetadata,
         ...elevenLabsVoiceMetadata
     };
+
+    // Capture spans have no ASR-aligned message body. The server supplies this
+    // label and the scoped voice URL after checking voice + STT/TTS access.
+    if (message.original_audio_is_capture && message.original_audio_url) {
+        addMessage(message.type, null, { timestamp: timestamps, isNewMessage: false }, false, {
+            type: 'text', text: message.original_audio_label, ...messageMetadata,
+            is_bookmarked: message.is_bookmarked, conversation_id: message.conversation_id
+        }, prepend, container, message.id, message.citations);
+        processedIds.add(message.id);
+        return;
+    }
 
     try {
         const parsedMessage = JSON.parse(message.message);
@@ -5235,6 +5382,11 @@ async function loadMessages(
 
         const messages = Array.isArray(data.messages) ? data.messages : [];
         const conversationInfo = data.conversation_info || {};
+        if (conversationInfo.is_scratchpad === true && window.AurvekScratchpad && !window.AurvekEmbed) {
+            releaseActiveMessageLoad(loadState, true);
+            void window.AurvekScratchpad.open({ aroundMessageId: targetMessageId || null });
+            return null;
+        }
         window.applicationConversation = conversationInfo.application
             ? {id: conversationId, application: conversationInfo.application} : null;
         setCurrentModelAvailability(conversationInfo.llm_enabled, conversationInfo.llm_id);
@@ -5347,6 +5499,9 @@ async function loadMessages(
 }
 
 function refreshActiveConversation() {
+    if (window.AurvekScratchpad && window.AurvekScratchpad.isActive()) {
+        return window.AurvekScratchpad.reloadFeed();
+    }
     if (!currentConversationId) {
         return Promise.resolve();
     }
@@ -5696,6 +5851,8 @@ function maybeCloseCurrentIncognitoBeforeLeaving() {
     return closeCurrentIncognitoConversation().then(result => result !== false);
 }
 
+window.confirmLeaveCurrentIncognito = maybeCloseCurrentIncognitoBeforeLeaving;
+
 function initIncognitoChatControls() {
     for (const id of ['save-incognito-chat-btn', 'close-incognito-chat-btn']) {
         const button = document.getElementById(id);
@@ -5831,6 +5988,7 @@ function startNewConversation(promptId = null, options = {}) {
     const reuseContextMatches = promptId === null &&
         Number.isInteger(selectedPromptId) &&
         selectedPromptId === getActiveConversationPromptId() &&
+        !(window.AurvekScratchpad && window.AurvekScratchpad.isActive()) &&
         !currentConversationIncognito &&
         !activeConversationHasExternalAccess();
 
@@ -6022,6 +6180,9 @@ function loadBookmarkedMessages() {
     }
 
     const viewGeneration = beginConversationViewTransition();
+    if (window.AurvekScratchpad && window.AurvekScratchpad.isActive()) {
+        window.AurvekScratchpad.exitMode();
+    }
     currentConversationId = null;
     notifyConversationChannelControls();
     const bookmarksController = new AbortController();
@@ -6083,7 +6244,11 @@ function loadBookmarkedMessages() {
                 name.textContent = message.chat_name || window.AurvekI18n.t('chat.chat_id', { id: message.conversation_id });
                 header.appendChild(name);
                 header.addEventListener('click', () => {
-                    continueConversation(message.conversation_id, message.chat_name);
+                    if (message.is_scratchpad && window.AurvekScratchpad && typeof window.AurvekScratchpad.open === 'function') {
+                        window.AurvekScratchpad.open();
+                    } else {
+                        continueConversation(message.conversation_id, message.chat_name);
+                    }
                 });
                 chatMessagesContainer.appendChild(header);
             }
@@ -7302,6 +7467,11 @@ class MultiAiManager {
     updateVisibility() {
         const section = document.getElementById('plus-multi-ai-section');
         if (!section) return;
+
+        if (window.AurvekScratchpad && window.AurvekScratchpad.isActive()) {
+            section.style.display = 'none';
+            return;
+        }
 
         const forcedLlmId = window.modelSelector?.forcedLlmId;
         if (forcedLlmId) {

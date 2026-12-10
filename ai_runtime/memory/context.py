@@ -43,7 +43,17 @@ async def _resolve_memory_context(
     prompt_id: int | str | None = None,
     message_id: int | str | None = None,
     incognito: bool | None = None,
+    skip_memory: bool = False,
 ) -> MemoryContextDecision:
+    if skip_memory:
+        _admitted_application_memory.set(None)
+        try:
+            provider = await get_active_memory_provider()
+        except Exception:
+            provider = "none"
+        return MemoryContextDecision(
+            full_prompt, False, "scratchpad_disabled", provider=provider
+        )
     # The persisted binding applies even when there is no browser principal.
     # Resolve before the provider fail-open block so a DB error cannot silently
     # omit the participant's brief or enable an unscoped provider read.
@@ -214,7 +224,15 @@ async def _warmup_memory_provider(
     *,
     prompt_id: int | str | None = None,
     incognito: bool | None = None,
+    skip_memory: bool = False,
 ) -> dict[str, Any]:
+    if skip_memory:
+        return {
+            "provider": "none",
+            "ready": False,
+            "atagia_ready": False,
+            "reason": "scratchpad_disabled",
+        }
     application_scope = await resolve_application_memory(conversation_id, user_id)
     try:
         if application_scope is not None and not (application_scope.reads or application_scope.write):

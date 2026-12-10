@@ -20,6 +20,7 @@ import logging
 import os
 import random
 import re
+import threading
 import time
 from collections import Counter, defaultdict, deque
 from datetime import datetime, timedelta, timezone
@@ -270,6 +271,7 @@ class SecurityConfig:
     # Landing page routes - these are user-generated content, skip pattern blocking
     # Only 404 accumulation applies to these routes
     LANDING_PAGE_PATTERNS = [
+        re.compile(r"^/(?:pack|store)/[^/]+(?:/|$)"),
         re.compile(r"^/p/[a-zA-Z0-9]{8}/"),      # Public landing pages: /p/{public_id}/{slug}/
         re.compile(r"^/\d+/[^/]+/"),             # Legacy prompt routes: /{prompt_id}/{prompt_name}/
     ]
@@ -301,11 +303,16 @@ class SecurityConfig:
     _admin_ips: Set[str] = set()
     _admin_ips_last_resolved: float = 0.0
     _ADMIN_RESOLVE_INTERVAL: int = 300  # Re-resolve every 5 minutes
+    _admin_ips_refresh_lock: threading.Lock = threading.Lock()
+    _admin_ips_refresh_task: Optional[asyncio.Task] = None
 
     @classmethod
-    def get_admin_ips(cls) -> Set[str]:
-        now = time.time()
-        if now - cls._admin_ips_last_resolved > cls._ADMIN_RESOLVE_INTERVAL:
+    def _resolve_admin_ips_sync(cls) -> Set[str]:
+        """Resolve DDNS hosts synchronously under a lock, preserving existing expiry/error policy."""
+        with cls._admin_ips_refresh_lock:
+            now = time.time()
+            if now - cls._admin_ips_last_resolved <= cls._ADMIN_RESOLVE_INTERVAL:
+                return cls._admin_ips
             import socket
             new_ips: Set[str] = set()
             for host in cls.ADMIN_DDNS_HOSTS:
@@ -316,7 +323,37 @@ class SecurityConfig:
             if new_ips:
                 cls._admin_ips = new_ips
             cls._admin_ips_last_resolved = now
+            return cls._admin_ips
+
+    @classmethod
+    def get_admin_ips(cls) -> Set[str]:
+        now = time.time()
+        if now - cls._admin_ips_last_resolved > cls._ADMIN_RESOLVE_INTERVAL:
+            return cls._resolve_admin_ips_sync()
         return cls._admin_ips
+
+    @classmethod
+    async def get_admin_ips_async(cls) -> Set[str]:
+        """Return admin IPs without blocking the event loop on DDNS refresh."""
+        now = time.time()
+        if now - cls._admin_ips_last_resolved <= cls._ADMIN_RESOLVE_INTERVAL:
+            return cls._admin_ips
+
+        loop = asyncio.get_running_loop()
+        task = cls._admin_ips_refresh_task
+        if task is None or task.done() or task.get_loop() is not loop:
+            task = loop.create_task(asyncio.to_thread(cls._resolve_admin_ips_sync))
+            cls._admin_ips_refresh_task = task
+
+            def _clear_task(done_task: asyncio.Task) -> None:
+                if cls._admin_ips_refresh_task is done_task:
+                    cls._admin_ips_refresh_task = None
+                if not done_task.cancelled():
+                    done_task.exception()
+
+            task.add_done_callback(_clear_task)
+
+        return await asyncio.shield(task)
 
     # Block duration
     BLOCK_DURATION_HOURS: int = 24
@@ -1495,31 +1532,16 @@ _tracker = SecurityTracker()
 
 
 def get_client_ip(request: Request) -> str:
-    """
-    Extract real client IP, considering reverse proxies.
-
-    Priority:
-    1. CF-Connecting-IP (Cloudflare)
-    2. X-Forwarded-For (nginx/proxies - first IP in chain)
-    3. X-Real-IP (nginx)
-    4. Direct connection
-    """
-    cf_ip = request.headers.get("CF-Connecting-IP")
-    if cf_ip:
-        return cf_ip.strip()
-
-    forwarded = request.headers.get("X-Forwarded-For")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-
-    real_ip = request.headers.get("X-Real-IP")
-    if real_ip:
-        return real_ip.strip()
-
-    if request.client and request.client.host:
-        return request.client.host
-
-    return "unknown"
+    """Use the ASGI peer, or nginx's overwritten address on a local connection."""
+    peer = request.client.host if request.client else "unknown"
+    if peer in {"127.0.0.1", "::1"}:
+        candidate = request.headers.get("X-Real-IP")
+        if candidate:
+            try:
+                return str(ipaddress.ip_address(candidate.strip()))
+            except ValueError:
+                return peer
+    return peer
 
 
 def is_known_bot(request: Request) -> bool:
@@ -1600,7 +1622,7 @@ class SecurityMiddleware(BaseHTTPMiddleware):
         path = request.url.path
 
         # 0. Admin IP bypass - never block admin IPs
-        if ip in SecurityConfig.get_admin_ips():
+        if ip in await SecurityConfig.get_admin_ips_async():
             return await call_next(request)
 
         # 0.5. Check reputation ban (persistent layer)
@@ -1622,10 +1644,16 @@ class SecurityMiddleware(BaseHTTPMiddleware):
                 status_code=SecurityConfig.BLOCK_STATUS_CODE,
             )
 
+        score_request = (
+            ip not in {"127.0.0.1", "::1"}
+            and not _has_valid_session(request)
+            and request.headers.get("sec-fetch-site") != "cross-site"
+        )
+
         # 2. Check for instant-block patterns
         # Skip pattern matching for landing page routes (user-generated slugs)
         # to avoid false positives like /p/xxx/docker-tutorial/
-        if not is_landing_page_route(path):
+        if score_request and not is_landing_page_route(path):
             matched_pattern = matches_instant_block_pattern(path)
             if matched_pattern:
                 await _tracker.block_ip(
@@ -1651,7 +1679,7 @@ class SecurityMiddleware(BaseHTTPMiddleware):
         application_backend = getattr(request.state, "application_backend_authenticated", False) is True
 
         # 4. After response: check if 404 and track
-        if response.status_code == 404 and not application_backend and not is_whitelisted_path(path):
+        if score_request and response.status_code == 404 and not application_backend and not is_whitelisted_path(path):
             if is_known_bot(request):
                 max_404s, window_min = SecurityConfig.BOT_THRESHOLD
             else:
@@ -1672,7 +1700,7 @@ class SecurityMiddleware(BaseHTTPMiddleware):
                 # The NEXT request from this IP will be blocked
 
         # 5. Record in reputation system (non-authenticated only)
-        if not application_backend and not _has_valid_session(request):
+        if score_request and not application_backend:
             is_wl = is_whitelisted_path(path)
             ban_info = reputation_manager.record_request(ip, response.status_code, path, is_whitelisted_path=is_wl)
             if ban_info:

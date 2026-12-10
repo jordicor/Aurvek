@@ -1,4 +1,5 @@
 {
+  "application_context_in_app": "Choisissez votre contexte dans l’application, puis revenez ici pour continuer.",
   "phone_unknown": "Ce numéro de téléphone n’est pas inscrit sur la plateforme.",
   "insufficient_balance": "Solde insuffisant. Veuillez recharger votre compte.",
   "conversation_unavailable": "Cette conversation n’est pas disponible.",
@@ -44,6 +45,7 @@
   "phone_required": "Aucun numéro de téléphone n’est associé à votre compte. Ajoutez-en un dans les paramètres.",
   "remove_devices": "Retirez l’accès des appareils externes avant d’attribuer cette conversation à WhatsApp ou Telegram.",
   "conversation_locked": "La conversation #{id} est verrouillée. Utilisez !new pour en commencer une nouvelle.",
+  "conversation_scratchpad": "Le bloc-notes ne peut pas être attribué à un canal externe.",
   "conversation_moved": "{platform} a été déplacé vers la conversation #{id} « {name} ».",
   "conversation_assigned": "La conversation #{id} « {name} » a été attribuée à {platform}.",
   "conversation_switched": "La conversation #{id} « {name} » a été sélectionnée sur {platform}.",

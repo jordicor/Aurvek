@@ -526,12 +526,12 @@ async def delete_pdf(request: Request, current_user: User = Depends(get_current_
 
         if pdf_path.suffix != ".pdf":
             raise HTTPException(status_code=400, detail=chat_text(current_user, "pdf_path_invalid"))
-        if not pdf_path.exists():
-            raise HTTPException(status_code=404, detail=chat_text(current_user, "pdf_not_found"))
-
         user_base_path = Path(get_user_directory(current_user.username))
         if not pdf_path.resolve().is_relative_to(user_base_path.resolve()):
             raise HTTPException(status_code=403, detail=chat_text(current_user, "access_denied"))
+
+        if not pdf_path.exists():
+            raise HTTPException(status_code=404, detail=chat_text(current_user, "pdf_not_found"))
 
         os.remove(str(pdf_path))
 
@@ -557,6 +557,8 @@ async def delete_pdf(request: Request, current_user: User = Depends(get_current_
         )
     except orjson.JSONDecodeError:
         raise HTTPException(status_code=400, detail=chat_text(current_user, "invalid_json"))
+    except HTTPException:
+        raise
     except Exception as exc:
         logger.error("Error deleting PDF: %s", exc)
         raise HTTPException(status_code=500, detail=chat_text(current_user, "request_failed"))
@@ -576,12 +578,12 @@ async def delete_mp3(request: Request, current_user: User = Depends(get_current_
         logger.info("Attempting to delete MP3 at path: %s", mp3_path)
         if not mp3_path or mp3_path.suffix != ".mp3":
             raise HTTPException(status_code=400, detail=chat_text(current_user, "mp3_path_invalid"))
-        if not os.path.exists(str(mp3_path)):
-            raise HTTPException(status_code=404, detail=chat_text(current_user, "mp3_not_found"))
-
         user_base_path = Path(get_user_directory(current_user.username))
         if not mp3_path.resolve().is_relative_to(user_base_path.resolve()):
             raise HTTPException(status_code=403, detail=chat_text(current_user, "access_denied"))
+
+        if not mp3_path.exists():
+            raise HTTPException(status_code=404, detail=chat_text(current_user, "mp3_not_found"))
 
         os.remove(str(mp3_path))
 
@@ -607,6 +609,8 @@ async def delete_mp3(request: Request, current_user: User = Depends(get_current_
         )
     except orjson.JSONDecodeError:
         raise HTTPException(status_code=400, detail=chat_text(current_user, "invalid_json"))
+    except HTTPException:
+        raise
     except Exception as exc:
         logger.error("Error deleting MP3: %s", exc)
         raise HTTPException(status_code=500, detail=chat_text(current_user, "request_failed"))

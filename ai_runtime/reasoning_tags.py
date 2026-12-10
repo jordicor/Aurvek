@@ -8,6 +8,7 @@ allowing the live UI to render it as transient thinking.
 
 from __future__ import annotations
 
+import re
 from typing import Literal
 
 
@@ -21,9 +22,18 @@ _OPENING_MARKERS = (
     "antml:thinking>",
     "<thinking>",
 )
+_MAX_OPENING_LENGTH = max(map(len, _OPENING_MARKERS))
 _CLOSING_MARKERS = (
     "</antml:thinking>",
     "</thinking>",
+)
+# Match original offsets: Unicode lower() can expand characters in the body.
+# Keep the Kelvin sign spelling accepted by lower(), without accepting dotless i.
+_CLOSING_PATTERN = re.compile(
+    "|".join(
+        re.escape(marker).replace("k", "[k\u212a]") for marker in _CLOSING_MARKERS
+    ),
+    re.IGNORECASE | re.ASCII,
 )
 
 
@@ -33,7 +43,7 @@ def split_tagged_thinking_prefix(content: str | None) -> tuple[str, str] | None:
         return None
 
     stripped = content.lstrip()
-    lowered = stripped.lower()
+    lowered = stripped[:_MAX_OPENING_LENGTH].lower()
     opening = next(
         (marker for marker in _OPENING_MARKERS if lowered.startswith(marker)),
         None,
@@ -42,17 +52,12 @@ def split_tagged_thinking_prefix(content: str | None) -> tuple[str, str] | None:
         return None
 
     body_start = len(opening)
-    closing_candidates = [
-        (lowered.find(marker, body_start), marker)
-        for marker in _CLOSING_MARKERS
-    ]
-    closing_candidates = [item for item in closing_candidates if item[0] >= 0]
-    if not closing_candidates:
+    closing = _CLOSING_PATTERN.search(stripped, body_start)
+    if closing is None:
         return None
 
-    closing_at, closing = min(closing_candidates, key=lambda item: item[0])
-    thinking = stripped[body_start:closing_at].lstrip("\r\n")
-    answer = stripped[closing_at + len(closing):].lstrip()
+    thinking = stripped[body_start:closing.start()].lstrip("\r\n")
+    answer = stripped[closing.end():].lstrip()
     return thinking, answer
 
 
@@ -70,10 +75,9 @@ def strip_tagged_thinking_prefix(content: str | None) -> str | None:
 
 
 def _partial_marker_suffix_length(value: str, markers: tuple[str, ...]) -> int:
-    lowered = value.lower()
     max_length = min(len(value), max(len(marker) for marker in markers) - 1)
     for length in range(max_length, 0, -1):
-        suffix = lowered[-length:]
+        suffix = value[-length:].lower()
         if any(marker.startswith(suffix) for marker in markers):
             return length
     return 0
@@ -115,7 +119,7 @@ class TaggedThinkingStreamParser:
 
     def _drain_prefix(self) -> list[ReasoningEvent]:
         stripped = self._buffer.lstrip()
-        lowered = stripped.lower()
+        lowered = stripped[:_MAX_OPENING_LENGTH].lower()
         opening = next(
             (marker for marker in _OPENING_MARKERS if lowered.startswith(marker)),
             None,
@@ -133,16 +137,10 @@ class TaggedThinkingStreamParser:
         return [("content", buffered)]
 
     def _drain_thinking(self) -> list[ReasoningEvent]:
-        lowered = self._buffer.lower()
-        closing_candidates = [
-            (lowered.find(marker), marker)
-            for marker in _CLOSING_MARKERS
-        ]
-        closing_candidates = [item for item in closing_candidates if item[0] >= 0]
-        if closing_candidates:
-            closing_at, closing = min(closing_candidates, key=lambda item: item[0])
-            thinking = self._buffer[:closing_at]
-            answer = self._buffer[closing_at + len(closing):].lstrip()
+        closing = _CLOSING_PATTERN.search(self._buffer)
+        if closing is not None:
+            thinking = self._buffer[:closing.start()]
+            answer = self._buffer[closing.end():].lstrip()
             self._buffer = ""
             self._state = "content"
             events: list[ReasoningEvent] = []

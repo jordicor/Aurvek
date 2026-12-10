@@ -31,5 +31,5 @@ async def invoke_tool(body: InvokeToolRequest, app: AppConfig = Depends(applicat
         context = await service.authorize_backend_conversation(
             connection, identity, body.conversation_id, body.context_ref)
     result = await ApplicationHTTPToolService(service).run_http_tool(
-        context, body.name, body.arguments, body.operation_id)
+        context, body.name, body.arguments, body.operation_id, principal=identity)
     return {"contract_version": CONTRACT_VERSION, "result": result}

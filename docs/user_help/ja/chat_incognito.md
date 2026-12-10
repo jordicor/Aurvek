@@ -14,9 +14,9 @@ keywords:
 required_role: public
 tool_visible: true
 approval_status: approved
-last_reviewed: 2026-09-07
+last_reviewed: 2026-12-09
 locale: ja
-base_source_hash: 02baffbd08f98546ad0e1a55b4f8f034ba5276a03ce6f5e973f031c288f6420a
+base_source_hash: 969d9ff6474247c95830185682eb1492017641d0af1f852cb5cbe7fd072ba986
 ---
 
 ## 要点
@@ -42,8 +42,10 @@ base_source_hash: 02baffbd08f98546ad0e1a55b4f8f034ba5276a03ce6f5e973f031c288f642
 - シークレット中はフォルダー移動、分岐、WhatsApp／Telegram／電話への割り当てはできません。
 - ブラウザが異常終了した場合、次にチャットを開いた際に残ったデータを自動削除します。
 - シークレットチャットは会話間で共有するメモリを読みません。
+- 閉じても消えない単発質問を通常一覧の外にまとめたい場合は**スクラッチパッド**を利用してください。
 
 ## 関連項目
 
+- chat_scratchpad
 - chat_branching
 - chat_folders

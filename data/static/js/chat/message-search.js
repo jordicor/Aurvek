@@ -252,13 +252,17 @@ function openSearchResult(item) {
             parseInt(el.dataset.messageId) === item.message_id);
     });
 
-    continueConversation(
-        item.conversation_id,
-        item.chat_name,
-        null,
-        false,
-        item.message_id
-    );
+    if (item.is_scratchpad && window.AurvekScratchpad && typeof window.AurvekScratchpad.open === 'function') {
+        window.AurvekScratchpad.open({ aroundMessageId: item.message_id });
+    } else {
+        continueConversation(
+            item.conversation_id,
+            item.chat_name,
+            null,
+            false,
+            item.message_id
+        );
+    }
 
     // Poll for the target message element and highlight it directly.
     // The internal chain (loadMessages -> highlightAndScrollToMessage) handles

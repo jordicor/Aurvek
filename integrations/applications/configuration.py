@@ -30,8 +30,8 @@ class FundingConfig(StrictModel):
 
 class ApplicationConfiguration(StrictModel):
     app: AppConfig
-    assistants: list[AssistantConfig] = Field(min_length=1, max_length=64)
-    entry_assistant_id: LocalId
+    assistants: list[AssistantConfig] = Field(default_factory=list, max_length=64)
+    entry_assistant_id: LocalId | None = None
     account_policy: AccountPolicy | None = None
     funding: FundingConfig | None = None
     http_tools: list[HTTPToolConfig] = Field(default_factory=list, max_length=64)
@@ -42,7 +42,10 @@ class ApplicationConfiguration(StrictModel):
         if len(assistants) != len(self.assistants):
             raise ValueError("Assistant aliases must be unique")
         entry = assistants.get(self.entry_assistant_id)
-        if entry is None or not entry.enabled:
+        if self.app.prompt_id is None:
+            if assistants or self.entry_assistant_id is not None:
+                raise ValueError("Applications without a prompt cannot register assistants")
+        elif entry is None or not entry.enabled:
             raise ValueError("Entry assistant must be included and enabled")
         if "default" in assistants and assistants["default"].prompt_id != self.app.prompt_id:
             raise ValueError("Default assistant must retain the app prompt")
@@ -95,7 +98,8 @@ async def apply_configuration(store, config: ApplicationConfiguration, secret_pr
     prior = await read_configuration(store, app_id) if old_app else None
     if old_app != config.app:
         await store.register_app(config.app, None if old_app else secret_provider())
-    await service.register_assistants(app_id, config.assistants, config.entry_assistant_id)
+    if config.assistants:
+        await service.register_assistants(app_id, config.assistants, config.entry_assistant_id)
     if config.account_policy is not None and (not prior
             or prior["account_policy"] != config.account_policy.model_dump()
             or prior["app"]["capabilities"] != config.app.capabilities):

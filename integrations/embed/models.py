@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from i18n import LANGUAGES
 
@@ -54,16 +54,25 @@ class AppConfig(StrictModel):
     app_id: str = Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_-]*$")
     display_name: str = Field(min_length=1, max_length=120)
     issuer: str
-    embed_origins: list[str] = Field(min_length=1, max_length=8)
-    parent_origins: list[str] = Field(min_length=1, max_length=16)
-    redirect_uris: list[str] = Field(min_length=1, max_length=16)
-    prompt_id: int = Field(gt=0, strict=True)
+    embed_origins: list[str] = Field(default_factory=list, max_length=8)
+    parent_origins: list[str] = Field(default_factory=list, max_length=16)
+    redirect_uris: list[str] = Field(default_factory=list, max_length=16)
+    prompt_id: int | None = Field(default=None, gt=0, strict=True)
     owner_user_id: int | None = Field(default=None, gt=0, strict=True)
     theme: str = Field(default="default", max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")
     theme_css_url: str | None = Field(default=None, max_length=2048)
     capabilities: dict[str, bool] = Field(default_factory=lambda: {"text": True})
     enabled: bool = False
     remote_backend_access: bool = Field(default=False, strict=True)
+    interview_instructions: str | None = Field(default=None, max_length=4000)
+
+    @model_validator(mode="after")
+    def valid_chat_registration(self):
+        if self.prompt_id is not None and not all((self.embed_origins, self.parent_origins, self.redirect_uris)):
+            raise ValueError("Chat applications require embed, parent and redirect origins")
+        if self.prompt_id is None and any((self.embed_origins, self.parent_origins, self.redirect_uris)):
+            raise ValueError("Applications without a prompt cannot register browser origins")
+        return self
 
     @field_validator("theme_css_url")
     @classmethod
@@ -104,7 +113,7 @@ class EmbedPrincipal:
     issuer: str
     subject: str
     user_id: int
-    prompt_id: int
+    prompt_id: int | None
     delegated_session_id: str
     session_version: int
     membership_version: int

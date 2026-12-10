@@ -251,6 +251,7 @@ def _clean_tables(db_path):
         "FILE_BLOB_VARIANTS",
         "FILE_BLOBS",
         "GENERATED_MEDIA_FILES",
+        "SCRATCHPAD_THREADS",
         "MESSAGES",
         "CONVERSATIONS",
         "USERS",

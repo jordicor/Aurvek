@@ -1442,7 +1442,7 @@ document.getElementById('deleteAccountBtn').addEventListener('click', (e) => {
 
                         if (!response) return; // Session expired
                         if (response.ok) {
-                            FormGuard.navigate('/logout', { bypass: true });
+                            FormGuard.navigate('/login', { bypass: true });
                         } else {
                             const data = await response.json();
                             throw profileUiError(data.detail || profileText('delete_account.failed'));

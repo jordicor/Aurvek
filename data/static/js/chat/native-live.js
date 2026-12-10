@@ -114,7 +114,8 @@ if (typeof registerProcessor === 'function') {
                 this.socket.onclose = () => {
                     clearTimeout(timer);
                     if (!this.started) reject(new Error('The call could not connect. Please try again.'));
-                    else if (session === this && !this.ending) void stopSession('Call ended.');
+                    else if (session === this && !this.ending) void fail(new Error(
+                        'The voice connection was lost. Your saved conversation is still here. Start the call again to continue; you may need to repeat your last words.'));
                 };
                 this.socket.onmessage = event => {
                     try {
@@ -124,6 +125,17 @@ if (typeof registerProcessor === 'function') {
                             this.ready = this.started = true; clearTimeout(timer); resolve();
                             setStatus('Listening. You can speak now.');
                             if (camera.checked) this.frameTimer = setInterval(() => void this.frame(), 1100);
+                        } else if (message.event === 'renewing') {
+                            this.renewing = true;
+                            setStatus('Reconnecting voice...');
+                        } else if (message.event === 'resumed') {
+                            this.renewing = false;
+                            if (message.input_unconfirmed) {
+                                const notice = 'Voice reconnected. Audio near the reconnect was captured, but its transcript was not confirmed. If your last words were missed, please repeat them.';
+                                setStatus(notice);
+                                captions.textContent = (captions.textContent + '\n' + notice).slice(-3000);
+                                captions.hidden = false;
+                            } else setStatus(this.sources.size ? 'Speaking. You can interrupt.' : 'Listening.');
                         } else if (message.event === 'audio') this.play(message);
                         else if (message.event === 'ending') {
                             this.serverEnding = true;
@@ -135,7 +147,7 @@ if (typeof registerProcessor === 'function') {
                             if (session === this) void stopSession('Call ended.');
                         } else if (message.event === 'backend') {
                             this.backendActive = message.active;
-                            if (!this.ending && !this.serverEnding) setStatus(this.backendActive
+                            if (!this.ending && !this.serverEnding && !this.renewing) setStatus(this.backendActive
                                 ? 'Checking...' : (this.sources.size ? 'Speaking. You can interrupt.' : 'Listening.'));
                         } else if (message.event === 'notice' && message.message === 'voice_recording_unavailable') {
                             this.recordingFailed = true;
@@ -143,14 +155,17 @@ if (typeof registerProcessor === 'function') {
                         }
                         else if (message.event === 'interrupted') {
                             this.generation = message.generation; this.clearAudio();
-                            setStatus(this.backendActive ? 'Checking...' : 'Listening.');
+                            if (!this.renewing) setStatus(this.backendActive ? 'Checking...' : 'Listening.');
                         } else if (message.event === 'transcript') {
                             const label = message.role === 'user' ? 'You: ' : 'Assistant: ';
                             captions.textContent = (captions.textContent + '\n' + label + message.text).slice(-3000);
                             captions.hidden = false;
                             captions.scrollTop = captions.scrollHeight;
                         }
-                    } catch (error) { clearTimeout(timer); reject(error); void fail(error); }
+                    } catch (error) {
+                        this.terminalError = error.message;
+                        clearTimeout(timer); reject(error); void fail(error);
+                    }
                 };
             });
         }
@@ -174,11 +189,11 @@ if (typeof registerProcessor === 'function') {
                 node.disconnect();
                 if (!this.ending && !this.serverEnding && generation === this.generation && !node.canceled) {
                     this.send({event: 'played', id: message.id, generation});
-                    if (!this.sources.size) setStatus(this.backendActive ? 'Checking...' : 'Listening.');
+                    if (!this.sources.size && !this.renewing) setStatus(this.backendActive ? 'Checking...' : 'Listening.');
                 }
             };
             node.start(this.nextStart); this.nextStart += buffer.duration;
-            setStatus(this.backendActive ? 'Checking...' : 'Speaking. You can interrupt.');
+            if (!this.renewing) setStatus(this.backendActive ? 'Checking...' : 'Speaking. You can interrupt.');
         }
 
         async frame() {
@@ -235,9 +250,10 @@ if (typeof registerProcessor === 'function') {
         setStatus('Ending call...');
         await current.stop();
         idleControls();
+        const finalMessage = current.terminalError || message;
         setStatus(current.recordingFailed
-            ? `${message} ${window.AurvekI18n.t('chat_widgets.voice_call.recording_unavailable')}` : message,
-            Boolean(current.recordingFailed));
+            ? `${finalMessage} ${window.AurvekI18n.t('chat_widgets.voice_call.recording_unavailable')}` : finalMessage,
+            Boolean(current.recordingFailed || current.terminalError));
         if (typeof window.refreshActiveConversation === 'function') await window.refreshActiveConversation();
     }
 

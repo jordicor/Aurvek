@@ -1,4 +1,10 @@
 {
+  "action.sync_models": "Refresh my subscription models",
+  "action.manage_subscription": "Open my subscription",
+  "help.model_sync": "Linked accounts update their models once a day while subscription access is enabled. You can refresh your own account here or in API Credentials.",
+  "status.syncing": "Updating models...",
+  "notice.models_synced": "Subscription models updated.",
+  "error.models_sync_failed": "The subscription models could not be updated. Try again from your subscription settings.",
   "action.close": "Close",
   "action.enable": "Enable subscription auth",
   "action.save": "Save Configuration",

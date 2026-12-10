@@ -132,5 +132,9 @@
   "payout_review": "Ein früherer Auszahlungsversuch muss manuell geprüft werden, bevor eine weitere Auszahlung angefordert werden kann.",
   "payout_minimum": "Der Mindestbetrag für eine Auszahlung beträgt {minimum}. Du hast {pending} ausstehend.",
   "tier.vip": "VIP",
-  "tier.premium": "Premium"
+  "tier.premium": "Premium",
+  "hold_policy": "Neue Einnahmen sind nach 30 Tagen verfügbar. Rückbuchungen werden vor der Auszahlung abgezogen.",
+  "pending_total": "Ausstehender Gesamtbetrag: {amount}",
+  "offset_debt": "Auszugleichender Betrag: {amount}",
+  "review_balance": "Abgleich ausstehend: {amount}"
 }

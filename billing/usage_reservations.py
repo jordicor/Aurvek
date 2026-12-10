@@ -26,7 +26,7 @@ from log_config import logger
 from integrations.applications.billing import (
     attach_reservation, binding_contextmanager, check_sponsored_budget,
     current_application_operation, reservation_operation,
-    revalidate_application_operation, sponsored_availability, verify_operation,
+    revalidate_application_operation, sponsored_availability, verify_operation, verify_execution_reservation,
 )
 from integrations.applications.activity import (
     begin_application_operation, check_application_generation_active,
@@ -242,6 +242,9 @@ _billing_owner_context: ContextVar[object | None] = ContextVar(
 )
 _detached_billing_producers: set[asyncio.Task] = set()
 _last_stale_reconciliation = 0.0
+_STALE_RECONCILIATION_BATCH_SIZE = 100
+# Process-local scan progress only; retrying a batch after restart is idempotent.
+_stale_reservation_cursor: tuple[str, str] | None = None
 
 _STALE_RESERVATION_PREDICATE = """
     status = 'active' AND (
@@ -630,39 +633,43 @@ async def _serialize_user_billing_response(user_id: int, response_awaitable):
 async def get_user_billing_availability(user_id: int) -> dict:
     """Return payer balance constrained by the member's monthly limit."""
     await _maybe_reconcile_stale_usage_reservations()
+    async with get_db_connection(readonly=True) as conn:
+        return await billing_availability_in_connection(conn, user_id,
+            operation=current_application_operation(int(user_id)))
+
+
+async def billing_availability_in_connection(conn, user_id: int, *, operation=None) -> dict:
+    """Read the native availability rules using the caller's connection, without maintenance."""
     user_id = int(user_id)
-    operation = current_application_operation(user_id)
     if operation is not None and operation.mode == "external":
-        await revalidate_application_operation(operation)
+        await revalidate_application_operation(operation, connection=conn)
         return {"user_id": user_id, "billing_account_id": operation.payer_user_id,
                 "balance": 0.0, "available": 0.0, "monthly_remaining": None,
                 "billing_limit_action": "block"}
     if operation is not None and operation.mode == 'sponsored':
-        async with get_db_connection(readonly=True) as conn:
-            return await sponsored_availability(conn, operation)
-    async with get_db_connection(readonly=True) as conn:
-        cursor = await conn.execute(
-            """
-            SELECT
-                COALESCE(member.billing_account_id, member.user_id),
-                COALESCE(payer.balance, 0),
+        return await sponsored_availability(conn, operation)
+    cursor = await conn.execute(
+        """
+        SELECT
+            COALESCE(member.billing_account_id, member.user_id),
+            COALESCE(payer.balance, 0),
+            member.billing_account_id,
+            member.billing_limit,
+            member.billing_limit_action,
+            member.billing_current_month_spent,
+            member.billing_month_reset_date,
+            member.billing_max_limit
+        FROM USER_DETAILS AS member
+        LEFT JOIN USER_DETAILS AS payer
+            ON payer.user_id = COALESCE(
                 member.billing_account_id,
-                member.billing_limit,
-                member.billing_limit_action,
-                member.billing_current_month_spent,
-                member.billing_month_reset_date,
-                member.billing_max_limit
-            FROM USER_DETAILS AS member
-            LEFT JOIN USER_DETAILS AS payer
-                ON payer.user_id = COALESCE(
-                    member.billing_account_id,
-                    member.user_id
-                )
-            WHERE member.user_id = ?
-            """,
-            (user_id,),
-        )
-        row = await cursor.fetchone()
+                member.user_id
+            )
+        WHERE member.user_id = ?
+        """,
+        (user_id,),
+    )
+    row = await cursor.fetchone()
 
     if not row:
         return {
@@ -816,6 +823,46 @@ async def reserve_ai_usage(*, user_id: int, maximum_amount: float,
     )
 
 
+async def reserve_ai_usage_in_transaction(
+    conn, *, user_id: int, maximum_amount: float, reservation_id: str,
+    execution_operation=None,
+) -> str | None:
+    """Reserve AI within an existing monetary transaction, without owning commit.
+
+    The caller rolls back on failure or uses a savepoint when persisting a
+    terminal admission rejection in that same transaction.
+    """
+    from integrations.applications.external_execution import reject_unsupported
+    operation = current_application_operation(user_id)
+    if execution_operation is None:
+        reject_unsupported("native_charge")
+    else:
+        if operation is not None and operation != execution_operation:
+            raise BillingReservationError("Application billing operation mismatch")
+        execution = await verify_execution_reservation(conn, execution_operation, reservation_id)
+        if execution["status"] != "pending":
+            raise BillingReservationError("Application executor admission is not pending")
+        await revalidate_application_operation(execution_operation, connection=conn)
+        operation = execution_operation
+    maximum_amount = float(maximum_amount or 0.0)
+    if not math.isfinite(maximum_amount) or maximum_amount < 0:
+        raise BillingReservationError("AI reservation amount is invalid")
+    if maximum_amount == 0:
+        return None
+    try:
+        return await _reserve_usage_in_transaction(
+            conn, user_id=int(user_id), purpose="ai", amount=maximum_amount,
+            service_id=None, usage_quantity=None, expected_payer_id=None,
+            reservation_id=reservation_id, explicit_reservation_id=True,
+            operation=operation,
+            current_month=datetime.now(timezone.utc).strftime("%Y-%m"),
+        )
+    except BillingReservationError:
+        raise
+    except Exception as exc:
+        raise BillingReservationError("Could not reserve provider usage") from exc
+
+
 async def reserve_ai_provider_call(
     *,
     user_id: int,
@@ -846,6 +893,175 @@ async def reserve_ai_provider_call(
     return reservation_id, input_tokens
 
 
+async def _reserve_usage_in_transaction(
+    conn, *, user_id, purpose, amount, service_id, usage_quantity,
+    expected_payer_id, reservation_id, explicit_reservation_id, operation, current_month,
+) -> str:
+    """Apply the native hold on the caller's transaction; never commit it here."""
+    if explicit_reservation_id:
+        # Explicit server IDs recover the same hold after an ACK loss or
+        # concurrent replay. Check attribution before any budget/debit.
+        prior_cursor = await conn.execute("""SELECT user_id,billing_account_id,purpose,
+            service_id,usage_quantity,amount,status FROM BILLING_USAGE_RESERVATIONS WHERE id=?""",
+            (reservation_id,))
+        prior = await prior_cursor.fetchone()
+        if prior is not None:
+            attributed = await reservation_operation(conn, reservation_id)
+            payer_cursor = await conn.execute("SELECT COALESCE(billing_account_id,user_id) FROM USER_DETAILS WHERE user_id=?",
+                                               (user_id,))
+            native_payer = await payer_cursor.fetchone()
+            if (prior[0] != user_id or prior[2] != purpose or prior[3] != service_id
+                    or prior[4] != usage_quantity or float(prior[5]) != amount
+                    or prior[6] != 'active' or attributed != operation
+                    or (operation is not None and prior[1] != operation.payer_user_id)
+                    or (operation is None and (not native_payer or prior[1] != native_payer[0]))
+                    or (expected_payer_id is not None and prior[1] != expected_payer_id)):
+                raise BillingReservationError("Reservation idempotency conflict")
+            return reservation_id
+    member_cursor = await conn.execute(
+        """
+        SELECT billing_account_id, billing_limit,
+               billing_limit_action, billing_current_month_spent,
+               billing_month_reset_date, billing_auto_refill_amount,
+               billing_max_limit
+        FROM USER_DETAILS
+        WHERE user_id = ?
+        """,
+        (user_id,),
+    )
+    member = await member_cursor.fetchone()
+    if not member:
+        raise BillingReservationError("Billing account is unavailable")
+
+    if operation is not None:
+        await verify_operation(conn, operation, user_id)
+        if operation.scope.conversation_id is None:
+            await revalidate_application_operation(operation, connection=conn)
+    sponsored = operation is not None and operation.mode in {'sponsored', 'external'}
+    payer_id = operation.payer_user_id if sponsored else int(member[0] or user_id)
+    if operation is not None and payer_id != operation.payer_user_id:
+        raise BillingReservationError('Billing account changed after admission')
+    if sponsored:
+        await check_sponsored_budget(conn, operation, amount)
+    if (
+        expected_payer_id is not None
+        and payer_id != expected_payer_id
+    ):
+        raise BillingReservationError(
+            "Billing account changed; retry the request"
+        )
+
+    is_team_billed = not sponsored and member[0] is not None and payer_id != user_id
+    billing_limit_delta = 0.0
+    billing_refill_count_delta = 0
+    if is_team_billed:
+        spent = float(member[3] or 0.0)
+        if str(member[4] or "") != current_month:
+            spent = 0.0
+            await conn.execute(
+                """
+                UPDATE USER_DETAILS
+                SET billing_current_month_spent = 0,
+                    billing_month_reset_date = ?,
+                    billing_auto_refill_count = 0
+                WHERE user_id = ?
+                """,
+                (current_month, user_id),
+            )
+
+        billing_limit = (
+            float(member[1]) if member[1] is not None else None
+        )
+        limit_action = str(member[2] or "block").lower()
+        requested_spend = spent + amount
+        max_limit = (
+            float(member[6]) if member[6] is not None else None
+        )
+        if (
+            limit_action == "auto_refill"
+            and max_limit is not None
+            and requested_spend > max_limit + 1e-12
+        ):
+            raise BillingLimitExceededError(
+                "Maximum monthly billing limit reached"
+            )
+        if billing_limit is not None and requested_spend > billing_limit:
+            if limit_action == "auto_refill":
+                refill_amount = float(member[5] or 0.0)
+                (
+                    new_limit,
+                    billing_limit_delta,
+                    billing_refill_count_delta,
+                ) = _calculate_auto_refill_adjustment(
+                    current_limit=billing_limit,
+                    requested_spend=requested_spend,
+                    refill_amount=refill_amount,
+                    max_limit=max_limit,
+                )
+                await conn.execute(
+                    """
+                    UPDATE USER_DETAILS
+                    SET billing_limit = ?,
+                        billing_auto_refill_count =
+                            COALESCE(billing_auto_refill_count, 0) + ?
+                    WHERE user_id = ?
+                    """,
+                    (new_limit, billing_refill_count_delta, user_id),
+                )
+            elif limit_action != "notify":
+                raise BillingLimitExceededError(
+                    "Monthly billing limit reached"
+                )
+
+    result = await conn.execute(
+        """
+        UPDATE USER_DETAILS
+        SET balance = COALESCE(balance, 0) - ?
+        WHERE user_id = ? AND COALESCE(balance, 0) >= ?
+        RETURNING balance
+        """,
+        (amount, payer_id, amount),
+    )
+    if await result.fetchone() is None:
+        raise InsufficientBalanceError("Insufficient balance")
+
+    if is_team_billed:
+        await conn.execute(
+            """
+            UPDATE USER_DETAILS
+            SET billing_current_month_spent =
+                COALESCE(billing_current_month_spent, 0) + ?
+            WHERE user_id = ?
+            """,
+            (amount, user_id),
+        )
+
+    await conn.execute(
+        """
+        INSERT INTO BILLING_USAGE_RESERVATIONS (
+            id, user_id, billing_account_id, purpose, service_id,
+            usage_quantity, amount, billing_month,
+            billing_limit_delta, billing_refill_count_delta, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')
+        """,
+        (
+            reservation_id,
+            user_id,
+            payer_id,
+            purpose,
+            service_id,
+            usage_quantity,
+            amount,
+            current_month,
+            billing_limit_delta,
+            billing_refill_count_delta,
+        ),
+    )
+    if operation is not None:
+        await attach_reservation(conn, reservation_id, operation)
+    return reservation_id
+
+
 async def _reserve_usage_atomic(
     *,
     user_id: int,
@@ -858,6 +1074,7 @@ async def _reserve_usage_atomic(
 ) -> str:
     from integrations.applications.external_execution import reject_unsupported
     reject_unsupported("native_charge")
+    explicit_reservation_id = reservation_id is not None
     reservation_id = reservation_id or secrets.token_urlsafe(24)
     operation = current_application_operation(user_id)
     current_month = datetime.now(timezone.utc).strftime("%Y-%m")
@@ -870,147 +1087,15 @@ async def _reserve_usage_atomic(
             try:
                 await conn.execute("BEGIN IMMEDIATE")
                 transaction_started = True
-                member_cursor = await conn.execute(
-                    """
-                    SELECT billing_account_id, billing_limit,
-                           billing_limit_action, billing_current_month_spent,
-                           billing_month_reset_date, billing_auto_refill_amount,
-                           billing_max_limit
-                    FROM USER_DETAILS
-                    WHERE user_id = ?
-                    """,
-                    (user_id,),
+                result_id = await _reserve_usage_in_transaction(
+                    conn, user_id=user_id, purpose=purpose, amount=amount,
+                    service_id=service_id, usage_quantity=usage_quantity,
+                    expected_payer_id=expected_payer_id, reservation_id=reservation_id,
+                    explicit_reservation_id=explicit_reservation_id,
+                    operation=operation, current_month=current_month,
                 )
-                member = await member_cursor.fetchone()
-                if not member:
-                    raise BillingReservationError("Billing account is unavailable")
-
-                if operation is not None:
-                    await verify_operation(conn, operation, user_id)
-                sponsored = operation is not None and operation.mode == 'sponsored'
-                payer_id = operation.payer_user_id if sponsored else int(member[0] or user_id)
-                if operation is not None and payer_id != operation.payer_user_id:
-                    raise BillingReservationError('Billing account changed after admission')
-                if sponsored:
-                    await check_sponsored_budget(conn, operation, amount)
-                if (
-                    expected_payer_id is not None
-                    and payer_id != expected_payer_id
-                ):
-                    raise BillingReservationError(
-                        "Billing account changed; retry the request"
-                    )
-
-                is_team_billed = not sponsored and member[0] is not None and payer_id != user_id
-                billing_limit_delta = 0.0
-                billing_refill_count_delta = 0
-                if is_team_billed:
-                    spent = float(member[3] or 0.0)
-                    if str(member[4] or "") != current_month:
-                        spent = 0.0
-                        await conn.execute(
-                            """
-                            UPDATE USER_DETAILS
-                            SET billing_current_month_spent = 0,
-                                billing_month_reset_date = ?,
-                                billing_auto_refill_count = 0
-                            WHERE user_id = ?
-                            """,
-                            (current_month, user_id),
-                        )
-
-                    billing_limit = (
-                        float(member[1]) if member[1] is not None else None
-                    )
-                    limit_action = str(member[2] or "block").lower()
-                    requested_spend = spent + amount
-                    max_limit = (
-                        float(member[6]) if member[6] is not None else None
-                    )
-                    if (
-                        limit_action == "auto_refill"
-                        and max_limit is not None
-                        and requested_spend > max_limit + 1e-12
-                    ):
-                        raise BillingLimitExceededError(
-                            "Maximum monthly billing limit reached"
-                        )
-                    if billing_limit is not None and requested_spend > billing_limit:
-                        if limit_action == "auto_refill":
-                            refill_amount = float(member[5] or 0.0)
-                            (
-                                new_limit,
-                                billing_limit_delta,
-                                billing_refill_count_delta,
-                            ) = _calculate_auto_refill_adjustment(
-                                current_limit=billing_limit,
-                                requested_spend=requested_spend,
-                                refill_amount=refill_amount,
-                                max_limit=max_limit,
-                            )
-                            await conn.execute(
-                                """
-                                UPDATE USER_DETAILS
-                                SET billing_limit = ?,
-                                    billing_auto_refill_count =
-                                        COALESCE(billing_auto_refill_count, 0) + ?
-                                WHERE user_id = ?
-                                """,
-                                (new_limit, billing_refill_count_delta, user_id),
-                            )
-                        elif limit_action != "notify":
-                            raise BillingLimitExceededError(
-                                "Monthly billing limit reached"
-                            )
-
-                result = await conn.execute(
-                    """
-                    UPDATE USER_DETAILS
-                    SET balance = COALESCE(balance, 0) - ?
-                    WHERE user_id = ? AND COALESCE(balance, 0) >= ?
-                    RETURNING balance
-                    """,
-                    (amount, payer_id, amount),
-                )
-                if await result.fetchone() is None:
-                    raise InsufficientBalanceError("Insufficient balance")
-
-                if is_team_billed:
-                    await conn.execute(
-                        """
-                        UPDATE USER_DETAILS
-                        SET billing_current_month_spent =
-                            COALESCE(billing_current_month_spent, 0) + ?
-                        WHERE user_id = ?
-                        """,
-                        (amount, user_id),
-                    )
-
-                await conn.execute(
-                    """
-                    INSERT INTO BILLING_USAGE_RESERVATIONS (
-                        id, user_id, billing_account_id, purpose, service_id,
-                        usage_quantity, amount, billing_month,
-                        billing_limit_delta, billing_refill_count_delta, status
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')
-                    """,
-                    (
-                        reservation_id,
-                        user_id,
-                        payer_id,
-                        purpose,
-                        service_id,
-                        usage_quantity,
-                        amount,
-                        current_month,
-                        billing_limit_delta,
-                        billing_refill_count_delta,
-                    ),
-                )
-                if operation is not None:
-                    await attach_reservation(conn, reservation_id, operation)
                 await conn.commit()
-                return reservation_id
+                return result_id
             except BillingReservationError:
                 if transaction_started:
                     await conn.rollback()
@@ -1477,6 +1562,8 @@ async def extend_ai_reservation(
                 sponsored = operation is not None and operation.mode == 'sponsored'
                 if operation is not None:
                     await verify_operation(conn, operation, user_id)
+                    if operation.scope.conversation_id is None:
+                        await revalidate_application_operation(operation, connection=conn)
                     if payer_id != operation.payer_user_id:
                         raise BillingReservationError('Application reservation payer mismatch')
                 if sponsored:
@@ -1647,7 +1734,7 @@ async def _release_team_reservation_state(
     application_operation=None,
 ) -> None:
     """Undo the temporary team-spend and auto-refill effects of one hold."""
-    if application_operation is not None and application_operation.mode == 'sponsored':
+    if application_operation is not None and application_operation.mode in {'sponsored', 'external'}:
         return
     current_month = datetime.now(timezone.utc).strftime("%Y-%m")
     if user_id != payer_id and billing_month == current_month:
@@ -1928,15 +2015,12 @@ async def settle_accumulated_ai_reservation_usage(
     ) from last_lock_error
 
 
-async def settle_ai_reservation_components(
-    *,
-    reservation_id: str | None,
-    user_id: int,
-    prompt_id: int | None,
-    components: list[dict],
-    pricing_margin_override: float | None = None,
+async def settle_ai_reservation_components_in_transaction(
+    conn, *, reservation_id: str | None, user_id: int, prompt_id: int | None,
+    components: list[dict], pricing_margin_override: float | None = None,
+    application_wallet: bool = False,
 ) -> bool:
-    """Capture completed heterogeneous provider calls without saving a message."""
+    """Capture components on the caller's transaction using native attribution."""
     if not reservation_id or not components:
         return False
     normalized = []
@@ -1972,6 +2056,61 @@ async def settle_ai_reservation_components(
 
     from common import consume_token
 
+    status_cursor = await conn.execute(
+        """
+        SELECT status, purpose
+        FROM BILLING_USAGE_RESERVATIONS
+        WHERE id = ? AND user_id = ?
+        """,
+        (reservation_id, int(user_id)),
+    )
+    status_row = await status_cursor.fetchone()
+    if (
+        status_row is None
+        or status_row[0] != "active"
+        or status_row[1] != "ai"
+    ):
+        return False
+    credit = await prepare_ai_reservation_settlement(
+        conn,
+        reservation_id=reservation_id,
+        user_id=int(user_id),
+    )
+    billing_cursor = await conn.execute("SELECT 1")
+    for component in normalized:
+        billing_ok = await consume_token(
+            int(user_id),
+            component["input_tokens"],
+            component["output_tokens"],
+            component["input_cost"],
+            component["output_cost"],
+            conn,
+            billing_cursor,
+            prompt_id=prompt_id,
+            byok=component["byok"],
+            override_api_cost=component["override_api_cost"],
+            pricing_margin_override=pricing_margin_override,
+            application_wallet=application_wallet,
+            billing_account_id_override=credit.billing_account_id,
+            **application_settlement_kwargs(credit),
+        )
+        if not billing_ok:
+            raise BillingReservationError(
+                "Could not capture AI provider component"
+            )
+    await complete_ai_reservation_settlement(conn, credit)
+    return True
+
+
+async def settle_ai_reservation_components(
+    *,
+    reservation_id: str | None,
+    user_id: int,
+    prompt_id: int | None,
+    components: list[dict],
+    pricing_margin_override: float | None = None,
+) -> bool:
+    """Capture completed heterogeneous provider calls without saving a message."""
     last_lock_error = None
     for attempt in range(DB_MAX_RETRIES):
         retry_needed = False
@@ -1980,49 +2119,12 @@ async def settle_ai_reservation_components(
             try:
                 await conn.execute("BEGIN IMMEDIATE")
                 transaction_started = True
-                status_cursor = await conn.execute(
-                    """
-                    SELECT status, purpose
-                    FROM BILLING_USAGE_RESERVATIONS
-                    WHERE id = ? AND user_id = ?
-                    """,
-                    (reservation_id, int(user_id)),
-                )
-                status_row = await status_cursor.fetchone()
-                if (
-                    status_row is None
-                    or status_row[0] != "active"
-                    or status_row[1] != "ai"
-                ):
+                settled = await settle_ai_reservation_components_in_transaction(
+                    conn, reservation_id=reservation_id, user_id=user_id, prompt_id=prompt_id,
+                    components=components, pricing_margin_override=pricing_margin_override)
+                if not settled:
                     await conn.rollback()
                     return False
-                credit = await prepare_ai_reservation_settlement(
-                    conn,
-                    reservation_id=reservation_id,
-                    user_id=int(user_id),
-                )
-                billing_cursor = await conn.execute("SELECT 1")
-                for component in normalized:
-                    billing_ok = await consume_token(
-                        int(user_id),
-                        component["input_tokens"],
-                        component["output_tokens"],
-                        component["input_cost"],
-                        component["output_cost"],
-                        conn,
-                        billing_cursor,
-                        prompt_id=prompt_id,
-                        byok=component["byok"],
-                        override_api_cost=component["override_api_cost"],
-                        pricing_margin_override=pricing_margin_override,
-                        billing_account_id_override=credit.billing_account_id,
-                        **application_settlement_kwargs(credit),
-                    )
-                    if not billing_ok:
-                        raise BillingReservationError(
-                            "Could not capture AI provider component"
-                        )
-                await complete_ai_reservation_settlement(conn, credit)
                 await conn.commit()
                 return True
             except BillingReservationError:
@@ -2052,6 +2154,48 @@ async def settle_ai_reservation_components(
     raise BillingReservationError(
         "Could not capture AI provider components"
     ) from last_lock_error
+
+
+async def reduce_ai_reservation_in_transaction(
+    conn, *, reservation_id: str, user_id: int, required_amount: float,
+) -> float:
+    """Release only unused active AI collateral; retain refill deltas until finalization.
+
+    The execution owner must seal admissions before computing this target in the
+    same transaction. No current grant or browser permission is needed to refund.
+    """
+    required = float(required_amount)
+    if not math.isfinite(required) or required <= 0:
+        raise BillingReservationError("Positive retained AI amount is required")
+    cursor = await conn.execute("""SELECT user_id,billing_account_id,amount,billing_month,status,purpose
+        FROM BILLING_USAGE_RESERVATIONS WHERE id=?""", (reservation_id,))
+    row = await cursor.fetchone()
+    if not row or row[0] != user_id or row[4] != 'active' or row[5] != 'ai':
+        raise BillingReservationError("AI billing reservation is not active")
+    operation = await reservation_operation(conn, reservation_id)
+    if operation is not None:
+        await verify_operation(conn, operation, user_id)
+        if row[1] != operation.payer_user_id:
+            raise BillingReservationError("Application reservation payer mismatch")
+    previous = float(row[2])
+    if required > previous + 1e-12:
+        raise BillingReservationError("Retained AI amount cannot increase")
+    if required >= previous:
+        return 0.0
+    released = previous - required
+    changed = await conn.execute("""UPDATE BILLING_USAGE_RESERVATIONS SET amount=?
+        WHERE id=? AND user_id=? AND status='active' AND purpose='ai' AND amount=?""",
+        (required, reservation_id, user_id, previous))
+    if changed.rowcount != 1:
+        raise BillingReservationError("AI billing reservation changed during reduction")
+    credited = await conn.execute("UPDATE USER_DETAILS SET balance=COALESCE(balance,0)+? WHERE user_id=?",
+                                  (released, row[1]))
+    if credited.rowcount != 1:
+        raise BillingReservationError("AI billing account is unavailable")
+    await _release_team_reservation_state(conn, user_id=user_id, payer_id=row[1], amount=released,
+        billing_month=str(row[3]), billing_limit_delta=0, billing_refill_count_delta=0,
+        application_operation=operation)
+    return released
 
 
 async def _restore_reservation_credit(conn, row, reservation_id) -> None:
@@ -2384,20 +2528,41 @@ async def reconcile_stale_usage_reservations() -> int:
     # Reconciliation may settle unrelated users and apps. Each reservation's
     # durable attribution is authoritative, never the request that triggered it.
     with binding_contextmanager(None):
-        return await _reconcile_stale_usage_reservations()
+        async with get_db_connection(readonly=True) as connection:
+            cursor = await connection.execute("""SELECT name FROM sqlite_master WHERE type='table'
+                AND name IN ('APPLICATION_SAAS_EXECUTIONS','APPLICATION_SAAS_ATTEMPTS','APPLICATION_SAAS_EXECUTION_RUNTIME')""")
+            tables = {row[0] for row in await cursor.fetchall()}
+            execution_table = 'APPLICATION_SAAS_EXECUTIONS' in tables
+            executor_schema = len(tables) == 3
+        reconciled = 0
+        from importlib.util import find_spec
+        if executor_schema and find_spec("application_saas") is not None:
+            from application_saas.reconciliation import maintain_application_executions
+            reconciled += await maintain_application_executions()
+        return reconciled + await _reconcile_stale_usage_reservations(execution_table=execution_table)
 
 
-async def _reconcile_stale_usage_reservations() -> int:
-    """Settle/refund stale holds independently so one bad row is isolated."""
+async def _reconcile_stale_usage_reservations(*, execution_table=False) -> int:
+    """Advance bounded batches past bad/unchanged rows, then wrap for retries."""
+    global _stale_reservation_cursor
+    executor_filter = ("AND NOT EXISTS (SELECT 1 FROM APPLICATION_SAAS_EXECUTIONS e "
+        "WHERE e.reservation_id=BILLING_USAGE_RESERVATIONS.id)") if execution_table else ""
+    position = _stale_reservation_cursor
     async with get_db_connection(readonly=True) as conn:
-        cursor = await conn.execute(
-            f"""
-            SELECT id
-            FROM BILLING_USAGE_RESERVATIONS
-            WHERE {_STALE_RESERVATION_PREDICATE}
-            """
-        )
-        reservation_ids = [str(row[0]) for row in await cursor.fetchall()]
+        while True:
+            after = "AND (created_at,id)>(?,?)" if position is not None else ""
+            cursor = await conn.execute(f"""SELECT id,created_at FROM BILLING_USAGE_RESERVATIONS
+                WHERE {_STALE_RESERVATION_PREDICATE} {executor_filter} {after}
+                ORDER BY created_at,id LIMIT ?""", (*position, _STALE_RECONCILIATION_BATCH_SIZE)
+                if position is not None else (_STALE_RECONCILIATION_BATCH_SIZE,))
+            rows = await cursor.fetchall()
+            if rows or position is None:
+                break
+            position = None
+    # Claim scan progress before awaits in processing. Other workers may repeat
+    # rows; native transactions own correctness, never this cursor or a loop lock.
+    _stale_reservation_cursor = (rows[-1][1], str(rows[-1][0])) if rows else None
+    reservation_ids = [str(row[0]) for row in rows]
 
     reconciled = 0
     for reservation_id in reservation_ids:
@@ -2429,6 +2594,24 @@ async def _maybe_reconcile_stale_usage_reservations() -> None:
         logger.exception("Could not reconcile stale billing reservations")
 
 
+@asynccontextmanager
+async def billing_reservation_maintenance():
+    """Run bounded native recovery at startup/300 s and cancel it on shutdown."""
+    async def run():
+        while True:
+            await _maybe_reconcile_stale_usage_reservations()
+            await asyncio.sleep(300)
+    task = asyncio.create_task(run())
+    try:
+        yield
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
 async def settle_fixed_usage_in_transaction(
     conn,
     reservation_id: str,
@@ -2438,7 +2621,7 @@ async def settle_fixed_usage_in_transaction(
     """Finalize fixed usage inside the caller's existing DB transaction."""
     cursor = await conn.execute(
         """
-        SELECT user_id, purpose, service_id, usage_quantity, amount, status
+        SELECT user_id, purpose, service_id, usage_quantity, amount, status, billing_account_id
         FROM BILLING_USAGE_RESERVATIONS
         WHERE id = ?
         """,
@@ -2480,6 +2663,10 @@ async def settle_fixed_usage_in_transaction(
         raise BillingReservationError(
             "Reservation changed while it was being settled"
         )
+    from billing.earnings_ledger import spend_funding
+    operation = await reservation_operation(conn, reservation_id)
+    if operation is None or operation.mode != "external":
+        await spend_funding(conn, int(row[6]), amount)
     await conn.execute(
         """
         INSERT INTO SERVICE_USAGE (user_id, service_id, usage_quantity, cost)
@@ -2603,6 +2790,10 @@ async def settle_fixed_usage_amount_in_transaction(
         raise BillingReservationError(
             "Reservation changed while it was being settled"
         )
+    from billing.earnings_ledger import spend_funding
+    operation = await reservation_operation(conn, reservation_id)
+    if operation is None or operation.mode != "external":
+        await spend_funding(conn, payer_id, normalized_amount)
     if credit > 0:
         await conn.execute(
             "UPDATE USER_DETAILS SET balance=COALESCE(balance,0)+? WHERE user_id=?",

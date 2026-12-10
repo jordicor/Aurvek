@@ -1,7 +1,7 @@
-{% set i18n_domains = ['auth'] %}
+{% set i18n_domains = ['auth', 'account'] %}
 {% extends 'base.html' %}
 
-{% block title %}{% if success %}{{ t('auth.title.account_verified') }}{% else %}{{ t('auth.title.verification_failed') }}{% endif %} - Aurvek{% endblock %}
+{% block title %}{% if verification_token %}{{ t("account.password.set_title") }}{% elif success %}{{ t('auth.title.account_verified') }}{% else %}{{ t('auth.title.verification_failed') }}{% endif %} - Aurvek{% endblock %}
 
 {% block styles %}
 <style>
@@ -70,7 +70,18 @@
     <div class="verify-wrapper">
         <div class="card shadow-lg">
             <div class="card-body p-5 text-center">
-                {% if success %}
+                {% if verification_token %}
+                <h2 class="mb-3">{{ t('account.password.set_title') }}</h2>
+                {% if error %}<p class="text-danger" role="alert">{{ error }}</p>{% endif %}
+                <form method="post" action="/verify-email/{{ verification_token }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <label class="form-label" for="password">{{ t('account.password.password_label') }}</label>
+                    <input class="form-control mb-3" id="password" name="password" type="password" required minlength="8" maxlength="72" autocomplete="new-password">
+                    <label class="form-label" for="password_confirm">{{ t('account.password.confirm_label') }}</label>
+                    <input class="form-control mb-3" id="password_confirm" name="password_confirm" type="password" required minlength="8" maxlength="72" autocomplete="new-password">
+                    <button type="submit" class="btn btn-primary">{{ t('auth.action.register_access') }}</button>
+                </form>
+                {% elif success %}
                 <!-- Success State -->
                 <div class="icon-success">
                     <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor">

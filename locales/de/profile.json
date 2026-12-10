@@ -1,4 +1,5 @@
 {
+  "subscription.models_auto_sync": "Die Modelle Ihres Abonnements werden automatisch einmal täglich aktualisiert. Sie können sie auch hier aktualisieren.",
   "account.balance": "Guthaben",
   "account.email": "E-Mail-Adresse",
   "account.email_help": "Erforderlich zur Wiederherstellung per Anmeldelink, wenn Ihr Anmeldelink abläuft",

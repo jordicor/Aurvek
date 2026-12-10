@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import secrets
 from datetime import datetime, timedelta
@@ -52,9 +53,16 @@ async def track_landing_visit(request: Request):
     translator = get_translator(request)
     require_public_landings_enabled(translator)
 
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 32 * 1024:
+            raise HTTPException(status_code=413, detail="Analytics request is too large")
+        body.extend(chunk)
     try:
-        data = await request.json()
-    except Exception:
+        data = json.loads(body)
+        if not isinstance(data, dict):
+            raise ValueError("Expected a JSON object")
+    except (ValueError, UnicodeError):
         return JSONResponse(content={"error": translator.t('marketplace_earnings.invalid_json')}, status_code=400)
 
     prompt_id = data.get("prompt_id")
@@ -538,12 +546,8 @@ async def get_my_earnings(request: Request, current_user: User = Depends(get_cur
         return JSONResponse(content={"error": translator.t('marketplace_earnings.access_denied')}, status_code=403)
 
     async with get_db_connection(readonly=True) as conn:
-        cursor = await conn.execute(
-            "SELECT pending_earnings FROM USER_DETAILS WHERE user_id = ?",
-            (current_user.id,),
-        )
-        result = await cursor.fetchone()
-        pending_earnings = float(result[0] or 0) if result else 0
+        from billing.earnings_ledger import balances
+        earning_balances = await balances(conn, current_user.id)
 
         cursor = await conn.execute(
             "SELECT COALESCE(SUM(net_earnings), 0) FROM CREATOR_EARNINGS WHERE creator_id = ?",
@@ -625,7 +629,7 @@ async def get_my_earnings(request: Request, current_user: User = Depends(get_cur
         content={
             "total_earned": total_earned,
             "this_month": this_month,
-            "pending_earnings": pending_earnings,
+            **earning_balances,
             "by_prompt": by_prompt,
             "recent": recent,
         }

@@ -1,4 +1,5 @@
 {
+  "subscription.models_auto_sync": "I modelli del tuo abbonamento vengono aggiornati automaticamente una volta al giorno. Puoi anche aggiornarli qui.",
   "account.balance": "Saldo",
   "account.email": "Indirizzo e-mail",
   "account.email_help": "Necessario per recuperare l’accesso tramite link magico se questo scade",

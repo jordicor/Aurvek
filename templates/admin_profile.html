@@ -326,7 +326,7 @@
             const formData = new URLSearchParams();
             formData.append('new_password', newPassword);
 
-            const response = await fetch('/api/set-password', {
+            const response = await secureFetch('/api/set-password', {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/x-www-form-urlencoded',
@@ -451,7 +451,7 @@
             formData.append('old_password', oldPassword);
             formData.append('new_password', newPassword);
 
-            const response = await fetch('/api/change-password', {
+            const response = await secureFetch('/api/change-password', {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/x-www-form-urlencoded',

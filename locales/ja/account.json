@@ -1,4 +1,5 @@
 {
+  "deletion.reauthenticate": "アカウントを削除する前に、もう一度ログインしてください。",
   "alter_ego.create_failed": "別人格を作成できませんでした",
   "alter_ego.created": "別人格を作成しました",
   "alter_ego.delete_failed": "別人格の削除中に予期しないエラーが発生しました",
@@ -79,6 +80,7 @@
   },
   "password.error.must_differ": "新しいパスワードは現在のパスワードとは異なる必要があります",
   "password.error.no_match": "パスワードが一致しません。",
+  "password.error.too_long": "パスワードが長すぎます。",
   "password.error.reauthenticate_to_set": "パスワードを設定する前に、もう一度ログインしてください",
   "password.error.set_failed": "パスワードの設定中にエラーが発生しました。もう一度お試しください。",
   "password.error.set_forbidden": "パスワードを設定する権限がありません",

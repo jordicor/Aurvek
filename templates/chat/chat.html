@@ -77,6 +77,9 @@
     <link rel="stylesheet" href="{{ get_static_url('/static/css/chat/phone-call.css') }}">
     <link rel="stylesheet" href="{{ get_static_url('/static/css/chat/phone-history.css') }}">
     <link rel="stylesheet" href="{{ get_static_url('/static/css/chat/voice-note-retranscription.css') }}">
+    {% if presentation|default('native') != 'embedded' %}
+    <link rel="stylesheet" href="{{ get_static_url('/static/css/chat/scratchpad.css') }}">
+    {% endif %}
     {% if presentation|default('native') == 'embedded' %}
     <link rel="stylesheet" href="{{ get_static_url('/static/css/chat/embed.css') }}">
     {% endif %}
@@ -324,6 +327,15 @@
                 </div>
             </div>
 
+            {% if presentation|default('native') != 'embedded' and not admin_view %}
+            <div class="sidebar-section scratchpad-sidebar-section">
+                <button type="button" id="scratchpad-sidebar-btn" class="list-group-item list-group-item-action scratchpad-sidebar-btn" title="{{ t('chat_ui.scratchpad.sidebar_help') }}">
+                    <i class="fas fa-bolt-lightning scratchpad-sidebar-icon" aria-hidden="true"></i>
+                    <span class="scratchpad-sidebar-label">{{ t('chat_ui.scratchpad.title') }}</span>
+                </button>
+            </div>
+            {% endif %}
+
             <div class="sidebar-section">
                 <h3><i class="fas fa-bookmark sidebar-section-icon"></i> {{ t('chat_ui.sidebar.bookmarks') }}</h3>
                 <a href="#" id="my-bookmarks-btn" class="list-group-item list-group-item-action">
@@ -416,7 +428,7 @@
                     {% endif %}
                 </ul>
             </div>
-            <a href="/logout" class="btn-logout" title="{{ t('navigation.menu.log_out') }}">
+            <a href="/logout" onclick="aurvekLogout(event)" class="btn-logout" title="{{ t('navigation.menu.log_out') }}">
                 <i class="fas fa-right-from-bracket"></i>
             </a>
         </div>
@@ -512,6 +524,18 @@
                     </div>
                 </div>
             </div>
+            {% if presentation|default('native') != 'embedded' %}
+            <div id="scratchpad-sort-controls" class="scratchpad-sort-controls" role="group" aria-label="{{ t('chat_ui.scratchpad.sort_label') }}" hidden>
+                <button type="button" class="scratchpad-sort-btn is-active" data-scratchpad-sort="recent_activity" aria-pressed="true" title="{{ t('chat_ui.scratchpad.sort_recent') }}">
+                    <i class="fas fa-clock-rotate-left" aria-hidden="true"></i>
+                    <span>{{ t('chat_ui.scratchpad.sort_recent') }}</span>
+                </button>
+                <button type="button" class="scratchpad-sort-btn" data-scratchpad-sort="chronological" aria-pressed="false" title="{{ t('chat_ui.scratchpad.sort_chronological') }}">
+                    <i class="fas fa-bars-staggered" aria-hidden="true"></i>
+                    <span>{{ t('chat_ui.scratchpad.sort_chronological') }}</span>
+                </button>
+            </div>
+            {% endif %}
         </div>
 
         <div id="voice-overlay" class="voice-overlay hidden" aria-hidden="true">
@@ -638,6 +662,27 @@
                 <span id="memory-health-banner-text"></span>
             </div>
         </div>
+
+        {% if presentation|default('native') != 'embedded' %}
+        <div id="scratchpad-jump-latest-wrap" class="scratchpad-jump-latest-wrap" hidden>
+            <button type="button" id="scratchpad-jump-latest-btn" class="scratchpad-jump-latest-btn">
+                <i class="fas fa-arrow-down" aria-hidden="true"></i>
+                <span>{{ t('chat_ui.scratchpad.jump_latest') }}</span>
+            </button>
+        </div>
+        <div id="scratchpad-reply-bar" class="scratchpad-reply-bar" hidden>
+            <div class="scratchpad-reply-bar-inner">
+                <button type="button" id="scratchpad-reply-preview-btn" class="scratchpad-reply-preview-btn" title="{{ t('chat_ui.scratchpad.scroll_to_thread') }}">
+                    <span class="scratchpad-reply-badge" id="scratchpad-reply-badge"></span>
+                    <span class="scratchpad-reply-preview-fade" id="scratchpad-reply-preview"></span>
+                </button>
+                <span class="scratchpad-detach-hint" id="scratchpad-detach-hint" role="status" aria-live="polite" hidden>{{ t('chat_ui.scratchpad.detach_hint') }}</span>
+                <button type="button" id="scratchpad-reply-close" class="scratchpad-reply-close" title="{{ t('chat_ui.scratchpad.detach_thread') }}" aria-label="{{ t('chat_ui.scratchpad.detach_thread') }}">
+                    <i class="fas fa-times" aria-hidden="true"></i>
+                </button>
+            </div>
+        </div>
+        {% endif %}
 
         <div class="message-input" id="message-input-container" {% if not can_send_messages %}data-disabled="true"{% endif %}>
             <form id="form-message" class="input-group" enctype="multipart/form-data">
@@ -983,6 +1028,7 @@
     <script src="{{ get_static_url('/static/js/chat/main.js') }}"></script>
     <script src="{{ get_static_url('/static/js/chat/chat.js') }}"></script>
     {% if presentation|default('native') != 'embedded' %}
+    <script src="{{ get_static_url('/static/js/chat/scratchpad.js') }}"></script>
     <script src="{{ get_static_url('/static/js/chat/phone-history.js') }}"></script>
     <script src="{{ get_static_url('/static/js/chat/warmup.js') }}"></script>
     <script src="{{ get_static_url('/static/js/chat/message-search.js') }}"></script>

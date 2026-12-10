@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from urllib.parse import unquote, urlsplit
 
 
 def endpoint(url: str) -> tuple[str, str, str | None]:
     """Identify supported HTTPS endpoints; return provider, protocol, path model."""
     target = urlsplit(url)
-    if target.scheme != "https" or target.username or target.password or target.port not in (None, 443):
+    if target.scheme != "https" or target.username or target.password or target.port not in (None, 443) or target.fragment:
         raise ValueError("Unsupported provider endpoint")
     routes = {
         ("api.openai.com", "/v1/chat/completions"): ("openai", "chat"),
@@ -19,6 +20,7 @@ def endpoint(url: str) -> tuple[str, str, str | None]:
         ("api.x.ai", "/v1/chat/completions"): ("xai", "chat"),
         ("api.x.ai", "/v1/responses"): ("xai", "responses"),
         ("openrouter.ai", "/api/v1/chat/completions"): ("openrouter", "chat"),
+        ("api.typesafe.ai", "/v1/systemone"): ("typesafe", "systemone"),
     }
     route = routes.get((target.hostname, target.path))
     if route:
@@ -32,12 +34,42 @@ def endpoint(url: str) -> tuple[str, str, str | None]:
     raise ValueError("Unsupported provider endpoint")
 
 
+def auxiliary_endpoint(url: str) -> tuple[str, str, str | None] | None:
+    """Recognize only the two unbilled native count-token endpoints."""
+    target = urlsplit(url)
+    if (target.scheme != "https" or target.username or target.password
+            or target.port not in (None, 443) or target.fragment):
+        raise ValueError("Unsupported provider endpoint")
+    if target.hostname == "api.anthropic.com" and target.path == "/v1/messages/count_tokens":
+        return "anthropic", "anthropic", None
+    if target.hostname == "generativelanguage.googleapis.com":
+        for prefix in ("/v1beta/models/", "/v1/models/"):
+            if target.path.startswith(prefix):
+                model, separator, action = unquote(target.path[len(prefix):]).rpartition(":")
+                if separator and model and "/" not in model and action == "countTokens":
+                    return "gemini", "gemini", model
+    return None
+
+
 def describe(url: str, payload: dict) -> dict:
     """Reject unpriced capabilities and bound serialized text before dispatch."""
+    if not isinstance(payload, dict):
+        raise ValueError("A JSON object is required")
     provider, protocol, path_model = endpoint(url)
     model = path_model or payload.get("model")
     if not isinstance(model, str) or not 1 <= len(model) <= 128:
         raise ValueError("An explicit model is required")
+    if protocol == "systemone":
+        if set(payload) != {"model", "state", "questions"} or not isinstance(payload["questions"], dict) or not payload["questions"]:
+            raise ValueError("System One requires state and typed questions")
+        if len(payload["questions"]) > 32 or any(not isinstance(question, dict) or str(question.get("type", "")).lower() not in {"choice", "noul", "score"}
+                                                     for question in payload["questions"].values()):
+            raise ValueError("Unsupported System One question set")
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
+        if len(encoded) > 2_000_000:
+            raise ValueError("System One input exceeds its managed limit")
+        return {"provider": provider, "model": model, "input_bound": len(encoded) + 1024,
+                "output_bound": min(65536, 1024 + len(encoded)), "fingerprint": hashlib.sha256(encoded).hexdigest()}
     if protocol.startswith("gemini"):
         config = payload.get("generationConfig") or {}
         maximum = config.get("maxOutputTokens")
@@ -45,15 +77,31 @@ def describe(url: str, payload: dict) -> dict:
                 or "cachedContent" in payload):
             raise ValueError("Only one text completion without external cache storage is supported")
         messages = payload.get("contents")
-        for message in [*(messages or []), payload.get("systemInstruction", {})]:
+        if not isinstance(messages, list) or not messages:
+            raise ValueError("Text messages are required")
+        message_count = len(messages)
+        for message in [*messages, payload.get("systemInstruction", {})]:
+            if not isinstance(message, dict) or not isinstance(message.get("parts", []), list):
+                raise ValueError("Structured Gemini text messages are required")
             for part in message.get("parts", []):
-                if set(part) - {"text", "thought", "thoughtSignature", "functionCall", "functionResponse"}:
+                if not isinstance(part, dict) or set(part) - {"text", "thought", "thoughtSignature", "functionCall", "functionResponse"}:
                     raise ValueError("Multimodal input is outside text coverage")
+                if "text" in part and not isinstance(part["text"], str):
+                    raise ValueError("Text parts require string content")
+                if "functionResponse" in part:
+                    response = part["functionResponse"]
+                    if not isinstance(response, dict) or response.get("parts") not in (None, []):
+                        raise ValueError("Multimodal function results are outside text coverage")
         if any(set(tool) - {"functionDeclarations"} for tool in payload.get("tools", [])):
             raise ValueError("Hosted tools require a separate tariff")
     else:
         maximum = payload.get("max_completion_tokens", payload.get("max_tokens", payload.get("max_output_tokens")))
         messages = payload.get("input") if protocol == "responses" else payload.get("messages")
+        if protocol == "responses":
+            if payload.get("conversation") is not None:
+                raise ValueError("Remote conversation context is outside bounded text coverage")
+            if payload.get("background") not in (None, False):
+                raise ValueError("Background responses are outside synchronous execution coverage")
         if (payload.get("n", 1) != 1 or any(key in payload for key in (
                 "audio", "modalities", "web_search_options", "models", "previous_response_id"))):
             raise ValueError("Only one explicit text completion is supported")
@@ -69,27 +117,46 @@ def describe(url: str, payload: dict) -> dict:
                 for part in content:
                     if not isinstance(part, dict) or part.get("type") not in allowed_parts:
                         raise ValueError("Multimodal input is outside text coverage")
+                    if part["type"] in {"text", "input_text", "output_text"} and not isinstance(part.get("text"), str):
+                        raise ValueError("Text parts require string content")
                     if part.get("type") == "tool_result":
                         check_content(part.get("content"))
             elif content is not None and not isinstance(content, str):
                 raise ValueError("Unsupported text content")
-        for message in messages or []:
-            if not isinstance(message, dict):
-                raise ValueError("Structured text messages are required")  # noqa: TRY004 -- invalid wire payload
-            if protocol == "responses" and message.get("type", "message") not in {
-                    "message", "function_call", "function_call_output", "reasoning"}:
-                raise ValueError("Unsupported response input item")
-            check_content(message.get("content"))
+        if protocol == "responses" and isinstance(messages, str):
+            if not messages.strip():
+                raise ValueError("Responses input must contain text")
+            message_count = 1
+        else:
+            if not isinstance(messages, list) or not messages:
+                raise ValueError("Text messages are required")
+            message_count = len(messages)
+            for message in messages:
+                if not isinstance(message, dict):
+                    raise ValueError("Structured text messages are required")  # noqa: TRY004 -- invalid wire payload
+                item_type = message.get("type", "message")
+                if protocol == "responses" and item_type in allowed_parts:
+                    check_content([message])
+                elif protocol == "responses" and item_type not in {
+                        "message", "function_call", "function_call_output", "reasoning"}:
+                    raise ValueError("Unsupported response input item")
+                else:
+                    check_content(message.get("content"))
+                    if protocol == "responses" and item_type == "function_call_output":
+                        check_content(message.get("output"))
         check_content(payload.get("system"))
+        check_content(payload.get("instructions"))
         for tool in payload.get("tools", []):
             if tool.get("type", "custom" if protocol == "anthropic" else "") not in {"function", "custom"}:
                 raise ValueError("Hosted tools require a separate tariff")
         if protocol == "chat" and payload.get("stream") and payload.get("stream_options", {}).get("include_usage") is not True:
             raise ValueError("Streaming usage is required")
-    if not isinstance(messages, list) or not messages or type(maximum) is not int or not 0 < maximum <= 2_000_000_000:
-        raise ValueError("Text messages and an explicit output bound are required")
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
-    return {"provider": provider, "model": model, "input_bound": len(encoded) + 1024 + 64 * len(messages),
+    if type(maximum) is not int or not 0 < maximum <= 2_000_000_000:
+        raise ValueError("An explicit output bound is required")
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
+    if len(encoded) > 2_000_000:
+        raise ValueError("Text input exceeds its managed limit")
+    return {"provider": provider, "model": model, "input_bound": len(encoded) + 1024 + 64 * message_count,
             "output_bound": maximum, "fingerprint": hashlib.sha256(encoded).hexdigest()}
 
 
@@ -98,15 +165,29 @@ def constrain_routing(payload: dict, limits: dict) -> None:
     identity = f"openrouter:{payload.get('model')}"
     if identity not in limits:
         raise ValueError("OpenRouter model has no frozen routing ceiling")
-    routing = dict(payload.get("provider") or {})
-    requested = routing.get("max_price") or {}
-    routing["max_price"] = {key: min(value, requested.get(key, value)) for key, value in limits[identity].items()}
+    routing = payload.get("provider", {})
+    if not isinstance(routing, dict):
+        raise ValueError("OpenRouter routing must be an object")
+    routing = dict(routing)
+    requested = routing.get("max_price", {})
+    if not isinstance(requested, dict):
+        raise ValueError("OpenRouter max_price must be an object")
+    ceiling = limits[identity]
+    if not isinstance(ceiling, dict) or not {"prompt", "completion", "request"} <= ceiling.keys():
+        raise ValueError("OpenRouter model has no complete frozen routing ceiling")
+    for value in [*ceiling.values(), *requested.values()]:
+        if type(value) not in {int, float} or not math.isfinite(value) or value < 0:
+            raise ValueError("OpenRouter prices must be finite nonnegative numbers")
+    routing["max_price"] = {**requested, **{
+        key: min(value, requested.get(key, value)) for key, value in ceiling.items()}}
     routing.update(require_parameters=True, allow_fallbacks=False)
     payload["provider"] = routing
 
 
 def usage_evidence(value: dict, protocol: str) -> dict:
     """Keep raw usage categories only; the SaaS owns interpretation and pricing."""
+    if not isinstance(value, dict):
+        raise ValueError("Provider response must be an object")
     usage = value.get("usageMetadata" if protocol.startswith("gemini") else "usage")
     if not isinstance(usage, dict):
         raise ValueError("Provider usage is missing")  # noqa: TRY004 -- incomplete provider evidence
@@ -115,7 +196,7 @@ def usage_evidence(value: dict, protocol: str) -> dict:
               if protocol.startswith("gemini") else
               {"input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens",
                "cache_creation", "server_tool_use", "input_tokens_details", "output_tokens_details"}
-              if protocol in {"anthropic", "responses"} else
+              if protocol in {"anthropic", "responses", "systemone"} else
               {"prompt_tokens", "completion_tokens", "total_tokens", "prompt_tokens_details",
                "completion_tokens_details", "cost", "cost_details", "is_byok"})
     return {"response_id": str(value.get("responseId", value.get("id")) or "")[:128],

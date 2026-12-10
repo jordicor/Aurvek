@@ -27,7 +27,7 @@ from integrations.conversations import (
     get_chats_list,
     set_external_conversation,
 )
-from integrations.delivery import chunk_whatsapp_response, whatsapp_audio_url
+from integrations.delivery import chunk_whatsapp_response, parse_structured_whatsapp_content, whatsapp_audio_url
 from integrations.media import (
     download_external_audio,
     download_external_media,
@@ -235,28 +235,20 @@ async def whatsapp_webhook(request: Request):
 async def whatsapp_receiver_webhook(receiver_id: str, request: Request):
     if not request.headers.get("X-Twilio-Signature"):
         raise HTTPException(status_code=403, detail="Invalid Twilio signature")
-    from integrations.applications.channels import get_application_channel_service
-    from twilio_async import AsyncTwilioClient
+    from integrations.whatsapp.worker import receiver_client
     from twilio.request_validator import RequestValidator
-    receiver = await get_application_channel_service().get_receiver(receiver_id)
-    if receiver is None or receiver.channel != "whatsapp" or not receiver.enabled:
-        raise HTTPException(status_code=404, detail="Receiver unavailable")
-    token = os.environ.get(receiver.twilio_auth_token_env or "", "")
-    if not token:
-        raise HTTPException(status_code=503, detail="Receiver authentication unavailable")
-    client = AsyncTwilioClient(receiver.provider_account_id, token)
+    try:
+        receiver, token, client = await receiver_client(receiver_id)
+    except EmbedError as exc:
+        raise HTTPException(exc.status_code, exc.code) from exc
     try:
         return await _authenticated_whatsapp_webhook(request, client,
-            RequestValidator(token), receiver.receiver_key)
+            RequestValidator(token), receiver.receiver_key, durable_receiver=receiver)
     finally:
         await client.close()
 
 
-async def _authenticated_whatsapp_webhook(request, client, validator, receiver_key=None):
-    if client is None:
-        logger.warning("WhatsApp webhook called but Twilio is not configured")
-        return Response(content="<Response></Response>", media_type="application/xml", status_code=200)
-
+async def _verified_whatsapp_form(request, validator):
     # Security: Validate Twilio signature to prevent spoofed requests
     if validator:
         signature = request.headers.get("X-Twilio-Signature", "")
@@ -278,10 +270,55 @@ async def _authenticated_whatsapp_webhook(request, client, validator, receiver_k
             logger.warning(f"Invalid Twilio signature from {request.client.host}")
             raise HTTPException(status_code=403, detail="Invalid Twilio signature")
 
-        data = form_data
+        return form_data
     else:
         raise HTTPException(status_code=503, detail="Webhook authentication unavailable")
 
+
+@router.post("/whatsapp/{receiver_id}/status/{delivery_id}")
+async def whatsapp_delivery_callback(receiver_id: str, delivery_id: str, request: Request):
+    if not request.headers.get("X-Twilio-Signature"):
+        raise HTTPException(403, "Invalid Twilio signature")
+    from integrations.whatsapp.worker import receiver_client
+    from integrations.whatsapp import durable
+    from twilio.request_validator import RequestValidator
+    client = None
+    try:
+        receiver, token, client = await receiver_client(receiver_id, allow_disabled=True)
+        data = await _verified_whatsapp_form(request, RequestValidator(token))
+        receipt_id = await durable.apply_callback(receiver, delivery_id, data)
+        await durable.enqueue(receipt_id)
+    except (EmbedError, durable.ReceiptHeld) as exc:
+        raise HTTPException(exc.status_code if isinstance(exc, EmbedError) else 409,
+                            exc.code if isinstance(exc, EmbedError) else str(exc)) from exc
+    finally:
+        if client is not None:
+            await client.close()
+    return Response(content="<Response></Response>", media_type="application/xml")
+
+
+async def _durable_whatsapp_ingress(receiver, envelope, data):
+    from integrations.whatsapp import durable
+    receipt = await durable.existing(receiver.receiver_id, envelope.event_id, data)
+    if receipt is None:
+        async with ingress.admit(envelope, mark_processed=False) as admitted:
+            if not admitted:
+                raise HTTPException(429, "WhatsApp ingress limit", headers={"Retry-After": "60"})
+            receipt = await durable.accept(receiver, envelope, data)
+    if receipt["state"] not in durable.TERMINAL:
+        try:
+            await durable.enqueue(receipt["receipt_id"])
+        except Exception as exc:
+            raise HTTPException(503, "WhatsApp receipt saved; queue unavailable", headers={"Retry-After": "2"}) from exc
+    return Response(content="<Response></Response>", media_type="application/xml")
+
+
+async def _authenticated_whatsapp_webhook(request, client, validator, receiver_key=None, *, durable_receiver=None):
+    durable_enabled = durable_receiver is not None and durable_receiver.whatsapp_durable
+    if client is None:
+        logger.warning("WhatsApp webhook called but Twilio is not configured")
+        return Response(content="<Response></Response>", media_type="application/xml", status_code=200)
+    data = await _verified_whatsapp_form(request, validator)
     from integrations.applications.channel_models import VerifiedChannelEnvelope
     try:
         account_id = str(data.get("AccountSid") or "")
@@ -294,7 +331,10 @@ async def _authenticated_whatsapp_webhook(request, client, validator, receiver_k
             provider_identity=str(data.get("From") or "").removeprefix("whatsapp:"),
             session_key="messaging", event_id=str(data.get("MessageSid") or ""),
             provider_account_id=account_id)
-        async with ingress.admit(envelope) as admitted:
+        if durable_enabled:
+            return await _durable_whatsapp_ingress(durable_receiver, envelope, data)
+        async with ingress.admit(envelope,
+                receiver_id=durable_receiver.receiver_id if durable_receiver is not None else None) as admitted:
             if not admitted:
                 return Response(content="<Response></Response>", media_type="application/xml")
             state, reply = await resolve_messaging(envelope, str(data.get("Body") or ""))
@@ -305,12 +345,20 @@ async def _authenticated_whatsapp_webhook(request, client, validator, receiver_k
             async with application_messaging_turn(state):
                 return await _process_whatsapp_message(request, data, application_state=state,
                     twilio_client=AdmittedMessagingClient(client, state))
-    except (EmbedError, ValueError):
+    except EmbedError as exc:
+        if durable_enabled:
+            raise HTTPException(exc.status_code, exc.code) from exc
+        return {"status": "denied"}
+    except ValueError as exc:
+        if durable_enabled:
+            raise HTTPException(400, "Invalid WhatsApp envelope") from exc
         return {"status": "denied"}
 
 
-async def _process_whatsapp_message(request, data, *, application_state=None, twilio_client):
-    message_body = (data.get("Body") or "").strip()
+async def _process_whatsapp_message(request, data, *, application_state=None, twilio_client, durable_turn=None):
+    message_body = data.get("Body") or ""
+    if durable_turn is None:
+        message_body = message_body.strip()
     from_number = data.get("From")
     to_number = data.get("To")
     # Collect all media from Twilio (supports up to 10 items)
@@ -358,7 +406,8 @@ async def _process_whatsapp_message(request, data, *, application_state=None, tw
             return {"status": "success"}
 
         if application_state is not None:
-            command_reply = await application_command(application_state, message_body, message_sid, translator=tr)
+            command_reply = await application_command(application_state, message_body, message_sid,
+                translator=tr, allow_voice=durable_turn is None)
             if command_reply is not None:
                 await twilio_client.send_message(body=command_reply, from_=to_number, to=from_number)
                 return {"status": "success"}
@@ -809,6 +858,10 @@ async def _process_whatsapp_message(request, data, *, application_state=None, tw
             "content_kind": content_kind,
             "response_mode": answer_mode,
         }
+        if durable_turn is not None:
+            message_provenance["external_message_id"] = durable_turn.event_key
+            message_provenance["provider_message_sid"] = message_sid
+            message_provenance["whatsapp_receipt_id"] = durable_turn.receipt_id
         if voice_note_metadata is not None:
             message_provenance["voice_note"] = voice_note_metadata
 
@@ -827,16 +880,6 @@ async def _process_whatsapp_message(request, data, *, application_state=None, tw
                 (current_user.id, from_number, msg_type, answer_mode)
             )
             await log_conn.commit()
-
-        def parse_structured_whatsapp_content(payload):
-            if isinstance(payload, dict):
-                return payload if isinstance(payload.get("type"), str) else None
-
-            if isinstance(payload, list) and payload:
-                if all(isinstance(item, dict) and isinstance(item.get("type"), str) for item in payload):
-                    return payload
-
-            return None
 
         async def send_whatsapp_text_message(text: str):
             if not text or not text.strip():
@@ -957,6 +1000,11 @@ async def _process_whatsapp_message(request, data, *, application_state=None, tw
 
         if application_state is not None:
             channel_context = application_state.attach(channel_context)
+        if durable_turn is not None:
+            from integrations.whatsapp.durable import ReceiptHeld
+            if foreground_turn.decision.phone_active:
+                raise ReceiptHeld("phone_foreground_active")
+            channel_context = durable_turn.attach(channel_context)
 
         # --- GranSabio check: if enabled, process in background ---
         async with get_db_connection(readonly=True) as conn_gs:
@@ -1059,6 +1107,8 @@ async def _process_whatsapp_message(request, data, *, application_state=None, tw
         # --- Normal (non-GranSabio) path continues below ---
         # Use process_save_message directly to avoid Form() object issues
         await check_messaging(application_state)
+        if durable_turn is not None:
+            await durable_turn.before_runtime()
         response = await serialize_user_billing_response(
             current_user.id,
             process_save_message(
@@ -1094,12 +1144,19 @@ async def _process_whatsapp_message(request, data, *, application_state=None, tw
                 or persistence_error
                 or not durable_message_ids
             ):
+                if durable_turn is not None:
+                    from integrations.whatsapp.durable import ReceiptHeld
+                    raise ReceiptHeld("runtime_result_uncertain")
                 await _discard_voice_note_attachment(
                     voice_note_metadata,
                     "whatsapp_message_not_persisted",
                 )
                 return await _whatsapp_retry_response(message_sid)
 
+            if durable_turn is not None:
+                # The worker delivers only the canonical native commit, also
+                # when it resumes after the streaming HTTP response was lost.
+                return {"status": "success"}
             if not persistence_error:
                 for item in buffered_items:
                     if isinstance(item, str):
@@ -1150,9 +1207,13 @@ async def _process_whatsapp_message(request, data, *, application_state=None, tw
             await log_conn.commit()
 
     except EmbedError:
+        if durable_turn is not None:
+            raise
         await _discard_voice_note_attachment(voice_note_metadata, "application_channel_denied")
         return {"status": "denied"}
     except StaleChannelTurnError:
+        if durable_turn is not None:
+            raise
         await _discard_voice_note_attachment(
             voice_note_metadata,
             "whatsapp_stale_channel_turn",
@@ -1163,6 +1224,8 @@ async def _process_whatsapp_message(request, data, *, application_state=None, tw
         )
         return await _whatsapp_retry_response(message_sid)
     except Exception as e:
+        if durable_turn is not None:
+            raise
         await _discard_voice_note_attachment(
             voice_note_metadata,
             "whatsapp_webhook_failed",

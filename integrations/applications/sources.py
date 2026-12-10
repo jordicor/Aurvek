@@ -26,7 +26,7 @@ KINDS = {"messages", "attachments", "generated_media", "handoffs"}
 SNAPSHOT_VERSION = "aurvek.conversation_snapshot.v1"
 SNAPSHOT_MAX_MESSAGES = 5000
 SNAPSHOT_MAX_BYTES = 8 * 1024 * 1024
-_MEDIA_BLOCKS = {"image_url", "video_url", "pdf_url", "text_file", "audio_url"}
+_MEDIA_BLOCKS = {"image_url", "video_url", "document_url", "pdf_url", "text_file", "audio_url", "audio_file"}
 _MARKDOWN_IMAGE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
 
 
@@ -261,7 +261,14 @@ class ApplicationSourceService:
                 value = json.loads(row["message"])
             except (ValueError, TypeError):
                 value = row["message"]
-            if not isinstance(value, (list, dict)):
+            # Native storage uses a list of typed blocks. JSON objects and
+            # ordinary arrays typed by the caller are still literal chat text.
+            if not (isinstance(value, list) and value and all(
+                isinstance(part, dict) and isinstance(part.get("type"), str)
+                and ((part["type"] == "text" and isinstance(part.get("text"), str))
+                     or (part["type"] in _MEDIA_BLOCKS and isinstance(part.get(part["type"]), dict)))
+                for part in value
+            )):
                 value = row["message"]
             contents[row["id"]] = value
             collect(value)
@@ -297,6 +304,10 @@ class ApplicationSourceService:
                     item = (_attachment_item(attachment) if attachment and attachment["message_id"] == message_id
                             else media_reference(data.get("fullsize_url") or data.get("url") or "")
                             if isinstance(data, dict) and not ref else None)
+                    if kind == "audio_file" and item and isinstance(data.get("live_capture"), dict):
+                        # Keep the native capture's coordinates/provenance, but
+                        # never export its private URL or bypass audio permission.
+                        item = {**item, "live_capture": data["live_capture"]}
                     return {"type": kind, kind: item or {"unavailable": True}}
                 return {key: sanitize(part, message_id) for key, part in value.items()}
             if isinstance(value, str):

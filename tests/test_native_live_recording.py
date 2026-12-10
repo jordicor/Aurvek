@@ -24,6 +24,7 @@ from tests.test_file_storage import _seed_user_conversation
 async def live_recording(mock_db, monkeypatch, tmp_path):
     monkeypatch.setattr(file_storage, "FILE_BLOB_ROOT", tmp_path / "blobs")
     monkeypatch.setattr(persistence, "get_db_connection", mock_db)
+    monkeypatch.setattr("integrations.live.session.get_db_connection", mock_db)
     monkeypatch.setattr(persistence, "_record_memory_turn_best_effort", AsyncMock())
     monkeypatch.setattr(persistence, "record_chat_turn", AsyncMock())
     monkeypatch.setattr("chat.services.privacy.is_incognito_conversation", AsyncMock(return_value=False))
@@ -72,6 +73,16 @@ async def originals(connection):
         "LEFT JOIN FILE_ATTACHMENTS a ON a.message_id=m.id ORDER BY m.id")).fetchall()
 
 
+def capture_rows(rows):
+    return [row for row in rows if row["message"].startswith('[{"type": "audio_file"')]
+
+
+def transcript_rows(rows):
+    from integrations.messaging_voice_notes.service import extract_message_text
+    return [{**dict(row), "message": extract_message_text(row["message"])}
+            for row in rows if row not in capture_rows(rows)]
+
+
 async def read_wav(reference):
     content, _ = await file_storage.read_attachment_bytes(reference, user_id=1, conversation_id=1)
     with wave.open(io.BytesIO(content), "rb") as recording:
@@ -81,7 +92,7 @@ async def read_wav(reference):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["gemini_live", "openai_live"])
-async def test_real_samples_link_to_each_message_only_after_playback(live_recording, mock_db, kind):
+async def test_native_capture_is_separate_from_transcripts_and_output_requires_playback(live_recording, mock_db, kind):
     session = live_recording
     session.settings["kind"] = kind
     user_pcm, bot_pcm = b"\x00\x10" * 320, b"\x00\x20" * 480
@@ -91,8 +102,8 @@ async def test_real_samples_link_to_each_message_only_after_playback(live_record
     await session._flush()
     async with mock_db() as connection:
         rows = await originals(connection)
-    assert [row["message"] for row in rows] == ["Hello"]
-    assert await read_wav(rows[0]["public_id"]) == (16000, user_pcm)
+    assert [row["message"] for row in transcript_rows(rows)] == ["Hello"]
+    assert rows[0]["public_id"] is None
     if kind == "openai_live":
         assert session.client.send_audio.await_args.args[0] != user_pcm  # Playback retains input before resampling.
 
@@ -107,18 +118,22 @@ async def test_real_samples_link_to_each_message_only_after_playback(live_record
             conversation_id=1, user_id=1)
         from tools.download_mp3 import _discover_original_audio_sources
         download_sources = await _discover_original_audio_sources(connection, 1)
-        assert set(download_sources) == {row["id"] for row in rows}
+        assert set(download_sources) == {row["id"] for row in capture_rows(rows)}
         assert all(source.kind == "attachment" for source in download_sources.values())
         assert await load_original_recordings(connection, None, [row["id"] for row in rows],
             conversation_id=1, user_id=2) == {}
         assert await load_original_recordings(connection, None, [row["id"] for row in rows],
             conversation_id=2, user_id=1) == {}
-    assert [row["message"] for row in rows] == ["Hello", "Good morning", "Another question"]
-    assert await read_wav(rows[1]["public_id"]) == (24000, bot_pcm)
-    assert await read_wav(rows[2]["public_id"]) == (16000, user_pcm[::-1])
-    assert len(metadata) == 3
-    assert all(value["original_audio_url"].startswith("/api/attachments/")
-               and value["original_audio_mime"] == "audio/wav" for value in metadata.values())
+    assert [row["message"] for row in transcript_rows(rows)] == ["Hello", "Good morning", "Another question"]
+    captures = capture_rows(rows)
+    assert len(captures) == 2 and len(metadata) == 2
+    assert all(item["original_audio_is_capture"] for item in metadata.values())
+    assert await read_wav(captures[0]["public_id"]) == (16000, user_pcm + user_pcm[::-1])
+    assert await read_wav(captures[1]["public_id"]) == (24000, bot_pcm)
+    details = [json.loads(row["message"])[0]["audio_file"]["live_capture"] for row in captures]
+    assert details[0]["session_id"] == details[1]["session_id"]
+    assert all(item["transcript_alignment"] == "unavailable" for item in details)
+    assert [item["delivery"] for item in details] == ["captured_not_provider_acknowledged", "playback_confirmed"]
 
 
 @pytest.mark.asyncio
@@ -136,9 +151,11 @@ async def test_interruption_and_final_drain_never_attach_unplayed_audio(live_rec
     await session._flush(final=True)
     async with mock_db() as connection:
         rows = await originals(connection)
-    assert [row["message"] for row in rows] == ["Heard", "Resumed"]
-    assert await read_wav(rows[0]["public_id"]) == (24000, heard)
-    assert await read_wav(rows[1]["public_id"]) == (24000, resumed)
+    assert [row["message"] for row in transcript_rows(rows)] == ["Heard", "Resumed"]
+    captures = capture_rows(rows)
+    assert await read_wav(captures[0]["public_id"]) == (24000, heard)
+    assert await read_wav(captures[1]["public_id"]) == (24000, resumed)
+    assert json.loads(captures[1]["message"])[0]["audio_file"]["live_capture"]["start_sample"] == 960
 
 
 @pytest.mark.asyncio
@@ -152,7 +169,7 @@ async def test_storage_quota_failure_preserves_text_and_notifies_once(live_recor
     async with mock_db() as connection:
         rows = await originals(connection)
         assert (await (await connection.execute("SELECT COUNT(*) FROM FILE_ATTACHMENTS")).fetchone())[0] == 0
-    assert [row["message"] for row in rows] == ["First", "Second"]
+    assert [row["message"] for row in transcript_rows(rows)] == ["First", "Second"]
     session.websocket.send_json.assert_awaited_once_with({"event": "notice", "generation": 0,
                                                         "message": "voice_recording_unavailable"})
 
@@ -194,3 +211,187 @@ async def test_original_playback_is_private_and_quiet_edges_keep_context(live_re
     with pytest.raises(HTTPException) as exc:
         await attachments.serve_attachment_file(reference, Reader())
     assert exc.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_capture_quota_failure_preserves_private_retry_and_never_announces_resumed(live_recording, mock_db):
+    from integrations.live.errors import LiveCaptureRetentionError
+    from integrations.live.recording import read_recovery, recovery_directory
+    session = live_recording
+    pcm = b"\x01\x00\xff\xff" * 320
+    session.audio["user"].extend(pcm)
+    session.client.close = AsyncMock()
+    session.client.drain_events = lambda: []
+    session.client.final_usage_confirmed = False
+    session.meter = SimpleNamespace(close=AsyncMock())
+    async with mock_db() as connection:
+        await connection.execute("INSERT INTO USER_DETAILS(user_id,storage_quota_bytes) VALUES(1,1)")
+        await connection.commit()
+    with pytest.raises(LiveCaptureRetentionError):
+        await session._provider_event({"type": "session.connection.resumed", "input_unconfirmed": True})
+    assert session.audio["user"].prefix(len(pcm)) == pcm
+    assert not any(call.args[0]["event"] == "resumed" for call in session.websocket.send_json.await_args_list)
+    with pytest.raises(LiveCaptureRetentionError):
+        await session._finalize()
+    directory = recovery_directory(1, 1)
+    manifest, = directory.glob("*.json")
+    body, retained = read_recovery(manifest)
+    assert retained == pcm and body["metadata"]["transcription_confirmation"] == "not_asserted"
+    async with mock_db() as connection:
+        assert await originals(connection) == []
+        await connection.execute("UPDATE USER_DETAILS SET storage_quota_bytes=1000000 WHERE user_id=1")
+        await connection.commit()
+    # A crash after the attachment commit but before journal removal must not
+    # duplicate it. Reconcile that actual durable state on the next start.
+    await session._persist_capture(pcm, body["metadata"], recovering=True)
+    await session._restore_captures()
+    await session._restore_captures()
+    async with mock_db() as connection:
+        captures = capture_rows(await originals(connection))
+    assert len(captures) == 1
+    assert await read_wav(captures[0]["public_id"]) == (16000, pcm)
+    assert list(directory.iterdir()) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("committed", [False, True])
+async def test_failed_text_without_pending_pcm_reconciles_known_or_ambiguous_commit(live_recording, mock_db, monkeypatch, committed):
+    from integrations.live.errors import LiveCaptureRetentionError
+    from integrations.live.recording import read_recovery, recovery_directory
+    save = persistence._save_content_to_db_immediate
+    async def uncertain_save(*args, **kwargs):
+        if committed:
+            await save(*args, **kwargs)
+        raise OSError("Storage failure")
+    monkeypatch.setattr(persistence, "_save_content_to_db_immediate", uncertain_save)
+    live_recording.fragments["user"] = ["ASR arrived after its audio checkpoint"]
+    with pytest.raises(LiveCaptureRetentionError):
+        await live_recording._flush()
+    live_recording._preserve_captures()
+    manifest, = recovery_directory(1, 1).glob("*.json")
+    body, pcm = read_recovery(manifest)
+    assert pcm == b"" and body["pending_text"][0]["text"] == live_recording.fragments["user"][0]
+    monkeypatch.setattr(persistence, "_save_content_to_db_immediate", save)
+    await live_recording._restore_captures()
+    assert not manifest.exists()
+    assert not live_recording._committed_history
+    async with mock_db() as connection:
+        rows = await originals(connection)
+    assert len(rows) == 1
+    assert transcript_rows(rows)[0]["message"] == live_recording.fragments["user"][0]
+    assert json.loads(rows[0]["message"])[0]["native_live_checkpoint"]["id"] == body["pending_text"][0]["id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denial", ["access", "guard"])
+async def test_rejected_access_never_creates_recovery_journal(live_recording, denial):
+    from integrations.live.recording import recovery_directory
+    from integrations.embed.models import EmbedError
+    session = live_recording
+    session.audio["user"].extend(b"\x00\x10" * 320)
+    session.client.close = AsyncMock()
+    session.client.drain_events = lambda: []
+    session.client.final_usage_confirmed = False
+    session.meter = SimpleNamespace(close=AsyncMock())
+    if denial == "access":
+        session.check_access.side_effect = EmbedError("unauthenticated", 401)
+    else:
+        session.foreground.context = replace(session.foreground.context, commit_guard=AsyncMock(return_value=False))
+    with pytest.raises((EmbedError, StaleChannelTurnError)):
+        await session._finalize()
+    assert not recovery_directory(1, 1).exists()
+
+
+@pytest.mark.asyncio
+async def test_recovery_refuses_a_different_authorized_origin(live_recording, mock_db):
+    from integrations.live.recording import recovery_directory
+    from integrations.embed.models import EmbedError
+    live_recording.audio["user"].extend(b"\x00\x10" * 320)
+    live_recording._preserve_captures()
+    live_recording.settings["conversation"]["prompt_id"] = 2
+    with pytest.raises(EmbedError, match="live_capture_origin_changed"):
+        await live_recording._restore_captures()
+    assert len(list(recovery_directory(1, 1).glob("*.json"))) == 1
+    async with mock_db() as connection:
+        assert await originals(connection) == []
+
+
+@pytest.mark.asyncio
+async def test_capture_history_uses_scoped_voice_without_general_attachment_permission(live_recording, mock_db, monkeypatch):
+    from chat.services.message_rendering import process_message
+    from integrations.applications import web_audio
+    from tests.test_application_runtime import application
+    context = application(user_id=1, capabilities={"text": True, "voice": True, "stt": True, "tts": True})
+    pcm = b"\x00\x10" * 320
+    live_recording.audio["user"].extend(pcm)
+    await live_recording._flush(final=True)
+    user = SimpleNamespace(id=1, username="capture-test")
+    async with mock_db() as connection:
+        row, = await originals(connection)
+        metadata = await load_original_recordings(connection, context, [row["id"]])
+        for revoked in ({"voice": True}, {"stt": True}):
+            assert await load_original_recordings(connection, replace(context, capabilities=revoked), [row["id"]]) == {}
+    # This is the real embedded projector: no generic attachment URL escapes.
+    rendered = await process_message(row["message"], None, user, conversation_id=1,
+        message_id=row["id"], application=context, generated_media_records={})
+    assert rendered == "[]"
+    item = metadata[row["id"]]
+    assert item["original_audio_is_capture"] and item["original_audio_label"].startswith("Live microphone capture")
+    assert item["original_audio_url"].startswith("/api/conversations/1/voice/audio?attachment_ref=")
+    monkeypatch.setattr(web_audio, "get_db_connection", mock_db)
+    access = AsyncMock(return_value=(user, context, None))
+    monkeypatch.setattr(web_audio, "_audio_request", access)
+    response = await web_audio.read_recording(1, None, row["public_id"])
+    assert response.media_type == "audio/wav" and "no-store" in response.headers["cache-control"]
+    access.return_value = (user, replace(context, capabilities={"voice": True}), None)
+    with pytest.raises(HTTPException):
+        await web_audio.read_recording(1, None, row["public_id"])
+
+
+def test_actual_history_renderer_displays_capture_once_and_plays_original():
+    from pathlib import Path
+    import shutil
+    import subprocess
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is required for the history renderer test")
+    harness = r"""
+const fs = require('node:fs'), vm = require('node:vm'), assert = require('node:assert/strict');
+const source = fs.readFileSync(process.argv[1], 'utf8');
+function actual(name) {const start = source.indexOf('function ' + name + '(');
+  return source.slice(start, source.indexOf('\nfunction ', start + 1));}
+const nodes = [], played = [];
+function element() {const classes = new Set(); const value = {children: [], dataset: {}, style: {},
+  classList: {add: (...items) => items.forEach(item => classes.add(item)), contains: item => classes.has(item)},
+  appendChild(child) {this.children.push(child);}, addEventListener() {}, setAttribute() {}};
+  nodes.push(value); return value;}
+const sandbox = {console, currentConversationId: 1, processedMessageIds: new Set(),
+  document: {createElement: element}, convertToLocalTime: value => ({originalUtc: value}),
+  createAvatar: element, normalizeMessageChannelProvenance: () => null, createMessageChannelBadge: () => null,
+  getVoiceInterruptionPresentation: () => null, applyCollapsibleUserMsg() {}, applyCollapsibleCodeBlocks() {},
+  accessibleCopyControl() {}, isMyBookmarksView: () => false, initializeNewImages() {},
+  renderMarkdownIntoElement: (target, text) => {target.textContent = text;},
+  playOriginalAudio: (url, icon, label) => played.push({url, label}),
+  window: {AurvekI18n: {t: value => value, bindAttribute() {}, bindValue() {}, bindText() {}}}};
+vm.createContext(sandbox);
+vm.runInContext(actual('addMessage') + '\n' + actual('processMessage'), sandbox);
+for (const embedded of [false, true]) {
+  sandbox.window.AurvekEmbed = embedded ? {config: {application: true}} : undefined;
+  for (const role of ['user', 'bot']) {
+    const container = element(), ids = new Set(), before = nodes.length;
+    const message = {id: 7, type: role, date: '2026-11-30 01:00:00', message: embedded ? '[]' : '[{"type":"audio_file"}]',
+      original_audio_is_capture: true, original_audio_label: 'Live ' + role + ' capture 0.000-15.000s.wav',
+      original_audio_url: embedded ? '/api/conversations/1/voice/audio?attachment_ref=private' : '/api/attachments/private'};
+    sandbox.processMessage(message, container, false, ids);
+    sandbox.processMessage(message, container, false, ids);
+    assert.equal(container.children.length, 1);
+    const icons = nodes.slice(before).filter(node => node.dataset.audioSource === 'original');
+    assert.equal(icons.length, 1); icons[0].onclick();
+    assert.deepEqual(played.at(-1), {url: message.original_audio_url, label: message.original_audio_label});
+    assert.ok(nodes.slice(before).some(node => node.textContent === message.original_audio_label));
+  }
+}
+"""
+    script = Path(__file__).resolve().parents[1] / "data/static/js/chat/chat.js"
+    result = subprocess.run([node, "-e", harness, str(script)], capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr

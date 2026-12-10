@@ -173,6 +173,10 @@ async def wallet_db(tmp_path, monkeypatch):
     conn.commit()
     conn.close()
 
+    with sqlite3.connect(db_path) as setup:
+        from tests.financial_fixtures import fund_existing_wallets
+        fund_existing_wallets(setup)
+
     @asynccontextmanager
     async def get_connection(readonly=False):
         mode = "ro" if readonly else "rw"

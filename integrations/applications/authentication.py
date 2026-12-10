@@ -56,6 +56,7 @@ async def issue_account_session(store, app_id, external_user_id):
     from .accounts import ApplicationAccountService
     accounts = ApplicationAccountService(store)
     credential = secrets.token_urlsafe(48)
+    session_id = secrets.token_urlsafe(24)
     async with store.transaction() as connection:
         app, _ = await store._app(connection, app_id)
         binding = await accounts._binding(connection, app_id, external_user_id)
@@ -65,9 +66,9 @@ async def issue_account_session(store, app_id, external_user_id):
             (session_id,credential_hash,app_id,app_version,subject,user_id,session_version,
              membership_version,source_session_hash,csrf_token,expires_at,revoked_at,created_at,source_auth_time)
             VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL,?,0)""",
-            (secrets.token_urlsafe(24), _digest(credential), app_id, app["version"], binding["subject"],
+            (session_id, _digest(credential), app_id, app["version"], binding["subject"],
              binding["user_id"], user["session_version"], member["version"],
              _digest("application-login:" + secrets.token_urlsafe(32)), secrets.token_urlsafe(32),
              expires, store.now()))
     return {"app_id": app_id, "subject": binding["subject"], "expires_at": expires,
-            "delegated_credential": credential}
+            "delegated_session_id": session_id, "delegated_credential": credential}

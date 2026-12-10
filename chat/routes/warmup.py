@@ -88,6 +88,20 @@ async def warmup_conversation_context(
             status_code=403,
         )
 
+    if state.get("is_scratchpad"):
+        mark_warmup_skipped()
+        return JSONResponse(
+            content={
+                "success": True,
+                "status": "skipped",
+                "reason": "scratchpad",
+                "conversation_id": conversation_id,
+                "last_message_id": 0,
+                "context_count": 0,
+                "mode": _warmup_mode_from_model_ids(activity_payload["multi_ai_model_ids"]),
+            }
+        )
+
     multi_ai_model_ids = activity_payload["multi_ai_model_ids"]
     mode = _warmup_mode_from_model_ids(multi_ai_model_ids)
     cache_key = _build_warmup_cache_key_from_state(

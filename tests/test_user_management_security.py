@@ -45,8 +45,9 @@ def _request(path: str = "/edit-user") -> Request:
         {
             "type": "http",
             "method": "POST",
+            "session": {"gptsub_csrf_token": "test-csrf-token-with-at-least-32-chars"},
             "path": path,
-            "headers": [],
+            "headers": [(b"origin", b"https://example.test"), (b"x-gptsub-csrf", b"test-csrf-token-with-at-least-32-chars")],
             "scheme": "https",
             "server": ("example.test", 443),
             "client": ("127.0.0.1", 12345),
@@ -59,8 +60,9 @@ def _ajax_request(path: str = "/api/edit-profile") -> Request:
         {
             "type": "http",
             "method": "POST",
+            "session": {"gptsub_csrf_token": "test-csrf-token-with-at-least-32-chars"},
             "path": path,
-            "headers": [(b"x-requested-with", b"XMLHttpRequest")],
+            "headers": [(b"origin", b"https://example.test"), (b"x-gptsub-csrf", b"test-csrf-token-with-at-least-32-chars"), (b"x-requested-with", b"XMLHttpRequest")],
             "scheme": "https",
             "server": ("example.test", 443),
             "client": ("127.0.0.1", 12345),
@@ -98,6 +100,11 @@ def user_management_db(tmp_path, monkeypatch):
     conn = sqlite3.connect(db_path)
     conn.executescript(
         """
+        CREATE TABLE ADMIN_AUDIT_LOG (
+            admin_id INTEGER, action_type TEXT, target_user_id INTEGER,
+            target_resource_type TEXT, target_resource_id INTEGER, details TEXT,
+            ip_address TEXT, user_agent TEXT
+        );
         CREATE TABLE USERS (
             id INTEGER PRIMARY KEY,
             username TEXT NOT NULL UNIQUE,
@@ -241,6 +248,8 @@ def user_management_db(tmp_path, monkeypatch):
         VALUES (20, 10, 'assigned_by', 'manual')
         """
     )
+    from tests.financial_fixtures import fund_existing_wallets
+    fund_existing_wallets(conn)
     conn.commit()
     conn.close()
 
