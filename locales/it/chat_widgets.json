@@ -38,6 +38,7 @@
   "files.network_error": "Errore di rete durante il caricamento dell'allegato",
   "files.pdf_too_large": "I file PDF devono avere dimensioni inferiori a {size} MB",
   "files.processing": "Elaborazione in corso",
+  "files.remove_attachment": "Rimuovi allegato",
   "files.text_too_large": "I file di testo devono avere dimensioni inferiori a {size} MB",
   "files.timed_out": "Tempo scaduto per il caricamento",
   "files.too_large_title": "File troppo grande",
@@ -290,6 +291,10 @@
     "other": "{count} risultati{suffix}"
   },
   "wellbeing.break_suggestion": "Valuta la possibilità di fare una breve pausa prima di continuare.",
+  "wellbeing.active_duration": "{minutes} min di attività al netto delle pause.",
+  "wellbeing.paused_until": "In pausa fino alle {time}.",
+  "wellbeing.notice_prolonged": "Sono passate diverse ore di attività. Potrebbe essere il momento di fare una pausa più lunga.",
+  "wellbeing.title_prolonged": "Sessione prolungata",
   "wellbeing.continue": "Continua",
   "wellbeing.notice_intense": "Questa sessione sta diventando intensa. Potrebbe essere un buon momento per riposare prima di continuare.",
   "wellbeing.notice_soft": "Stai usando la chat senza interruzioni da un po'. Valuta la possibilità di fare una breve pausa.",

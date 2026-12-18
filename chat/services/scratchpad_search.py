@@ -15,6 +15,11 @@ from typing import Any
 import aiosqlite
 import orjson
 
+from chat.services.annotations import (
+    format_annotation_markers_for_plain_text,
+    format_annotations_for_plain_text,
+    has_annotations_column,
+)
 from chat.services.search import build_fts_query
 
 DEFAULT_LIMIT = 5
@@ -214,7 +219,8 @@ async def _lookup_thread_detail(
 ) -> dict[str, Any]:
     cursor = await conn.execute(
         """
-        SELECT t.id, t.title_preview,
+        SELECT t.id, COALESCE(t.thread_number, t.id) AS display_thread_id,
+               t.title_preview,
                strftime('%Y-%m-%d %H:%M:%S', t.created_at) AS created_at,
                strftime('%Y-%m-%d %H:%M:%S', t.last_activity) AS last_activity,
                t.extracted_at, t.extracted_to_conversation_id, t.extracted_chat_name,
@@ -223,13 +229,19 @@ async def _lookup_thread_detail(
         LEFT JOIN CONVERSATIONS target
           ON target.id = t.extracted_to_conversation_id
          AND target.user_id = t.user_id
-        WHERE t.id = ? AND t.conversation_id = ? AND t.user_id = ?
+        WHERE t.conversation_id = ? AND t.user_id = ?
+          AND COALESCE(t.thread_number, t.id) = ?
+        ORDER BY (t.thread_number IS NULL) ASC, t.id ASC
+        LIMIT 1
         """,
-        (int(thread_id), int(conversation_id), int(user_id)),
+        (int(conversation_id), int(user_id), int(thread_id)),
     )
     row = await cursor.fetchone()
     if row is None:
         return {"ok": False, "mode": "thread", "error": "thread_not_found"}
+
+    real_thread_id = int(row["id"])
+    display_thread_id = int(row["display_thread_id"])
 
     if row["extracted_at"] is not None:
         target_deleted = row["target_id"] is None
@@ -240,32 +252,38 @@ async def _lookup_thread_detail(
             "ok": False,
             "mode": "thread",
             "error": "thread_extracted",
-            "thread_id": int(row["id"]),
+            "thread_id": display_thread_id,
             "title_preview": row["title_preview"],
             "extracted_chat_name": extracted_name,
             "extracted_target_deleted": target_deleted,
         }
 
-    if current_thread_id is not None and int(row["id"]) == int(current_thread_id):
+    if current_thread_id is not None and real_thread_id == int(current_thread_id):
         return {
             "ok": True,
             "mode": "thread",
-            "thread_id": int(row["id"]),
+            "thread_id": display_thread_id,
             "already_in_context": True,
             "note": "This thread is already loaded in your current conversation context.",
             "messages": [],
             "truncated": False,
         }
 
+    annotations_select = (
+        "annotations_json"
+        if await has_annotations_column(conn)
+        else "NULL AS annotations_json"
+    )
     msg_cursor = await conn.execute(
-        """
-        SELECT id, type, message, strftime('%Y-%m-%d %H:%M:%S', date) AS date
+        f"""
+        SELECT id, type, message, strftime('%Y-%m-%d %H:%M:%S', date) AS date,
+               {annotations_select}
         FROM MESSAGES
         WHERE conversation_id = ? AND thread_id = ?
         ORDER BY id ASC
         LIMIT ?
         """,
-        (int(conversation_id), int(thread_id), MAX_THREAD_MESSAGES + 1),
+        (int(conversation_id), real_thread_id, MAX_THREAD_MESSAGES + 1),
     )
     rows = list(await msg_cursor.fetchall())
     truncated = len(rows) > MAX_THREAD_MESSAGES
@@ -273,7 +291,11 @@ async def _lookup_thread_detail(
 
     messages: list[dict[str, Any]] = []
     for msg in rows:
-        plain = extract_plain_text(msg["message"])
+        plain = _format_scratchpad_message_text(
+            msg["message"],
+            msg["type"],
+            msg["annotations_json"],
+        )
         clipped, was_clipped = _clip_text(plain, MAX_MESSAGE_CHARS)
         truncated = truncated or was_clipped
         messages.append(
@@ -287,7 +309,7 @@ async def _lookup_thread_detail(
     payload: dict[str, Any] = {
         "ok": True,
         "mode": "thread",
-        "thread_id": int(row["id"]),
+        "thread_id": display_thread_id,
         "title_preview": row["title_preview"],
         "created_at": row["created_at"],
         "last_activity": row["last_activity"],
@@ -297,33 +319,54 @@ async def _lookup_thread_detail(
     return _enforce_byte_cap(payload, trim_keys=("messages",))
 
 
-def _build_recent_replies_sql(thread_count: int) -> str:
+def _format_scratchpad_message_text(
+    raw_message: str | None,
+    msg_type: str | None,
+    raw_annotations: str | None = None,
+) -> str:
+    plain = extract_plain_text(raw_message)
+    if msg_type == "user" and raw_annotations:
+        ann_text = _clean_plain_text(format_annotations_for_plain_text(raw_annotations))
+        if ann_text:
+            plain = f"{ann_text}\n\n{plain}" if plain else ann_text
+    elif msg_type != "user":
+        plain = format_annotation_markers_for_plain_text(plain)
+    return plain
+
+
+def _build_recent_replies_sql(thread_count: int, *, include_annotations: bool = True) -> str:
     values_sql = ",".join("(?)" for _ in range(thread_count))
+    ann_expr = "m.annotations_json" if include_annotations else "NULL AS annotations_json"
     return f"""
-        WITH tids(tid) AS (VALUES {values_sql})
-        SELECT tids.tid AS thread_id,
-               COALESCE(
-                   (
-                       SELECT mb.message
-                       FROM MESSAGES mb
-                       WHERE mb.thread_id IS NOT NULL
-                         AND mb.thread_id = tids.tid
-                         AND +mb.conversation_id = ?
-                         AND mb.type = 'bot'
-                       ORDER BY mb.id DESC
-                       LIMIT 1
-                   ),
-                   (
-                       SELECT ma.message
-                       FROM MESSAGES ma
-                       WHERE ma.thread_id IS NOT NULL
-                         AND ma.thread_id = tids.tid
-                         AND +ma.conversation_id = ?
-                       ORDER BY ma.id DESC
-                       LIMIT 1
-                   )
-               ) AS message
-        FROM tids
+        WITH tids(tid) AS (VALUES {values_sql}),
+        chosen AS (
+            SELECT tids.tid AS thread_id,
+                   COALESCE(
+                       (
+                           SELECT mb.id
+                           FROM MESSAGES mb
+                           WHERE mb.thread_id IS NOT NULL
+                             AND mb.thread_id = tids.tid
+                             AND +mb.conversation_id = ?
+                             AND mb.type = 'bot'
+                           ORDER BY mb.id DESC
+                           LIMIT 1
+                       ),
+                       (
+                           SELECT ma.id
+                           FROM MESSAGES ma
+                           WHERE ma.thread_id IS NOT NULL
+                             AND ma.thread_id = tids.tid
+                             AND +ma.conversation_id = ?
+                           ORDER BY ma.id DESC
+                           LIMIT 1
+                       )
+                   ) AS message_id
+            FROM tids
+        )
+        SELECT chosen.thread_id, m.type, m.message, {ann_expr}
+        FROM chosen
+        LEFT JOIN MESSAGES m ON m.id = chosen.message_id
     """
 
 
@@ -344,7 +387,8 @@ async def _lookup_recent_threads(
 
     cursor = await conn.execute(
         f"""
-        SELECT t.id, t.title_preview,
+        SELECT t.id, COALESCE(t.thread_number, t.id) AS display_thread_id,
+               t.title_preview,
                strftime('%Y-%m-%d %H:%M:%S', t.created_at) AS created_at,
                strftime('%Y-%m-%d %H:%M:%S', t.last_activity) AS last_activity,
                t.extracted_at, t.extracted_to_conversation_id, t.extracted_chat_name,
@@ -368,12 +412,17 @@ async def _lookup_recent_threads(
     active_ids = [int(r["id"]) for r in rows if r["extracted_at"] is None]
     latest_replies: dict[int, str] = {}
     if active_ids:
+        include_annotations = await has_annotations_column(conn)
         reply_cursor = await conn.execute(
-            _build_recent_replies_sql(len(active_ids)),
+            _build_recent_replies_sql(len(active_ids), include_annotations=include_annotations),
             (*active_ids, int(conversation_id), int(conversation_id)),
         )
         for reply_row in await reply_cursor.fetchall():
-            plain = extract_plain_text(reply_row["message"])
+            plain = _format_scratchpad_message_text(
+                reply_row["message"],
+                reply_row["type"],
+                reply_row["annotations_json"],
+            )
             preview, _ = _clip_text(plain, MAX_REPLY_PREVIEW_CHARS)
             if preview:
                 latest_replies[int(reply_row["thread_id"])] = preview
@@ -390,7 +439,7 @@ async def _lookup_recent_threads(
             )
         threads.append(
             {
-                "thread_id": tid,
+                "thread_id": int(row["display_thread_id"]),
                 "title_preview": row["title_preview"],
                 "created_at": row["created_at"],
                 "last_activity": row["last_activity"],
@@ -429,7 +478,8 @@ async def _lookup_extracted_title_matches(
 
     cursor = await conn.execute(
         f"""
-        SELECT t.id, t.title_preview, t.extracted_chat_name,
+        SELECT t.id, COALESCE(t.thread_number, t.id) AS display_thread_id,
+               t.title_preview, t.extracted_chat_name,
                target.id AS target_id, target.chat_name AS live_target_name
         FROM SCRATCHPAD_THREADS t
         LEFT JOIN CONVERSATIONS target
@@ -456,7 +506,7 @@ async def _lookup_extracted_title_matches(
         if all(term in haystack for term in terms):
             matches.append(
                 {
-                    "thread_id": int(row["id"]),
+                    "thread_id": int(row["display_thread_id"]),
                     "title_preview": row["title_preview"],
                     "extracted_chat_name": extracted_name,
                     "extracted_target_deleted": target_deleted,
@@ -499,6 +549,11 @@ async def _lookup_search(
         exclude_sql = "AND m.thread_id != :current_thread_id"
         params["current_thread_id"] = int(current_thread_id)
 
+    annotations_select = (
+        "m.annotations_json"
+        if await has_annotations_column(conn)
+        else "NULL AS annotations_json"
+    )
     rows: list[Any] = []
     try:
         cursor = await conn.execute(
@@ -506,8 +561,10 @@ async def _lookup_search(
             SELECT
               m.id AS message_id,
               m.thread_id,
+              COALESCE(t.thread_number, t.id) AS display_thread_id,
               m.type,
               m.message,
+              {annotations_select},
               strftime('%Y-%m-%d %H:%M:%S', m.date) AS date,
               t.title_preview,
               strftime('%Y-%m-%d %H:%M:%S', t.created_at) AS created_at,
@@ -548,7 +605,7 @@ async def _lookup_search(
                 truncated = True
                 continue
             entry = {
-                "thread_id": tid,
+                "thread_id": int(row["display_thread_id"]),
                 "title_preview": row["title_preview"],
                 "created_at": row["created_at"],
                 "last_activity": row["last_activity"],
@@ -561,7 +618,11 @@ async def _lookup_search(
             truncated = True
             continue
 
-        plain = extract_plain_text(row["message"])
+        plain = _format_scratchpad_message_text(
+            row["message"],
+            row["type"],
+            row["annotations_json"],
+        )
         excerpt, was_clipped = _build_excerpt(plain, terms, MAX_SNIPPET_CHARS)
         truncated = truncated or was_clipped
         entry["matches"].append(

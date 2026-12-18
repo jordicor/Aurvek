@@ -1,6 +1,10 @@
 from ai_runtime.dependencies import *
 from ai_runtime.memory.context import _context_messages_for_memory_provider, _resolve_memory_context
 from ai_runtime.context.formatting import flatten_multi_ai_context, parse_stored_message
+from chat.services.annotations import (
+    build_annotations_system_instruction,
+    context_messages_have_annotations,
+)
 from ai_runtime.context.message_provenance import merge_internal_turn_context
 from ai_runtime.context.system import assemble_system_prompt, get_effective_blocks
 from ai_runtime.context.user_language import load_user_language_context
@@ -347,9 +351,16 @@ async def build_full_prompt_context(
             # User-local time and channel state are trusted, ephemeral inputs.
             # Apply them once before pre-watchdog so the evaluator and main
             # model see the exact same scheduling and channel context.
+            annotations_instruction = ""
+            if "[USER_ANNOTATIONS_PROTOCOL]" not in str(internal_turn_context or ""):
+                annotations_instruction = build_annotations_system_instruction(
+                    has_current_annotations=False,
+                    has_history_annotations=context_messages_have_annotations(context_messages),
+                )
             internal_turn_context = merge_internal_turn_context(
                 internal_turn_context,
                 assistant_context["internal_turn_context"],
+                annotations_instruction,
             )
             prompt_base, pre_watchdog_prompt_context = (
                 prepare_pre_watchdog_and_model_prompt(

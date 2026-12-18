@@ -662,22 +662,25 @@
 
     function renderWellbeingStatus(status) {
         const session = status.session || {};
+        const preferred = document.getElementById('wellbeingPreferredSoftMinutes');
+        if (preferred && status.max_preferred_soft_minutes) preferred.max = status.max_preferred_soft_minutes;
         const setEl = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
         setEl('wellbeingActiveMinutes', session.active_minutes !== undefined ? formatNumber(session.active_minutes) : '-');
         setEl('wellbeingUserMessages', session.user_messages_count !== undefined ? formatNumber(session.user_messages_count) : '-');
         setEl('wellbeingRemindersShown', session.reminders_shown !== undefined ? formatNumber(session.reminders_shown) : '-');
         const severity = String(session.current_severity || 'normal').toLowerCase();
-        const severityKeys = new Set(['normal', 'soft', 'strong', 'mandatory']);
-        setEl('wellbeingSeverity', t(`wellbeing.severity.${severityKeys.has(severity) ? severity : 'normal'}`));
+        const severityKeys = new Set(['normal', 'soft', 'intense', 'prolonged', 'strong']);
+        const level = status.reminder?.requires_pause ? 'mandatory' : (severityKeys.has(severity) ? severity : 'normal');
+        setEl('wellbeingSeverity', t(`wellbeing.severity.${level}`));
 
         const statusText = document.getElementById('wellbeingStatusText');
         if (statusText) {
-            if (!session.id) {
-                statusText.textContent = t('wellbeing.no_active_session');
-            } else if (status.active_pause && status.pause_until) {
+            if (status.active_pause && status.pause_until) {
                 statusText.textContent = t('wellbeing.pause_until', {
                     time: new Date(status.pause_until).toLocaleTimeString(window.AurvekI18n.locale)
                 });
+            } else if (!session.id) {
+                statusText.textContent = t('wellbeing.no_active_session');
             } else {
                 statusText.textContent = t('wellbeing.session_started', {
                     date: formatDateTime(session.started_at)

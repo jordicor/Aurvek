@@ -10,7 +10,7 @@ import os
 import re
 import time
 from contextlib import nullcontext
-from typing import Optional
+from typing import Any, Optional
 from uuid import uuid4
 
 import httpx
@@ -359,8 +359,34 @@ async def load_prompt_gransabio_config(conversation_id: int) -> dict:
 # ---------------------------------------------------------------------------
 
 
+def _flatten_content_blocks(raw: Any) -> str:
+    """Flatten a string or structured multimodal block list into plain text for GranSabio."""
+    if isinstance(raw, str):
+        return raw
+    if isinstance(raw, list):
+        parts = []
+        for block in raw:
+            if isinstance(block, dict):
+                btype = block.get("type")
+                if btype == "text" and block.get("text"):
+                    parts.append(str(block["text"]))
+                elif btype in ("image_url", "image"):
+                    parts.append("[Image attachment]")
+                elif btype in ("document_url", "document", "document_bytes", "file"):
+                    parts.append("[PDF attachment]")
+                elif btype == "text_file":
+                    fn = block.get("text_file", {}).get("filename", "file")
+                    parts.append(f"[Text file: {fn}]")
+                else:
+                    parts.append(f"[{btype or 'unknown'} attachment]")
+            elif isinstance(block, str) and block:
+                parts.append(block)
+        return "\n\n".join(parts) if parts else "[Non-text content]"
+    return "[Non-text content]" if raw is not None else ""
+
+
 def build_content_request(
-    user_message: str,
+    user_message: str | list,
     system_prompt: str,
     conversation_history: list,
     merged_config: dict,
@@ -423,11 +449,12 @@ def build_content_request(
         )
 
     # Combine final prompt
-    final_prompt = context_block + "Current user message:\n" + user_message
+    flat_user_message = _flatten_content_blocks(user_message)
+    final_prompt = context_block + "Current user message:\n" + flat_user_message
 
     # Short message guard (GranSabio requires prompt min_length=10)
     if len(final_prompt) < 10:
-        final_prompt = f"The user says: {user_message}. Respond according to your system instructions."
+        final_prompt = f"The user says: {flat_user_message}. Respond according to your system instructions."
 
     # Build request body with GranSabio field names
     request_body = {
@@ -1115,7 +1142,7 @@ async def generate_via_gransabio(
     gran_sabio_fallback = merged.get("gran_sabio_fallback", True)
     max_iters = int(merged.get("max_iterations", 3))
     content_request = build_content_request(
-        user_message or message,
+        message if message else user_message,
         full_prompt,
         context_messages,
         merged,
@@ -1749,25 +1776,42 @@ async def _load_context_messages(conversation_id: int) -> list[dict]:
     from ai_runtime.context.formatting import flatten_multi_ai_context, parse_stored_message
     from common import custom_unescape
 
+    from chat.services.annotations import (
+        deserialize_annotations,
+        has_annotations_column,
+        inject_annotations_into_context_message,
+    )
     context_start = (
         datetime.now(timezone.utc) - timedelta(days=60)
     ).strftime("%Y-%m-%d %H:%M:%S.%f")
     async with get_db_connection(readonly=True) as conn:
+        annotations_select = (
+            "annotations_json"
+            if await has_annotations_column(conn)
+            else "NULL AS annotations_json"
+        )
         cursor = await conn.execute(
-            "SELECT id, message, type FROM MESSAGES WHERE conversation_id = ? AND date >= ? "
+            f"SELECT id, message, type, {annotations_select} FROM MESSAGES WHERE conversation_id = ? AND date >= ? "
             "ORDER BY id ASC, date ASC",
             (conversation_id, context_start),
         )
         raw_context = await cursor.fetchall()
 
-    context_dicts = [
-        {
-            "id": int(msg[0]),
-            "message": parse_stored_message(custom_unescape(msg[1])),
-            "type": msg[2],
-        }
-        for msg in raw_context
-    ]
+    context_dicts = []
+    for msg in raw_context:
+        parsed_msg = parse_stored_message(custom_unescape(msg[1]))
+        row_anns = msg[3] if msg[2] == "user" else None
+        has_row_anns = bool(deserialize_annotations(row_anns))
+        if has_row_anns:
+            parsed_msg = inject_annotations_into_context_message(parsed_msg, row_anns)
+        context_dicts.append(
+            {
+                "id": int(msg[0]),
+                "message": parsed_msg,
+                "type": msg[2],
+                "has_annotations": has_row_anns,
+            }
+        )
     return flatten_multi_ai_context(context_dicts)
 
 

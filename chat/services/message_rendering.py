@@ -337,7 +337,10 @@ async def process_message(
         if message_json is None:
             return message
 
-    if isinstance(message_json, list):
+    if isinstance(message_json, list) and message_json and all(
+        isinstance(entry, dict) and isinstance(entry.get("type"), str)
+        for entry in message_json
+    ):
         principal = getattr(current_user, "embed_principal", None)
         application = application or getattr(principal, "application", None)
         if application is not None:

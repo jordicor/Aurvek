@@ -16,9 +16,9 @@ keywords:
 required_role: public
 tool_visible: true
 approval_status: approved
-last_reviewed: 2026-09-03
+last_reviewed: 2026-12-16
 locale: it
-base_source_hash: 0d5dc5482656504ce2fc96fe8ba2f6958be4af5f8c47f3a0af5b37399327cc87
+base_source_hash: 2c409c453e1ca47fe9f8452c0ec9c3cc0559d1ebeab91e8bf55002c04421cfaf
 ---
 
 ## Risposta breve
@@ -32,7 +32,7 @@ Aurvek è una piattaforma di chat IA per browser desktop e mobile.
 3. Carica immagini, PDF, testo o codice supportati; genera immagini e video Google VEO di 8 secondi con audio.
 4. Ascolta con TTS, invia voce trascritta, usa **Voce IA** dal vivo o **Chiamami** al telefono.
 5. Cerca sul web con motore nativo o Perplexity; esporta in PDF o MP3.
-6. Organizza con cartelle, segnalibri e ricerca; dirama una chat o confronta 2-4 modelli con Multi-IA.
+6. Aggiungi annotazioni inline ai messaggi (**Aggiungi alla chat**), organizza con cartelle, segnalibri e ricerca; dirama una chat o confronta 2-4 modelli con Multi-IA.
 7. Scegli fra 13 temi e usa le tue chiavi API (BYOK) se consentito.
 
 ## Note
@@ -47,5 +47,6 @@ Aurvek è una piattaforma di chat IA per browser desktop e mobile.
 - limitations_free_models
 - plus_menu_overview
 - phone_calls_usage
+- chat_annotations
 - chat_export_pdf
 - chat_export_mp3

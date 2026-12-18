@@ -134,7 +134,26 @@ def _dalle_size_for_ratio(ratio: str) -> str:
     return '1024x1024'
 
 
-def _image_billing_service_name(prompt: str) -> str:
+def _validate_image_resolution(
+    resolution: str,
+    *,
+    engine: str = None,
+    model: str = None,
+) -> str:
+    if not isinstance(resolution, str):
+        raise ValueError("Image resolution must be 1K, 2K, 4K or 8K")
+    resolution = resolution.strip().upper()
+    if resolution not in ('1K', '2K', '4K', '8K'):
+        raise ValueError("Image resolution must be 1K, 2K, 4K or 8K")
+    if resolution != '1K' and not (
+        (engine or IMAGE_GENERATION_ENGINE).lower() in ('nano-banana', 'gemini')
+        and (model or GEMINI_IMAGE_MODEL) == 'gemini-nano-banana-3'
+    ):
+        raise ValueError("The configured image model only supports the default resolution")
+    return resolution
+
+
+def _image_billing_service_name(prompt: str, resolution: str = '1K') -> str:
     """Resolve the configured service that matches the provider call."""
     selected_engine = IMAGE_GENERATION_ENGINE
     if selected_engine == 'dall-e':
@@ -145,6 +164,8 @@ def _image_billing_service_name(prompt: str) -> str:
     if selected_engine in ('nano-banana', 'gemini'):
         if GEMINI_IMAGE_MODEL == 'gemini-2.5-flash-image':
             return 'IMAGE-GEMINI-2.5-FLASH'
+        if GEMINI_IMAGE_MODEL == 'gemini-nano-banana-3':
+            return f'IMAGE-GEMINI-NANO-BANANA-3-{resolution}'
         model_component = re.sub(
             r'[^A-Z0-9]+',
             '-',
@@ -301,7 +322,8 @@ async def generate_image_gemini(
     prompt: str,
     ratio: str = "1:1",
     reference_images: list = None,
-    model: str = None
+    model: str = None,
+    resolution: str = '1K',
 ) -> tuple:
     """
     Generate image using Google Gemini.
@@ -316,6 +338,7 @@ async def generate_image_gemini(
         tuple: (image_bytes, prompt, ratio)
     """
     selected_model = model or GEMINI_IMAGE_MODEL
+    resolution = _validate_image_resolution(resolution, engine='gemini', model=selected_model)
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{selected_model}:generateContent"
 
     headers = {
@@ -367,6 +390,12 @@ Preserve the identity and appearance of any people shown in the references."""
             "responseModalities": ["IMAGE", "TEXT"]
         }
     }
+    if selected_model == 'gemini-nano-banana-3':
+        # Keep the requested output size aligned with the reserved service.
+        payload["generationConfig"]["imageConfig"] = {
+            "imageSize": resolution,
+            "aspectRatio": ratio,
+        }
 
     async with aiohttp.ClientSession() as session:
         try:
@@ -389,7 +418,7 @@ Preserve the identity and appearance of any people shown in the references."""
                     image_part = None
 
                     for part in parts:
-                        if 'inlineData' in part:
+                        if 'inlineData' in part and not part.get('thought'):
                             image_part = part['inlineData']
                             break
 
@@ -703,7 +732,8 @@ async def generate_image(
     prompt: str,
     reference_images: list = None,
     engine: str = None,
-    model: str = None
+    model: str = None,
+    resolution: str = '1K',
 ) -> tuple:
     """
     Generate an image using the configured or specified engine.
@@ -718,6 +748,7 @@ async def generate_image(
         tuple: (image_bytes, revised_prompt, ratio)
     """
     selected_engine = (engine or IMAGE_GENERATION_ENGINE).lower()
+    resolution = _validate_image_resolution(resolution, engine=selected_engine, model=model)
     print(f"Generating image using {selected_engine}")
 
     # Extract ratio from prompt
@@ -736,7 +767,7 @@ async def generate_image(
         return await generate_image_ideogram(prompt, ratio)
 
     elif selected_engine in ('nano-banana', 'gemini'):
-        return await generate_image_gemini(prompt, ratio, reference_images, model)
+        return await generate_image_gemini(prompt, ratio, reference_images, model, resolution)
 
     elif selected_engine == 'poe':
         return await generate_image_poe(prompt, ratio, reference_images, model)
@@ -796,6 +827,7 @@ async def generate_image_task(
     is_whatsapp: bool,
     request_url: str,
     reservation_id: str,
+    resolution: str = '1K',
 ):
     billing_context = {
         "reservation_id": reservation_id,
@@ -814,7 +846,7 @@ async def generate_image_task(
             user_id=user_id,
         ):
             return
-        image_bytes, revised_prompt, ratio = await generate_image(prompt)
+        image_bytes, revised_prompt, ratio = await generate_image(prompt, resolution=resolution)
         # Compatibility fallback for direct/mocked generators that return the
         # final bytes without calling one of the provider-specific adapters.
         if not billing_context["provider_completed"]:
@@ -889,7 +921,7 @@ async def generate_image_task(
         _active_image_billing.reset(billing_token)
 
 @dramatiq.actor(max_age=None, max_retries=0, time_limit=600_000)
-def generate_image_task_actor(
+async def generate_image_task_actor(
     channel_name: str,
     prompt: str,
     conversation_id: int,
@@ -897,17 +929,18 @@ def generate_image_task_actor(
     is_whatsapp: bool,
     request_url: str,
     reservation_id: str,
+    resolution: str = '1K',
 ):
-    asyncio.run(
-        generate_image_task(
-            channel_name,
-            prompt,
-            conversation_id,
-            user_id,
-            is_whatsapp,
-            request_url,
-            reservation_id,
-        )
+    # Redis connections must stay on Dramatiq's persistent AsyncIO loop.
+    await generate_image_task(
+        channel_name,
+        prompt,
+        conversation_id,
+        user_id,
+        is_whatsapp,
+        request_url,
+        reservation_id,
+        resolution,
     )
 
 async def handle_generate_image(function_arguments, messages, model, temperature, max_tokens, content, conversation_id, current_user, request, input_tokens, output_tokens, total_tokens, message_id, user_id, client, prompt, user_message=None):
@@ -923,6 +956,7 @@ async def handle_generate_image(function_arguments, messages, model, temperature
             yield f"data: {orjson.dumps({'content': 'Image generation is not enabled for this account.', 'save_to_db': True, 'yield': True, 'is_error': True}).decode()}\n\n"
             return
         image_prompt = function_arguments['prompt']
+        resolution = _validate_image_resolution(function_arguments.get('resolution', '1K'))
         channel_name = (
             f"generate_image_response_{conversation_id}_{user_id}_"
             f"{secrets.token_urlsafe(12)}"
@@ -943,7 +977,7 @@ async def handle_generate_image(function_arguments, messages, model, temperature
             return
 
         try:
-            image_service_name = _image_billing_service_name(image_prompt)
+            image_service_name = _image_billing_service_name(image_prompt, resolution)
             image_cost, image_service_id = Cost.get_media_generation_service(
                 image_service_name
             )
@@ -972,6 +1006,7 @@ async def handle_generate_image(function_arguments, messages, model, temperature
                 is_whatsapp,
                 request_url,
                 reservation_id,
+                resolution,
             )
             reservation_transferred = True
 
@@ -1011,21 +1046,58 @@ async def handle_generate_image(function_arguments, messages, model, temperature
                     "Could not refund image reservation before task handoff"
                 )
 
-# Tool definition for the semantic router
+# Native tool definition: the chat model prepares the visual prompt in context.
 register_tool({
     "type": "function",
     "function": {
         "name": "generateImage",
-        "description": f"Generate an image using {IMAGE_GENERATION_ENGINE.upper().replace('NANO-BANANA', 'NANO-BANANA (Google Gemini 2.5 Flash Image)')} based on the provided prompt. You can specify the aspect ratio (e.g., 16:9, 4:3, 1:1) in the prompt.",
+        "description": (
+            "Generate an image when the user requests one. "
+            "RESOLUTION: Always pass resolution='1K' by default. Only use '2K', "
+            "'4K' or '8K' if the user requested that size for this image, possibly "
+            "earlier in the conversation. 'Good quality', 'sharp' and 'detailed' "
+            "are visual instructions, not requests to increase the paid resolution. "
+            "PROMPT: Prepare a detailed, "
+            "self-contained visual prompt using the request and relevant conversation "
+            "context. Preserve established subjects, appearance, setting, era, style, "
+            "mood, composition, colors, lighting and exact text when specified. "
+            "Fill unspecified visual details coherently without overriding the user's "
+            "constraints or inventing facts about real people. Include only relevant "
+            "visual context, not the whole conversation. If the user explicitly asks "
+            "to use an exact prompt, preserve it. Include a requested aspect ratio "
+            "such as 16:9, 4:3 or 1:1 in the prompt. "
+            "Image model: "
+            f"{GEMINI_IMAGE_MODEL if IMAGE_GENERATION_ENGINE in ('nano-banana', 'gemini') else IMAGE_GENERATION_ENGINE.upper()}."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
                 "prompt": {
                     "type": "string",
-                    "description": "The prompt to generate the image, optionally including the desired aspect ratio"
-                }
+                    "description": (
+                        "The complete visual prompt you compose from the user's request "
+                        "and relevant conversation context, including visual details and "
+                        "constraints. The image model cannot see the conversation."
+                    )
+                },
+                "resolution": {
+                    "type": "string",
+                    "enum": (
+                        ["1K", "2K", "4K", "8K"]
+                        if IMAGE_GENERATION_ENGINE in ('nano-banana', 'gemini')
+                        and GEMINI_IMAGE_MODEL == 'gemini-nano-banana-3'
+                        else ["1K"]
+                    ),
+                    "description": (
+                        "The output resolution requested by the USER, not a creative "
+                        "choice for you to make. Always select 1K when no resolution "
+                        "was specified. Select 2K, 4K or 8K only when the user's "
+                        "instructions request that larger size. Requests for good "
+                        "quality, sharpness or detail alone MUST remain 1K."
+                    )
+                },
             },
-            "required": ["prompt"],
+            "required": ["prompt", "resolution"],
             "additionalProperties": False
         }
     },

@@ -15,6 +15,7 @@ from urllib.parse import unquote, urlsplit
 
 from pydantic import Field
 
+from chat.services.annotations import has_annotations_column, remap_annotations_source_ids
 from integrations.embed.models import EmbedError, InterviewBrief, StrictModel
 from integrations.embed.store import _digest, _json, _one
 from .models import ConversationId, ExternalReference, LocalId, OpenConversationRequest, OperationId
@@ -116,7 +117,9 @@ class ApplicationInterviewCopyService:
                                  (source["id"], source["user_id"]))
         # Only existing source-owned conversation files enter the copy. The
         # snapshot's message references and generated ledger define relevance.
-        content = "\n".join(str(row["message"]) for row in messages).replace("\\/", "/")
+        content = "\n".join(
+            f"{row['message']}\n{row.get('annotations_json') or ''}" for row in messages
+        ).replace("\\/", "/")
         files = []
         for path in sorted(directory.rglob("*")) if directory.exists() else []:
             if path.is_symlink() or not path.resolve().is_relative_to(directory.resolve()):
@@ -232,17 +235,46 @@ class ApplicationInterviewCopyService:
                 await file_storage.ensure_file_storage_schema(connection)
                 last_blob_id = (await _one(connection, "SELECT COALESCE(MAX(id),0) AS id FROM FILE_BLOBS"))["id"]
                 missing_refs = {row["attachment_ref"] for row in manifest["missing_files"] if "attachment_ref" in row}
+                annotations_col_available = await has_annotations_column(connection)
+                old_to_new_id_map: dict[int, int] = {}
                 mappings = []
                 for row in messages:
                     content = row["message"]
                     for ref in missing_refs:
                         content = file_storage.remove_attachment_ref_from_message(content, ref)
                     content = content.replace(prefix, new_prefix).replace(prefix.replace("/", "\\/"), new_prefix.replace("/", "\\/"))
-                    cursor = await connection.execute("""INSERT INTO MESSAGES
-                        (conversation_id,user_id,message,type,date,llm_id,citations_json)
-                        VALUES (?,?,?,?,?,?,?) RETURNING id""", (conversation_id, account["user_id"], content,
-                        row["type"], row["date"], row.get("llm_id"), row.get("citations_json")))
+                    remapped_annotations = (
+                        remap_annotations_source_ids(row.get("annotations_json"), old_to_new_id_map)
+                        if row.get("annotations_json")
+                        else None
+                    )
+                    if remapped_annotations:
+                        ann_items = json.loads(remapped_annotations)
+                        escaped_old = prefix.replace("/", "\\/")
+                        escaped_new = new_prefix.replace("/", "\\/")
+                        for ann in ann_items:
+                            if not isinstance(ann, dict):
+                                continue
+                            for field in ("selected_text", "comment"):
+                                if isinstance(ann.get(field), str):
+                                    ann[field] = (
+                                        ann[field]
+                                        .replace(prefix, new_prefix)
+                                        .replace(escaped_old, escaped_new)
+                                    )
+                        remapped_annotations = _json(ann_items)
+                    if annotations_col_available:
+                        cursor = await connection.execute("""INSERT INTO MESSAGES
+                            (conversation_id,user_id,message,type,date,llm_id,citations_json,annotations_json)
+                            VALUES (?,?,?,?,?,?,?,?) RETURNING id""", (conversation_id, account["user_id"], content,
+                            row["type"], row["date"], row.get("llm_id"), row.get("citations_json"), remapped_annotations))
+                    else:
+                        cursor = await connection.execute("""INSERT INTO MESSAGES
+                            (conversation_id,user_id,message,type,date,llm_id,citations_json)
+                            VALUES (?,?,?,?,?,?,?) RETURNING id""", (conversation_id, account["user_id"], content,
+                            row["type"], row["date"], row.get("llm_id"), row.get("citations_json")))
                     new_id = (await cursor.fetchone())[0]
+                    old_to_new_id_map[int(row["id"])] = int(new_id)
                     content = await file_storage.clone_attachments_for_branch(connection, old_message_id=row["id"],
                         new_message_id=new_id, new_conversation_id=conversation_id, user_id=account["user_id"],
                         source_user_id=source["user_id"], message_json=content)
@@ -294,7 +326,46 @@ class ApplicationInterviewCopyService:
                             return media_urls[key + "?" + parsed.query]
                     return re.sub(r'(!\[[^\]]*\]\()([^)]*)(\))',
                         lambda match: match[1] + rewrite_media(match[2]) + match[3], value)
-                for row in await _rows(connection, "SELECT id,message,citations_json FROM MESSAGES WHERE conversation_id=?", (conversation_id,)):
+                destination_media_urls = set(media_urls.values())
+                scoped_media_pattern = re.compile(
+                    r'(?:'
+                    + "|".join(
+                        (
+                            rf'(?:https?://[^\s"\'<>)\]]+)?/users/{re.escape(new_prefix)}/[^\s"\'<>)\]]*',
+                            rf'(?:https?://[^\s"\'<>)\]]+)?/users/{re.escape(prefix)}/[^\s"\'<>)\]]*',
+                            rf'(?:https?://[^\s"\'<>)\]]+)?/sk/{re.escape(new_prefix)}/[^\s"\'<>)\]]*',
+                            rf'(?:https?://[^\s"\'<>)\]]+)?/sk/{re.escape(prefix)}/[^\s"\'<>)\]]*',
+                            rf'(?<![A-Za-z0-9._~:/?#\[\]@!$&\'()*+,;=-])/api/conversations/{int(source["id"])}/media/[^\s"\'<>)\]]*',
+                        )
+                    )
+                    + r')'
+                )
+
+                def _rewrite_annotation_text(text):
+                    if not isinstance(text, str) or not text:
+                        return text
+
+                    def _replace_url_token(match):
+                        raw_token = match.group(0)
+                        token = raw_token.rstrip(",.;:!?")
+                        trailing = raw_token[len(token):]
+                        parsed = urlsplit(token)
+                        key = unquote(parsed.path)
+                        key_with_query = f"{key}?{parsed.query}" if parsed.query else key
+                        if key_with_query in destination_media_urls:
+                            return token + trailing
+                        if key_with_query in media_urls:
+                            return media_urls[key_with_query] + trailing
+                        if key in media_urls:
+                            return media_urls[key] + trailing
+                        if parsed.query:
+                            return token.split("?", 1)[0] + trailing
+                        return raw_token
+
+                    return scoped_media_pattern.sub(_replace_url_token, text)
+
+                rewrite_cols = "id,message,citations_json,annotations_json" if annotations_col_available else "id,message,citations_json"
+                for row in await _rows(connection, f"SELECT {rewrite_cols} FROM MESSAGES WHERE conversation_id=?", (conversation_id,)):
                     fields = []
                     for key in ("message", "citations_json"):
                         value = row[key]
@@ -327,7 +398,26 @@ class ApplicationInterviewCopyService:
                             except json.JSONDecodeError:
                                 value = rewrite_media(value)
                         fields.append(value)
-                    await connection.execute("UPDATE MESSAGES SET message=?,citations_json=? WHERE id=?", (*fields, row["id"]))
+                    if annotations_col_available:
+                        ann_value = row.get("annotations_json")
+                        if ann_value is not None:
+                            try:
+                                ann_payload = json.loads(ann_value)
+                                if isinstance(ann_payload, list):
+                                    for ann in ann_payload:
+                                        if isinstance(ann, dict):
+                                            for field in ("selected_text", "comment"):
+                                                if isinstance(ann.get(field), str):
+                                                    ann[field] = _rewrite_annotation_text(ann[field])
+                                    ann_value = _json(ann_payload)
+                            except json.JSONDecodeError:
+                                ann_value = _rewrite_annotation_text(ann_value)
+                        await connection.execute(
+                            "UPDATE MESSAGES SET message=?,citations_json=?,annotations_json=? WHERE id=?",
+                            (*fields, ann_value, row["id"]),
+                        )
+                    else:
+                        await connection.execute("UPDATE MESSAGES SET message=?,citations_json=? WHERE id=?", (*fields, row["id"]))
                 brief = _json(request.brief.model_dump())
                 await connection.execute("INSERT INTO EMBED_INTERVIEWS VALUES (?,?,?,?,?,?,?,?,'active',?,?)",
                     (request.app_id, account["subject"], request.external_project_id, account["user_id"], conversation_id,

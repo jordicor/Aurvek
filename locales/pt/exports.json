@@ -9,5 +9,8 @@
   "model_number": "Modelo {number}",
   "pdf_attached": "[PDF anexado: {filename} ({pages} páginas)]",
   "file_content": "[Conteúdo do ficheiro carregado: {filename} ({lines} linhas)]",
-  "file_unavailable": "[Ficheiro anexado: {filename} -- conteúdo indisponível]"
+  "file_unavailable": "[Ficheiro anexado: {filename} -- conteúdo indisponível]",
+  "annotation_label": "Anotação",
+  "annotation_selected_text": "Texto selecionado",
+  "annotation_user_comment": "Comentário do utilizador"
 }

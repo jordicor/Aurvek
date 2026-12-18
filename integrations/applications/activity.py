@@ -25,10 +25,63 @@ class ActiveOperation:
     sealed: bool = False
     pending_handoff: object | None = None
     completion: object | None = None
+    background: bool = False
 
 
 _active: dict[int, ActiveOperation] = {}
 _boundaries: dict[int, object] = {}
+
+
+@dataclass
+class AdmissionQueue:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    changed: asyncio.Event = field(default_factory=asyncio.Event)
+    participants: int = 0
+    foreground: int = 0
+
+
+_admission_queues: dict[int, AdmissionQueue] = {}
+
+
+def notify_activity_changed(conversation_id: int):
+    queue = _admission_queues.get(int(conversation_id))
+    if queue is not None:
+        queue.changed.set()
+
+
+@asynccontextmanager
+async def priority_admission(conversation_id: int):
+    """Wait for background activity without changing native concurrent-user rules."""
+    from .background_context import current_background
+    from integrations.embed.activity import _active as embed_active
+    cid = int(conversation_id)
+    background = current_background() is not None
+    queue = _admission_queues.setdefault(cid, AdmissionQueue())
+    queue.participants += 1
+    queue.foreground += not background
+    acquired = False
+    try:
+        while True:
+            await queue.lock.acquire()
+            acquired = True
+            queue.changed.clear()
+            active = _active.get(cid)
+            blocked = ((active is not None or cid in embed_active or cid in _boundaries or queue.foreground > 0)
+                       if background else active is not None and active.background)
+            if not blocked:
+                break
+            queue.lock.release()
+            acquired = False
+            await queue.changed.wait()
+        yield
+    finally:
+        if acquired:
+            queue.lock.release()
+        queue.foreground -= not background
+        queue.participants -= 1
+        queue.changed.set()
+        if queue.participants == 0:
+            _admission_queues.pop(cid, None)
 
 
 def get_active_operation(conversation_id: int) -> ActiveOperation | None:
@@ -55,6 +108,8 @@ def begin_application_admission(scope: ApplicationContext) -> ActiveOperation:
     """Reserve the conversation before awaited funding admission."""
     check_application_admission(scope.conversation_id)
     active = ActiveOperation(scope, secrets.token_urlsafe(24))
+    from .background_context import current_background
+    active.background = current_background() is not None
     _active[int(scope.conversation_id)] = active
     return active
 
@@ -90,6 +145,7 @@ def end_application_operation(active: ActiveOperation | None) -> None:
         if _active.get(int(active.scope.conversation_id)) is active:
             del _active[int(active.scope.conversation_id)]
         active.done.set()
+        notify_activity_changed(active.scope.conversation_id)
 
 
 def mark_application_stop(conversation_id: int, user_id: int) -> ActiveOperation | None:
@@ -163,6 +219,7 @@ class HandoffBoundary:
         for conversation_id in self.conversation_ids:
             if _boundaries.get(conversation_id) is self:
                 del _boundaries[conversation_id]
+                notify_activity_changed(conversation_id)
         self.conversation_ids.clear()
 
 

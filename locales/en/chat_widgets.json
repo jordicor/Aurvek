@@ -38,6 +38,7 @@
   "files.network_error": "Network error while uploading attachment",
   "files.pdf_too_large": "PDF files must be under {size} MB",
   "files.processing": "Processing",
+  "files.remove_attachment": "Remove attachment",
   "files.text_too_large": "Text files must be under {size} MB",
   "files.timed_out": "Upload timed out",
   "files.too_large_title": "File too large",
@@ -290,6 +291,10 @@
     "other": "{count} results{suffix}"
   },
   "wellbeing.break_suggestion": "Consider taking a short break before continuing.",
+  "wellbeing.active_duration": "{minutes} min of activity after accounting for breaks.",
+  "wellbeing.paused_until": "Paused until {time}.",
+  "wellbeing.notice_prolonged": "You have been active for several hours. Consider taking a longer break.",
+  "wellbeing.title_prolonged": "Long session",
   "wellbeing.continue": "Continue",
   "wellbeing.notice_intense": "This session is getting intense. It may be a good moment to rest before continuing.",
   "wellbeing.notice_soft": "You have been using the chat continuously for a while. Consider taking a short break.",

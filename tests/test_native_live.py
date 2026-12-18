@@ -220,6 +220,7 @@ async def test_native_browser_checks_origin_and_session_csrf_before_dispatch(mon
     monkeypatch.setattr(common, "READONLY_MODE", False)
     monkeypatch.setattr(request_security, "PRIMARY_APP_DOMAIN", "aurvek.example")
     monkeypatch.setattr(auth, "get_current_user_from_websocket", AsyncMock(return_value=SimpleNamespace(id=5, is_enabled=True)))
+    monkeypatch.setattr("wellbeing_service.get_active_pause", AsyncMock(return_value=None))
     serve = AsyncMock()
     monkeypatch.setattr(routes, "_serve", serve)
     receive = AsyncMock(side_effect=[{"type": "websocket.connect"}, {"type": "websocket.receive",

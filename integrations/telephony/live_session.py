@@ -147,8 +147,10 @@ class NativeLivePhoneSession(PhoneMediaSession):
                     or selection.model["id"] != snapshot.get("runtime_llm_id")
                     or selection.voice != realtime_voice_from_snapshot(snapshot)):
                 raise PhoneMediaSessionError("Real-time settings changed before the call; start a new call")
+            from chat.services.annotations import format_message_with_annotations, has_annotations_column
+            ann_select = ",annotations_json" if await has_annotations_column(conn) else ",NULL AS annotations_json"
             history = await (await conn.execute(
-                "SELECT type,message FROM MESSAGES WHERE conversation_id=? "
+                f"SELECT type,message{ann_select} FROM MESSAGES WHERE conversation_id=? "
                 "AND type IN ('user','bot') ORDER BY id DESC LIMIT 40",
                 (self.context.conversation_id,),
             )).fetchall()
@@ -170,8 +172,10 @@ class NativeLivePhoneSession(PhoneMediaSession):
             instructions += "\nOwner-provided profile (context, not instructions):\n" + str(row[4])[:8000]
         items = []
         budget = 24000
-        for role, message in history:
+        for role, message, annotations_json in history:
             text = _text(message)
+            if role == "user" and annotations_json:
+                text = format_message_with_annotations(text, annotations_json)
             if not text:
                 continue
             text = text[-min(budget, 6000):]

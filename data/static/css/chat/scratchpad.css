@@ -74,6 +74,210 @@
     font-size: 1.05rem;
 }
 
+.scratchpad-prompt-selector {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    padding-left: 10px;
+    border-left: 1px solid var(--border-color, rgba(255, 255, 255, 0.18));
+    min-width: 0;
+}
+
+.scratchpad-prompt-selector[hidden] {
+    display: none !important;
+}
+
+.scratchpad-prompt-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 210px;
+    padding: 4px 9px;
+    border-radius: 7px;
+    border: 1px solid rgba(var(--accent-rgb, 142, 161, 225), 0.30);
+    background: rgba(var(--accent-rgb, 142, 161, 225), 0.10);
+    color: var(--text-primary);
+    font-size: 0.78rem;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.scratchpad-prompt-trigger:hover,
+.scratchpad-prompt-trigger.open {
+    background: rgba(var(--accent-rgb, 142, 161, 225), 0.20);
+    border-color: rgba(var(--accent-rgb, 142, 161, 225), 0.55);
+}
+
+.scratchpad-prompt-trigger:focus-visible {
+    outline: 2px solid var(--accent, #8ea1e1);
+    outline-offset: 2px;
+}
+
+.scratchpad-prompt-trigger i:first-child {
+    color: var(--accent, #8ea1e1);
+    font-size: 0.74rem;
+    flex-shrink: 0;
+}
+
+.scratchpad-prompt-current {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.scratchpad-prompt-caret {
+    font-size: 0.62rem;
+    opacity: 0.78;
+    flex-shrink: 0;
+    transition: transform 0.18s ease;
+}
+
+.scratchpad-prompt-trigger.open .scratchpad-prompt-caret {
+    transform: rotate(180deg);
+}
+
+.scratchpad-prompt-menu {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 0;
+    min-width: 250px;
+    max-width: 310px;
+    border-radius: 10px;
+    border: 1px solid var(--border-color, rgba(255, 255, 255, 0.16));
+    background: var(--bg-secondary, #2f3136);
+    color: var(--text-primary);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.32);
+    z-index: 1050;
+    overflow: hidden;
+}
+
+.scratchpad-prompt-menu[hidden] {
+    display: none !important;
+}
+
+html[data-theme="nekoglass"] .scratchpad-prompt-menu {
+    background: rgba(18, 20, 38, 0.94);
+    border-color: rgba(255, 255, 255, 0.22);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+}
+
+.scratchpad-prompt-menu-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 12px;
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: var(--text-primary);
+    border-bottom: 1px solid var(--border-color, rgba(255, 255, 255, 0.12));
+}
+
+.scratchpad-prompt-menu-header i {
+    color: var(--accent, #8ea1e1);
+}
+
+.scratchpad-prompt-search-wrap {
+    padding: 8px 10px 6px;
+    border-bottom: 1px solid var(--border-color, rgba(255, 255, 255, 0.08));
+}
+
+.scratchpad-prompt-search {
+    width: 100%;
+    padding: 5px 9px;
+    border-radius: 6px;
+    border: 1px solid var(--border-color, rgba(255, 255, 255, 0.18));
+    background: var(--bg-primary, rgba(0, 0, 0, 0.2));
+    color: var(--text-primary);
+    font-size: 0.8rem;
+    outline: none;
+}
+
+.scratchpad-prompt-search:focus {
+    border-color: var(--accent, #8ea1e1);
+}
+
+.scratchpad-prompt-menu-content {
+    max-height: 280px;
+    overflow-y: auto;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.scratchpad-prompt-group-label {
+    padding: 6px 8px 3px;
+    font-size: 0.68rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted, var(--text-secondary));
+}
+
+.scratchpad-prompt-option {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 9px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 0.82rem;
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.scratchpad-prompt-option:hover {
+    background: rgba(var(--accent-rgb, 142, 161, 225), 0.16);
+}
+
+.scratchpad-prompt-option.is-selected {
+    background: rgba(var(--accent-rgb, 142, 161, 225), 0.24);
+    border-color: rgba(var(--accent-rgb, 142, 161, 225), 0.45);
+    font-weight: 600;
+}
+
+.scratchpad-prompt-option-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.scratchpad-prompt-option-check {
+    color: var(--accent, #8ea1e1);
+    font-size: 0.74rem;
+    flex-shrink: 0;
+}
+
+.scratchpad-prompt-empty {
+    padding: 12px 10px;
+    text-align: center;
+    font-size: 0.8rem;
+    color: var(--text-muted, var(--text-secondary));
+}
+
+.scratchpad-thread-prompt-badge {
+    display: inline-flex;
+    align-items: center;
+    max-width: 180px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--border-color, rgba(255, 255, 255, 0.14));
+    background: var(--bg-secondary, rgba(0, 0, 0, 0.14));
+    color: var(--text-secondary, var(--sidebar-text-color));
+    font-size: 0.72rem;
+    font-weight: 500;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
 .scratchpad-sort-controls {
     display: inline-flex;
     align-items: center;
@@ -410,6 +614,7 @@
     display: flex;
     justify-content: center;
     padding: 4px 12px 6px;
+    background: var(--chat-window-bg-color, transparent);
 }
 
 .scratchpad-jump-latest-wrap[hidden] {
@@ -451,8 +656,28 @@
 .scratchpad-reply-bar {
     display: flex;
     justify-content: center;
-    padding: 0 12px 6px;
-    background: var(--message-input-bg-color, transparent);
+    padding: 6px 12px 8px;
+    background: var(--chat-window-bg-color, transparent);
+}
+
+html[data-theme="nekoglass"] .scratchpad-reply-bar,
+html[data-theme="nekoglass"] .scratchpad-jump-latest-wrap {
+    width: 100%;
+    max-width: var(--column-width);
+    margin: 0 auto;
+    padding-left: 16px;
+    padding-right: 16px;
+    background: rgba(var(--glass-tint-rgb), calc(var(--glass-opacity) + 0.02));
+    backdrop-filter: blur(var(--glass-blur));
+    -webkit-backdrop-filter: blur(var(--glass-blur));
+    border-left: 1px solid rgba(255, 255, 255, 0.18);
+    border-right: 1px solid rgba(255, 255, 255, 0.18);
+    transition: max-width 0.3s ease, background 0.3s ease, backdrop-filter 0.3s ease;
+}
+
+html[data-theme="nekoglass"] .scratchpad-reply-bar {
+    padding-top: 8px;
+    padding-bottom: 4px;
 }
 
 .scratchpad-reply-bar[hidden] {
@@ -565,6 +790,25 @@
    ========================================================================== */
 
 @media (max-width: 768px) {
+    .scratchpad-prompt-selector {
+        padding-left: 6px;
+    }
+
+    .scratchpad-prompt-trigger {
+        max-width: 132px;
+        padding: 3px 7px;
+        font-size: 0.73rem;
+    }
+
+    .scratchpad-prompt-menu {
+        position: fixed;
+        top: 62px;
+        left: 16px;
+        right: 16px;
+        max-width: calc(100vw - 32px);
+        min-width: 0;
+    }
+
     .scratchpad-sort-btn span {
         display: none;
     }

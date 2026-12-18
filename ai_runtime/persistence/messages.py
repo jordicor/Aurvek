@@ -22,10 +22,16 @@ from billing.usage_reservations import (
     application_settlement_kwargs,
     BillingReservationError,
     complete_ai_reservation_settlement,
+    estimate_structured_usage_tokens,
     prepare_ai_reservation_settlement,
     settle_fixed_usage_in_transaction,
 )
 
+from chat.services.annotations import (
+    combine_stored_message_with_annotations,
+    extract_annotation_preview_text,
+    has_annotations_column,
+)
 from chat.services.scratchpad import (
     ScratchpadError,
     build_thread_title_preview,
@@ -43,6 +49,8 @@ class ScratchpadTurnContext:
     conversation_id: int
     is_scratchpad: bool
     requested_thread_id: int | None = None
+    prompt_id: int | None = None
+    has_prompt_override: bool = False
     resolved_thread: dict[str, Any] | None = None
     error_code: str | None = None
 
@@ -62,12 +70,16 @@ def bind_scratchpad_turn(
     conversation_id: int,
     is_scratchpad: bool,
     thread_id: int | None = None,
+    prompt_id: int | None = None,
+    has_prompt_override: bool = False,
 ):
     """Bind scratchpad turn metadata for provider-agnostic message persistence."""
     ctx = ScratchpadTurnContext(
         conversation_id=int(conversation_id),
         is_scratchpad=bool(is_scratchpad),
         requested_thread_id=int(thread_id) if thread_id is not None else None,
+        prompt_id=int(prompt_id) if prompt_id is not None else None,
+        has_prompt_override=bool(has_prompt_override),
     )
     token = _current_scratchpad_turn.set(ctx)
     try:
@@ -77,6 +89,44 @@ def bind_scratchpad_turn(
             _current_scratchpad_turn.reset(token)
         except ValueError:
             _current_scratchpad_turn.set(None)
+
+@dataclass(slots=True)
+class AnnotationsTurnContext:
+    """Turn-scoped user annotations shared across provider adapters."""
+
+    conversation_id: int
+    annotations_json: str | None = None
+
+
+_current_annotations_turn: ContextVar[AnnotationsTurnContext | None] = ContextVar(
+    "current_annotations_turn", default=None
+)
+
+
+def current_annotations_turn() -> AnnotationsTurnContext | None:
+    return _current_annotations_turn.get()
+
+
+@contextmanager
+def bind_annotations_turn(
+    *,
+    conversation_id: int,
+    annotations_json: str | None = None,
+):
+    """Bind turn-scoped user annotations JSON for provider-agnostic persistence."""
+    ctx = AnnotationsTurnContext(
+        conversation_id=int(conversation_id),
+        annotations_json=annotations_json or None,
+    )
+    token = _current_annotations_turn.set(ctx)
+    try:
+        yield ctx
+    finally:
+        try:
+            _current_annotations_turn.reset(token)
+        except ValueError:
+            _current_annotations_turn.set(None)
+
 
 AURVEK_ACTION_BLOCK_RE = re.compile(
     r"(?:\[AURVEK_ACTIONS\].*?\[/AURVEK_ACTIONS\]|```aurvek-actions\s*.*?```)",
@@ -99,7 +149,15 @@ def persistence_error_payload() -> dict:
 def persistence_result_payload(user_message_id, bot_message_id) -> dict:
     """Report durable messages or a successfully billed voice delegation."""
     turn = current_scratchpad_turn()
-    if user_message_id and bot_message_id:
+    bound = current_channel_turn()
+    from integrations.applications.background_context import current_background
+    background = current_background()
+    supervisor_message = (bound is not None and bound.context.input_origin == "web.supervisor"
+                          and bound.context.application is not None and background is not None
+                          and background.matches(bound.context.application))
+    if supervisor_message and background.wait_committed and not bot_message_id:
+        return {"supervision_wait": True}
+    if bot_message_id and (user_message_id or supervisor_message):
         payload: dict[str, Any] = {"message_ids": {"user": user_message_id, "bot": bot_message_id}}
         if turn is not None and turn.resolved_thread is not None:
             payload["thread_id"] = turn.resolved_thread["id"]
@@ -197,6 +255,8 @@ async def _save_content_to_db_immediate(
     channel_confirmed_text: str | None = None,
     channel_played_ms: int | None = None,
     channel_commit_persistence_only: bool | None = None,
+    annotations_json: str | None = None,
+    suppress_annotations: bool = False,
     on_database_commit: Callable[
         [tuple[int | None, int | None]], None | Awaitable[None]
     ] | None = None,
@@ -210,6 +270,22 @@ async def _save_content_to_db_immediate(
         turn_ctx
         if turn_ctx is not None and turn_ctx.conversation_id == int(conversation_id)
         else None
+    )
+    ann_turn_ctx = current_annotations_turn()
+    resolved_user_annotations_json: str | None = None
+    if user_message is not None and not suppress_annotations:
+        if annotations_json:
+            resolved_user_annotations_json = annotations_json
+        elif (
+            ann_turn_ctx is not None
+            and ann_turn_ctx.conversation_id == int(conversation_id)
+            and ann_turn_ctx.annotations_json
+        ):
+            resolved_user_annotations_json = ann_turn_ctx.annotations_json
+    user_content_with_annotations = (
+        combine_stored_message_with_annotations(user_message, resolved_user_annotations_json)
+        if user_message is not None and resolved_user_annotations_json
+        else user_message
     )
     conversation_incognito = False
     try:
@@ -250,21 +326,60 @@ async def _save_content_to_db_immediate(
                             if active_scratchpad_turn is not None
                             else None
                         )
+                        turn_prompt_id = (
+                            active_scratchpad_turn.prompt_id
+                            if active_scratchpad_turn is not None
+                            else (int(prompt_id) if prompt_id is not None else None)
+                        )
+                        turn_prompt_override = bool(
+                            active_scratchpad_turn is not None
+                            and active_scratchpad_turn.has_prompt_override
+                        )
                         if requested_thread_id is None:
-                            title_preview = build_thread_title_preview(user_message)
+                            title_preview = build_thread_title_preview(
+                                user_message,
+                                annotations_json=resolved_user_annotations_json,
+                            )
                             thread_cursor = await conn.execute(
                                 """
                                 INSERT INTO SCRATCHPAD_THREADS
-                                    (conversation_id, user_id, title_preview, created_at, last_activity)
-                                VALUES (?, ?, ?, ?, ?)
-                                RETURNING id, created_at, last_activity, title_preview
+                                    (conversation_id, user_id, title_preview, created_at, last_activity, thread_number, prompt_id)
+                                VALUES (
+                                    ?, ?, ?, ?, ?,
+                                    COALESCE(
+                                        (SELECT MAX(thread_number) FROM SCRATCHPAD_THREADS WHERE conversation_id = ?),
+                                        0
+                                    ) + 1,
+                                    ?
+                                )
+                                RETURNING id, created_at, last_activity, title_preview, thread_number, prompt_id
                                 """,
-                                (conversation_id, user_id, title_preview, current_time, current_time),
+                                (
+                                    conversation_id,
+                                    user_id,
+                                    title_preview,
+                                    current_time,
+                                    current_time,
+                                    conversation_id,
+                                    turn_prompt_id,
+                                ),
                             )
                             thread_row = await thread_cursor.fetchone()
                             resolved_thread_id = int(thread_row[0])
+                            saved_prompt_id = int(thread_row[5]) if thread_row[5] is not None else None
+                            saved_prompt_name = None
+                            if saved_prompt_id is not None:
+                                pname_cur = await conn.execute(
+                                    "SELECT name FROM PROMPTS WHERE id = ?",
+                                    (saved_prompt_id,),
+                                )
+                                pname_row = await pname_cur.fetchone()
+                                saved_prompt_name = pname_row[0] if pname_row else None
                             resolved_thread_info = {
                                 "id": resolved_thread_id,
+                                "thread_number": int(thread_row[4]),
+                                "prompt_id": saved_prompt_id,
+                                "prompt_name": saved_prompt_name,
                                 "created_at": thread_row[1],
                                 "last_activity": thread_row[2],
                                 "title_preview": thread_row[3],
@@ -286,17 +401,43 @@ async def _save_content_to_db_immediate(
                                     pending_attachment_refs, "scratchpad_thread_invalid"
                                 )
                                 return (None, None)
-                            await conn.execute(
-                                """
-                                UPDATE SCRATCHPAD_THREADS
-                                SET last_activity = ?
-                                WHERE id = ? AND conversation_id = ?
-                                """,
-                                (current_time, requested_thread_id, conversation_id),
+                            saved_prompt_id = (
+                                turn_prompt_id
+                                if turn_prompt_override
+                                else existing_thread.get("prompt_id")
                             )
+                            if turn_prompt_override and saved_prompt_id != existing_thread.get("prompt_id"):
+                                await conn.execute(
+                                    """
+                                    UPDATE SCRATCHPAD_THREADS
+                                    SET last_activity = ?, prompt_id = ?
+                                    WHERE id = ? AND conversation_id = ?
+                                    """,
+                                    (current_time, saved_prompt_id, requested_thread_id, conversation_id),
+                                )
+                            else:
+                                await conn.execute(
+                                    """
+                                    UPDATE SCRATCHPAD_THREADS
+                                    SET last_activity = ?
+                                    WHERE id = ? AND conversation_id = ?
+                                    """,
+                                    (current_time, requested_thread_id, conversation_id),
+                                )
+                            saved_prompt_name = None
+                            if saved_prompt_id is not None:
+                                pname_cur = await conn.execute(
+                                    "SELECT name FROM PROMPTS WHERE id = ?",
+                                    (saved_prompt_id,),
+                                )
+                                pname_row = await pname_cur.fetchone()
+                                saved_prompt_name = pname_row[0] if pname_row else None
                             resolved_thread_id = int(existing_thread["id"])
                             resolved_thread_info = {
                                 "id": resolved_thread_id,
+                                "thread_number": int(existing_thread["thread_number"]),
+                                "prompt_id": saved_prompt_id,
+                                "prompt_name": saved_prompt_name,
                                 "created_at": existing_thread["created_at"],
                                 "last_activity": current_time,
                                 "title_preview": existing_thread["title_preview"],
@@ -307,7 +448,16 @@ async def _save_content_to_db_immediate(
                     billable_output_tokens = 0
                     if not persistence_only and not skip_billing:
                         reported_input_tokens = int(input_tokens or 0)
-                        fallback_user_input_tokens = estimate_message_tokens(user_message) if user_message else 0
+                        if not user_content_with_annotations:
+                            fallback_user_input_tokens = 0
+                        elif isinstance(user_content_with_annotations, str):
+                            fallback_user_input_tokens = estimate_message_tokens(
+                                user_content_with_annotations
+                            )
+                        else:
+                            fallback_user_input_tokens = estimate_structured_usage_tokens(
+                                user_content_with_annotations
+                            )
                         try:
                             fallback_estimated_input_tokens = int(input_token_fallback or 0)
                         except (TypeError, ValueError):
@@ -350,7 +500,30 @@ async def _save_content_to_db_immediate(
 
                     user_message_id = None
                     if user_message is not None:
-                        if resolved_thread_id is not None:
+                        annotations_col_available = False
+                        if resolved_user_annotations_json:
+                            annotations_col_available = await has_annotations_column(conn)
+                            if not annotations_col_available:
+                                logger.error(
+                                    "[save_content_to_db] Refusing to persist annotated message for conversation %s without MESSAGES.annotations_json column",
+                                    conversation_id,
+                                )
+                                await conn.rollback()
+                                await discard_pending_attachments(
+                                    pending_attachment_refs, "annotations_schema_unavailable"
+                                )
+                                return (None, None)
+                        if resolved_thread_id is not None and annotations_col_available:
+                            user_insert_query = '''
+                                INSERT INTO messages (conversation_id, user_id, message, type, date, thread_id, annotations_json)
+                                VALUES (?, ?, ?, ?, ?, ?, ?)
+                                RETURNING id
+                            '''
+                            user_insert_params = (
+                                conversation_id, user_id, user_message, 'user', current_time,
+                                resolved_thread_id, resolved_user_annotations_json,
+                            )
+                        elif resolved_thread_id is not None:
                             user_insert_query = '''
                                 INSERT INTO messages (conversation_id, user_id, message, type, date, thread_id)
                                 VALUES (?, ?, ?, ?, ?, ?)
@@ -358,6 +531,16 @@ async def _save_content_to_db_immediate(
                             '''
                             user_insert_params = (
                                 conversation_id, user_id, user_message, 'user', current_time, resolved_thread_id
+                            )
+                        elif annotations_col_available:
+                            user_insert_query = '''
+                                INSERT INTO messages (conversation_id, user_id, message, type, date, annotations_json)
+                                VALUES (?, ?, ?, ?, ?, ?)
+                                RETURNING id
+                            '''
+                            user_insert_params = (
+                                conversation_id, user_id, user_message, 'user', current_time,
+                                resolved_user_annotations_json,
                             )
                         else:
                             user_insert_query = '''
@@ -581,7 +764,7 @@ async def _save_content_to_db_immediate(
                         await _record_memory_turn_best_effort(
                             user_id=user_id,
                             conversation_id=conversation_id,
-                            user_content=user_message,
+                            user_content=user_content_with_annotations,
                             assistant_content=stored_assistant_content,
                             prompt_id=prompt_id,
                             user_message_id=user_message_id,
@@ -591,12 +774,14 @@ async def _save_content_to_db_immediate(
                             skip_memory=conversation_scratchpad,
                         )
 
-                    if message_id is not None:
+                    # Ignore autonomous responses and queued ingestion. A real user
+                    # turn still counts if the assistant was interrupted.
+                    if user_message_id is not None and (message_id is not None or not persistence_only):
                         try:
                             await record_chat_turn(
                                 user_id=user_id,
                                 conversation_id=conversation_id,
-                                user_message=user_message,
+                                user_message=user_content_with_annotations,
                                 assistant_message=stored_assistant_content,
                             )
                         except Exception:
@@ -669,6 +854,8 @@ async def save_content_to_db(
     billing_only_accumulated_usage: bool = False,
     fixed_billing_reservation_id: str | None = None,
     persistence_only: bool = False,
+    annotations_json: str | None = None,
+    suppress_annotations: bool = False,
 ):
     """Persist immediately or through the active channel's one-shot gate.
 
@@ -694,6 +881,8 @@ async def save_content_to_db(
         billing_reservation_id=billing_reservation_id,
         billing_only_accumulated_usage=billing_only_accumulated_usage,
         fixed_billing_reservation_id=fixed_billing_reservation_id,
+        annotations_json=annotations_json,
+        suppress_annotations=suppress_annotations,
     )
 
     if bound is not None and bound.context.persistence == "delegation":
@@ -715,6 +904,16 @@ async def save_content_to_db(
         )
 
     if bound is None or bound.context.persistence == "immediate":
+        background = None
+        if bound is not None and bound.context.input_origin == "web.supervisor":
+            from integrations.applications.background_context import current_background
+            background = current_background()
+            if background is None or background.conversation_id != conversation_id:
+                raise RuntimeError("Background persistence requires its internal authority")
+            user_message = None
+        def database_committed(_ids):
+            if background is not None and background.wait_receipt is not None:
+                background.wait_committed = True
         result = await _save_content_to_db_immediate(
             content, input_tokens, output_tokens, total_tokens, conversation_id,
             user_id, model, user_message=user_message,
@@ -723,6 +922,7 @@ async def save_content_to_db(
             channel_context=(bound.context if bound is not None else None),
             channel_confirmed_text=(str(content or "") if bound is not None else None),
             persistence_only=persistence_only,
+            on_database_commit=database_committed,
             **common_kwargs,
         )
         if (bound is not None and bound.context.on_commit is not None
@@ -826,6 +1026,8 @@ async def save_interrupted_channel_turn(
         [tuple[int | None, int | None]], None | Awaitable[None]
     ] | None = None,
     persistence_only: bool = False,
+    annotations_json: str | None = None,
+    suppress_annotations: bool = False,
 ) -> tuple[int | None, int | None]:
     """Persist a pre-draft interruption without charging generated tokens again."""
     has_audible_assistant = bool(confirmation.text_prefix)
@@ -852,6 +1054,8 @@ async def save_interrupted_channel_turn(
         channel_context=context,
         channel_confirmed_text=confirmation.text_prefix or None,
         channel_played_ms=confirmation.played_ms,
+        annotations_json=annotations_json,
+        suppress_annotations=suppress_annotations,
         on_database_commit=on_database_commit,
     )
     return result
@@ -873,13 +1077,38 @@ async def save_multi_ai_to_db(
     incognito: bool = False,
     billing_reservation_id: str | None = None,
     channel_context: ChannelContext | None = None,
+    annotations_json: str | None = None,
 ) -> tuple:
     """Save Multi-AI response as a single bot message. Bill each model separately.
 
     Returns (user_msg_id, bot_msg_id)
     """
     last_lock_error = None
-    user_input_tokens = estimate_message_tokens(user_message) if user_message else 0
+    ann_turn_ctx = current_annotations_turn()
+    resolved_user_annotations_json = (
+        annotations_json
+        if annotations_json
+        else (
+            ann_turn_ctx.annotations_json
+            if (
+                ann_turn_ctx is not None
+                and ann_turn_ctx.conversation_id == int(conversation_id)
+                and ann_turn_ctx.annotations_json
+            )
+            else None
+        )
+    )
+    user_content_with_annotations = (
+        combine_stored_message_with_annotations(user_message, resolved_user_annotations_json)
+        if user_message is not None and resolved_user_annotations_json
+        else user_message
+    )
+    if not user_content_with_annotations:
+        user_input_tokens = 0
+    elif isinstance(user_content_with_annotations, str):
+        user_input_tokens = estimate_message_tokens(user_content_with_annotations)
+    else:
+        user_input_tokens = estimate_structured_usage_tokens(user_content_with_annotations)
 
     for attempt in range(DB_MAX_RETRIES):
         retry_needed = False
@@ -902,12 +1131,33 @@ async def save_multi_ai_to_db(
                     # INSERT user message (type='user', no llm_id)
                     user_msg_id = None
                     if user_message is not None:
-                        cursor = await conn.execute(
-                            """INSERT INTO messages (conversation_id, user_id, message, type, date)
-                               VALUES (?, ?, ?, ?, ?)
-                               RETURNING id""",
-                            (conversation_id, user_id, user_message, "user", current_time),
-                        )
+                        annotations_col_available = False
+                        if resolved_user_annotations_json:
+                            annotations_col_available = await has_annotations_column(conn)
+                            if not annotations_col_available:
+                                logger.error(
+                                    "[save_multi_ai_to_db] Refusing to persist annotated message for conversation %s without MESSAGES.annotations_json column",
+                                    conversation_id,
+                                )
+                                await conn.rollback()
+                                return (None, None)
+                        if annotations_col_available:
+                            cursor = await conn.execute(
+                                """INSERT INTO messages (conversation_id, user_id, message, type, date, annotations_json)
+                                   VALUES (?, ?, ?, ?, ?, ?)
+                                   RETURNING id""",
+                                (
+                                    conversation_id, user_id, user_message, "user",
+                                    current_time, resolved_user_annotations_json,
+                                ),
+                            )
+                        else:
+                            cursor = await conn.execute(
+                                """INSERT INTO messages (conversation_id, user_id, message, type, date)
+                                   VALUES (?, ?, ?, ?, ?)
+                                   RETURNING id""",
+                                (conversation_id, user_id, user_message, "user", current_time),
+                            )
                         user_row = await cursor.fetchone()
                         user_msg_id = user_row[0] if user_row else None
 
@@ -1029,7 +1279,7 @@ async def save_multi_ai_to_db(
                         await _record_memory_turn_best_effort(
                             user_id=user_id,
                             conversation_id=conversation_id,
-                            user_content=user_message,
+                            user_content=user_content_with_annotations,
                             assistant_content=combined_json,
                             prompt_id=prompt_id,
                             user_message_id=user_msg_id,
@@ -1043,7 +1293,7 @@ async def save_multi_ai_to_db(
                         await record_chat_turn(
                             user_id=user_id,
                             conversation_id=conversation_id,
-                            user_message=user_message,
+                            user_message=user_content_with_annotations,
                             assistant_message=combined_json,
                         )
                     except Exception:

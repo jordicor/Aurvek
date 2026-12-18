@@ -42,9 +42,21 @@ from ai_runtime.context.system import assemble_system_prompt, get_effective_bloc
 from ai_runtime.context.warmup import _build_warmup_cache_key_from_state, _copy_warmup_context_messages
 from ai_runtime.multi_ai.errors import MultiAiBillingError
 from ai_runtime.persistence.messages import (
+    bind_annotations_turn,
     persistence_error_payload,
     save_content_to_db,
     save_multi_ai_to_db,
+)
+from chat.services.annotations import (
+    build_annotations_system_instruction,
+    context_messages_have_annotations,
+    deserialize_annotations,
+    extract_annotation_preview_text,
+    format_message_with_annotations,
+    has_annotations_column,
+    inject_annotations_into_context_message,
+    parse_and_validate_annotations,
+    serialize_annotations,
 )
 from ai_runtime.reasoning import (
     ReasoningValidationError,
@@ -98,6 +110,7 @@ async def _recover_stale_multi_ai_turn(
     user_message: str,
     prompt_id: int | None,
     llm_id: int | None,
+    annotations_json: str | None = None,
 ) -> dict:
     if channel_context is None or channel_context.recover_stale_context is None:
         return {"terminal": "stale_channel_turn"}
@@ -119,6 +132,7 @@ async def _recover_stale_multi_ai_turn(
                 user_message=user_message,
                 prompt_id=prompt_id,
                 llm_id=llm_id,
+                annotations_json=annotations_json,
             )
         if user_message_id is None:
             return {
@@ -397,18 +411,27 @@ async def create_multi_ai_response(
     reasoning_selection=None,
     user_api_keys: dict = None,
     channel_context: ChannelContext | None = None,
+    annotations: list[dict] | str | None = None,
 ):
     """Use the canonical app admission and payer lease for the comparison stream."""
     from fastapi.responses import StreamingResponse
 
+    parsed_annotations = parse_and_validate_annotations(annotations)
+    annotations_json = serialize_annotations(parsed_annotations)
+
     async def stream():
         with bind_channel_turn(channel_context or ChannelContext()):
-            async for event in process_multi_ai_message(
-                request, conversation_id, current_user, user_message, model_ids,
-                reasoning_selection=reasoning_selection, user_api_keys=user_api_keys,
-                channel_context=channel_context,
+            with bind_annotations_turn(
+                conversation_id=conversation_id,
+                annotations_json=annotations_json,
             ):
-                yield event
+                async for event in process_multi_ai_message(
+                    request, conversation_id, current_user, user_message, model_ids,
+                    reasoning_selection=reasoning_selection, user_api_keys=user_api_keys,
+                    channel_context=channel_context,
+                    annotations=parsed_annotations,
+                ):
+                    yield event
 
     return StreamingResponse(stream(), media_type="text/event-stream")
 
@@ -422,6 +445,7 @@ async def process_multi_ai_message(
     reasoning_selection=None,
     user_api_keys: dict = None,
     channel_context: ChannelContext | None = None,
+    annotations: list[dict] | str | None = None,
 ):
     """Process a Multi-AI comparison request.
 
@@ -429,6 +453,9 @@ async def process_multi_ai_message(
     Yields multiplexed SSE events.
     """
     global stop_signals
+    parsed_annotations = parse_and_validate_annotations(annotations)
+    annotations_json = serialize_annotations(parsed_annotations)
+    llm_user_message = format_message_with_annotations(user_message, parsed_annotations)
 
     # --- 1. Validation ---
     await ensure_conversation_privacy_schema()
@@ -805,7 +832,54 @@ async def process_multi_ai_message(
             user_level = "user"
         else:
             user_level = "customer"
-        # Assemble system_prompt via global system prompt blocks
+        # Load context messages unless the warm-up cache already prepared them.
+        annotations_col_exists = await has_annotations_column(conn_ro)
+        if parsed_annotations and not annotations_col_exists:
+            logger.error(
+                "[process_multi_ai_message] Rejecting annotated message for conversation %s: MESSAGES.annotations_json column missing",
+                conversation_id,
+            )
+            yield f"data: {orjson.dumps({'error_code': 'persistence_error', 'error': 'Annotations storage is not initialized yet.'}).decode()}\n\n"
+            return
+        if context_messages_dicts is None:
+            annotations_select = (
+                "annotations_json"
+                if annotations_col_exists
+                else "NULL AS annotations_json"
+            )
+            cursor = await conn_ro.execute(
+                f"""SELECT id, message, type, {annotations_select} FROM messages
+                   WHERE conversation_id = ? AND date >= ?
+                   ORDER BY id ASC, date ASC""",
+                (conversation_id, start_date),
+            )
+            context_rows = await cursor.fetchall()
+            context_messages_dicts = []
+            for row in context_rows:
+                parsed_msg = parse_stored_message(custom_unescape(row[1]))
+                row_anns = row[3] if row[2] == "user" else None
+                has_row_anns = bool(deserialize_annotations(row_anns))
+                if has_row_anns:
+                    parsed_msg = inject_annotations_into_context_message(parsed_msg, row_anns)
+                context_messages_dicts.append(
+                    {
+                        "id": int(row[0]),
+                        "message": parsed_msg,
+                        "type": row[2],
+                        "has_annotations": has_row_anns,
+                    }
+                )
+            context_messages_dicts = flatten_multi_ai_context(context_messages_dicts)
+
+        annotations_instruction = build_annotations_system_instruction(
+            has_current_annotations=bool(parsed_annotations),
+            has_history_annotations=context_messages_have_annotations(context_messages_dicts),
+        )
+        if annotations_instruction:
+            prompt_base = merge_internal_turn_context(prompt_base, annotations_instruction)
+
+        # Assemble system_prompt via global system prompt blocks (after history load
+        # so history-based annotation protocol injection is included).
         blocks = await get_effective_blocks(embedded=channel_context.application is not None)
         variables = {
             "user_level": user_level,
@@ -814,29 +888,10 @@ async def process_multi_ai_message(
         system_prompt = assemble_system_prompt(blocks, variables, prompt_base,
                                               watchdog_enabled, watchdog_hint_block)
 
-        # Load context messages unless the warm-up cache already prepared them.
-        if context_messages_dicts is None:
-            cursor = await conn_ro.execute(
-                """SELECT id, message, type FROM messages
-                   WHERE conversation_id = ? AND date >= ?
-                   ORDER BY id ASC, date ASC""",
-                (conversation_id, start_date),
-            )
-            context_rows = await cursor.fetchall()
-            context_messages_dicts = [
-                {
-                    "id": int(row[0]),
-                    "message": parse_stored_message(custom_unescape(row[1])),
-                    "type": row[2],
-                }
-                for row in context_rows
-            ]
-            context_messages_dicts = flatten_multi_ai_context(context_messages_dicts)
-
     # --- 3. Moderation (once) ---
     if enable_moderation:
         try:
-            moderation_input = [{"type": "text", "text": user_message}]
+            moderation_input = [{"type": "text", "text": llm_user_message}]
             response = openai.moderations.create(
                 model="omni-moderation-latest",
                 input=moderation_input,
@@ -854,7 +909,7 @@ async def process_multi_ai_message(
         system_prompt,
         user_id=current_user.id,
         conversation_id=conversation_id,
-        message=user_message,
+        message=llm_user_message,
         prompt_id=prompt_id,
         incognito=conversation_incognito,
     )
@@ -911,7 +966,9 @@ async def process_multi_ai_message(
     # --- 4. Chat name generation (once) ---
     updated_chat_name = None
     if chat_name is None:
-        message_text = re.sub(r"<[^>]+>", "", user_message)[:120]
+        message_text = re.sub(r"<[^>]+>", "", user_message)[:120].strip()
+        if not message_text and parsed_annotations:
+            message_text = extract_annotation_preview_text(parsed_annotations, 120)
         updated_chat_name = message_text
         async with conversation_write_lock(conversation_id):
             async with get_db_connection() as conn_rw:
@@ -1005,11 +1062,11 @@ async def process_multi_ai_message(
     # Estimate max_tokens based on the SUM of costs across all selected models.
     # This is conservative and prevents partial billing failures at commit time.
     input_tokens_est_base = max(
-        estimate_message_tokens(user_message),
+        estimate_message_tokens(llm_user_message),
         estimate_structured_billing_tokens(
             billing_system_prompt,
             billing_context_messages,
-            user_message,
+            llm_user_message,
         ),
     )
     input_tokens_est_by_model = {
@@ -1022,7 +1079,7 @@ async def process_multi_ai_message(
     input_usage_fallback_base = estimate_structured_usage_tokens(
         billing_system_prompt,
         billing_context_messages,
-        user_message,
+        llm_user_message,
     )
     input_usage_fallback_by_model = {
         mid: input_usage_fallback_base + _estimate_pdf_input_tokens_for_preflight(
@@ -1219,7 +1276,7 @@ async def process_multi_ai_message(
                 llm_id=mid,
                 llm_info=info,
                 context_messages=messages_copy,
-                user_message=user_message,
+                user_message=llm_user_message,
                 system_prompt=system_prompt,
                 conversation_id=conversation_id,
                 current_user=current_user,
@@ -1353,6 +1410,7 @@ async def process_multi_ai_message(
                 incognito=conversation_incognito,
                 billing_reservation_id=ai_reservation_id,
                 channel_context=channel_context,
+                annotations_json=annotations_json,
             )
 
             if user_msg_id and bot_msg_id:
@@ -1368,6 +1426,7 @@ async def process_multi_ai_message(
                 user_message=user_message,
                 prompt_id=prompt_id,
                 llm_id=conv_llm_id,
+                annotations_json=annotations_json,
             )
             yield f"data: {orjson.dumps(terminal).decode()}\n\n"
             return

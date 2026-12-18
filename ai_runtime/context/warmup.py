@@ -1,6 +1,11 @@
 from ai_runtime.dependencies import *
 from ai_runtime.memory.context import _warmup_memory_provider
 from ai_runtime.context.formatting import flatten_multi_ai_context, parse_stored_message
+from chat.services.annotations import (
+    deserialize_annotations,
+    has_annotations_column,
+    inject_annotations_into_context_message,
+)
 from ai_runtime.context.message_provenance import merge_internal_turn_context
 from ai_runtime.context.system import assemble_system_prompt, get_effective_blocks
 from ai_runtime.context.user_language import load_user_language_context
@@ -138,9 +143,14 @@ async def _load_warmup_conversation_state(conversation_id: int, user_id: int) ->
 
 async def _load_warmup_context_messages(conversation_id: int, start_date: datetime) -> list[dict[str, Any]]:
     async with get_db_connection(readonly=True) as conn_ro:
+        annotations_select = (
+            "annotations_json"
+            if await has_annotations_column(conn_ro)
+            else "NULL AS annotations_json"
+        )
         cursor = await conn_ro.execute(
-            """
-            SELECT id, message, type
+            f"""
+            SELECT id, message, type, {annotations_select}
             FROM messages
             WHERE conversation_id = ?
             AND date >= ?
@@ -150,14 +160,21 @@ async def _load_warmup_context_messages(conversation_id: int, start_date: dateti
         )
         rows = await cursor.fetchall()
 
-    messages = [
-        {
-            "id": int(row[0]),
-            "message": parse_stored_message(custom_unescape(row[1])),
-            "type": row[2],
-        }
-        for row in rows
-    ]
+    messages = []
+    for row in rows:
+        parsed_msg = parse_stored_message(custom_unescape(row[1]))
+        row_anns = row[3] if row[2] == "user" else None
+        has_row_anns = bool(deserialize_annotations(row_anns))
+        if has_row_anns:
+            parsed_msg = inject_annotations_into_context_message(parsed_msg, row_anns)
+        messages.append(
+            {
+                "id": int(row[0]),
+                "message": parsed_msg,
+                "type": row[2],
+                "has_annotations": has_row_anns,
+            }
+        )
     return flatten_multi_ai_context(messages)
 
 

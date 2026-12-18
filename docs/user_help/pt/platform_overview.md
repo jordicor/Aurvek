@@ -16,9 +16,9 @@ keywords:
 required_role: public
 tool_visible: true
 approval_status: approved
-last_reviewed: 2026-09-03
+last_reviewed: 2026-12-16
 locale: pt
-base_source_hash: 0d5dc5482656504ce2fc96fe8ba2f6958be4af5f8c47f3a0af5b37399327cc87
+base_source_hash: 2c409c453e1ca47fe9f8452c0ec9c3cc0559d1ebeab91e8bf55002c04421cfaf
 ---
 
 ## Resposta breve
@@ -36,7 +36,7 @@ Aurvek é uma plataforma de conversa com IA para navegadores de computador e tel
 7. Fale com **Voz IA** no navegador ou **Ligar-me** por telefone.
 8. Pesquise a web com modo nativo ou Perplexity.
 9. Exporte para PDF ou MP3.
-10. Organize com pastas, marcadores, pesquisa e ramificações.
+10. Organize e anote conversas com anotações inline (**Adicionar ao chat**), pastas, marcadores, pesquisa e ramificações.
 11. Compare 2 a 4 modelos com Multi-IA.
 12. Escolha entre 13 temas.
 13. Use chaves próprias (BYOK), se permitido.
@@ -54,5 +54,6 @@ Aurvek é uma plataforma de conversa com IA para navegadores de computador e tel
 - limitations_free_models
 - plus_menu_overview
 - phone_calls_usage
+- chat_annotations
 - chat_export_pdf
 - chat_export_mp3

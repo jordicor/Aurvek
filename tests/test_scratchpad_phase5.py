@@ -190,6 +190,7 @@ def test_chat_template_native_vs_embedded_and_admin():
     assert "/static/css/chat/scratchpad.css" in native_html
     assert "/static/js/chat/scratchpad.js" in native_html
     assert 'id="scratchpad-sidebar-btn"' in native_html
+    assert 'id="scratchpad-prompt-selector"' in native_html
     assert 'id="scratchpad-sort-controls"' in native_html
     assert 'data-scratchpad-sort="recent_activity"' in native_html
     assert 'data-scratchpad-sort="chronological"' in native_html
@@ -210,6 +211,7 @@ def test_chat_template_native_vs_embedded_and_admin():
         "scratchpad.css",
         "scratchpad.js",
         "scratchpad-sidebar-btn",
+        "scratchpad-prompt-selector",
         "scratchpad-sort-controls",
         "scratchpad-reply-bar",
         "scratchpad-jump-latest-btn",
@@ -290,7 +292,7 @@ async def test_search_and_bookmarks_expose_is_scratchpad(env):
 def test_scratchpad_locale_parity_across_all_seven_languages():
     en_ui = json.loads((PROJECT_ROOT / "locales" / "en" / "chat_ui.json").read_text(encoding="utf-8"))
     en_sp_keys = {k: v for k, v in en_ui.items() if k.startswith("scratchpad.")}
-    assert len(en_sp_keys) == 30
+    assert len(en_sp_keys) == 34
 
     en_err = json.loads((PROJECT_ROOT / "locales" / "en" / "chat_errors.json").read_text(encoding="utf-8"))
     en_sp_err_keys = {k: v for k, v in en_err.items() if "scratchpad" in k}
@@ -322,3 +324,6 @@ def test_scratchpad_css_uses_theme_variables_and_fade_mask():
     assert ".scratchpad-reply-bar.confirm-detach" in css
     assert ".scratchpad-thread-replies" in css
     assert "@media (max-width: 768px)" in css
+    assert 'html[data-theme="nekoglass"] .scratchpad-reply-bar' in css
+    assert "max-width: var(--column-width);" in css
+    assert "background: var(--message-input-bg-color" not in css

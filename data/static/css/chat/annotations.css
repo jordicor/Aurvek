@@ -1,0 +1,1151 @@
+/* annotations.css — Inline message annotations UI across all 13 Aurvek chat themes.
+ *
+ * Loaded after theme CSS, chat-common.css, scratchpad.css, and embed.css.
+ * All floating popovers mount as position:fixed portals on document.body
+ * (z-index: 1040, toast 1045, below #fullsizeContainer 1046 and Bootstrap modals 1050/1055).
+ */
+
+/* ==========================================================================
+   Theme Tokens (Default Dark + 12 Theme Overrides)
+   ========================================================================== */
+
+:root {
+    --ann-surface: #26282c;
+    --ann-surface-elevated: #2f3237;
+    --ann-surface-hover: rgba(255, 255, 255, 0.08);
+    --ann-border: rgba(255, 255, 255, 0.14);
+    --ann-border-strong: rgba(255, 255, 255, 0.24);
+    --ann-text: #f2f3f5;
+    --ann-text-muted: #b5bac1;
+    --ann-accent: #2563eb;
+    --ann-accent-hover: #1d4ed8;
+    --ann-accent-contrast: #ffffff;
+    --ann-focus-ring: #60a5fa;
+    --ann-highlight-bg: rgba(15, 23, 42, 0.76);
+    --ann-highlight-border: rgba(147, 197, 253, 0.9);
+    --ann-highlight-text: #ffffff;
+    --ann-pill-bg: #2f3237;
+    --ann-pill-border: rgba(255, 255, 255, 0.16);
+    --ann-pill-text: #f2f3f5;
+    --ann-user-pill-bg: rgba(15, 23, 42, 0.32);
+    --ann-user-pill-border: rgba(255, 255, 255, 0.32);
+    --ann-user-pill-text: #ffffff;
+    --ann-chip-bg: rgba(15, 23, 42, 0.34);
+    --ann-chip-border: rgba(255, 255, 255, 0.28);
+    --ann-chip-text: #eef4ff;
+    --ann-chip-hover-bg: rgba(15, 23, 42, 0.52);
+    --ann-danger: #f87171;
+    --ann-danger-bg: rgba(239, 68, 68, 0.16);
+    --ann-shadow: 0 10px 28px rgba(0, 0, 0, 0.42), 0 2px 8px rgba(0, 0, 0, 0.28);
+    --ann-radius-sm: 6px;
+    --ann-radius-md: 10px;
+    --ann-radius-lg: 14px;
+    --ann-radius-pill: 999px;
+    --ann-backdrop: none;
+    --ann-font: var(--font-primary, Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif);
+}
+
+/* Default theme: green bot bubbles (#3a9d6e) & periwinkle user bubbles (#8ea1e1) */
+html[data-theme="default"] {
+    --ann-surface: #25272b;
+    --ann-surface-elevated: #2f3136;
+    --ann-border: #444850;
+    --ann-border-strong: #585d67;
+    --ann-text: #ffffff;
+    --ann-text-muted: #c2c6ce;
+    --ann-accent: #2563eb;
+    --ann-accent-hover: #1d4ed8;
+    --ann-accent-contrast: #ffffff;
+    --ann-highlight-bg: rgba(15, 23, 42, 0.76);
+    --ann-highlight-border: #93c5fd;
+    --ann-highlight-text: #ffffff;
+    --ann-pill-bg: #2b2d31;
+    --ann-pill-border: #4e535c;
+    --ann-pill-text: #f2f3f5;
+    --ann-user-pill-bg: rgba(24, 30, 56, 0.42);
+    --ann-user-pill-border: rgba(255, 255, 255, 0.36);
+    --ann-user-pill-text: #ffffff;
+    --ann-chip-bg: rgba(16, 44, 32, 0.50);
+    --ann-chip-border: rgba(255, 255, 255, 0.34);
+    --ann-chip-text: #ffffff;
+    --ann-chip-hover-bg: rgba(16, 44, 32, 0.72);
+}
+
+/* Coder theme: VS Code dark */
+html[data-theme="coder"] {
+    --ann-surface: #252526;
+    --ann-surface-elevated: #2d2d30;
+    --ann-border: #454545;
+    --ann-border-strong: #5a5a5a;
+    --ann-text: #e0e0e0;
+    --ann-text-muted: #a6a6a6;
+    --ann-accent: #0b6cb5;
+    --ann-accent-hover: #095996;
+    --ann-accent-contrast: #ffffff;
+    --ann-focus-ring: #4fc1ff;
+    --ann-highlight-bg: rgba(11, 108, 181, 0.45);
+    --ann-highlight-border: #4fc1ff;
+    --ann-highlight-text: #ffffff;
+    --ann-pill-bg: #2d2d30;
+    --ann-pill-border: #454545;
+    --ann-pill-text: #e0e0e0;
+    --ann-user-pill-bg: #37373d;
+    --ann-user-pill-border: #55555e;
+    --ann-user-pill-text: #e6e6e6;
+    --ann-chip-bg: rgba(14, 132, 216, 0.18);
+    --ann-chip-border: rgba(79, 193, 255, 0.42);
+    --ann-chip-text: #6ec4ff;
+    --ann-chip-hover-bg: rgba(14, 132, 216, 0.32);
+}
+
+/* Light theme */
+html[data-theme="light"] {
+    --ann-surface: #ffffff;
+    --ann-surface-elevated: #f3f5f8;
+    --ann-surface-hover: rgba(0, 0, 0, 0.06);
+    --ann-border: #d0d7de;
+    --ann-border-strong: #aeb8c4;
+    --ann-text: #1f2328;
+    --ann-text-muted: #57606a;
+    --ann-accent: #0969da;
+    --ann-accent-hover: #0550ae;
+    --ann-accent-contrast: #ffffff;
+    --ann-focus-ring: #0969da;
+    --ann-highlight-bg: rgba(9, 105, 218, 0.20);
+    --ann-highlight-border: #0969da;
+    --ann-highlight-text: #1f2328;
+    --ann-pill-bg: #f3f5f8;
+    --ann-pill-border: #cfd7e0;
+    --ann-pill-text: #1f2328;
+    --ann-user-pill-bg: rgba(9, 105, 218, 0.12);
+    --ann-user-pill-border: rgba(9, 105, 218, 0.34);
+    --ann-user-pill-text: #0550ae;
+    --ann-chip-bg: rgba(9, 105, 218, 0.12);
+    --ann-chip-border: rgba(9, 105, 218, 0.34);
+    --ann-chip-text: #0550ae;
+    --ann-chip-hover-bg: rgba(9, 105, 218, 0.22);
+    --ann-danger: #cf222e;
+    --ann-danger-bg: rgba(207, 34, 46, 0.10);
+    --ann-shadow: 0 8px 24px rgba(31, 35, 40, 0.14), 0 1px 4px rgba(31, 35, 40, 0.08);
+}
+
+/* Writer theme: warm paper */
+html[data-theme="writer"] {
+    --ann-surface: #fbf8f1;
+    --ann-surface-elevated: #efe8db;
+    --ann-surface-hover: rgba(58, 50, 38, 0.08);
+    --ann-border: #cfc2ad;
+    --ann-border-strong: #b4a48b;
+    --ann-text: #2e2a25;
+    --ann-text-muted: #5c5347;
+    --ann-accent: #2c5f8a;
+    --ann-accent-hover: #1e4668;
+    --ann-accent-contrast: #ffffff;
+    --ann-focus-ring: #2c5f8a;
+    --ann-highlight-bg: rgba(44, 95, 138, 0.20);
+    --ann-highlight-border: #2c5f8a;
+    --ann-highlight-text: #2e2a25;
+    --ann-pill-bg: #f3ede2;
+    --ann-pill-border: #c9bba5;
+    --ann-pill-text: #2e2a25;
+    --ann-user-pill-bg: rgba(44, 95, 138, 0.14);
+    --ann-user-pill-border: rgba(44, 95, 138, 0.36);
+    --ann-user-pill-text: #1e4668;
+    --ann-chip-bg: rgba(44, 95, 138, 0.12);
+    --ann-chip-border: rgba(44, 95, 138, 0.34);
+    --ann-chip-text: #1e4668;
+    --ann-chip-hover-bg: rgba(44, 95, 138, 0.22);
+    --ann-danger: #b42318;
+    --ann-danger-bg: rgba(180, 35, 24, 0.10);
+    --ann-shadow: 0 8px 22px rgba(46, 42, 37, 0.14);
+}
+
+/* E-Ink theme: strict monochrome high contrast, zero shadows */
+html[data-theme="eink"] {
+    --ann-surface: #ffffff;
+    --ann-surface-elevated: #efefef;
+    --ann-surface-hover: #e0e0e0;
+    --ann-border: #000000;
+    --ann-border-strong: #000000;
+    --ann-text: #000000;
+    --ann-text-muted: #333333;
+    --ann-accent: #000000;
+    --ann-accent-hover: #222222;
+    --ann-accent-contrast: #ffffff;
+    --ann-focus-ring: #000000;
+    --ann-highlight-bg: #d4d4d4;
+    --ann-highlight-border: #000000;
+    --ann-highlight-text: #000000;
+    --ann-pill-bg: #ffffff;
+    --ann-pill-border: #000000;
+    --ann-pill-text: #000000;
+    --ann-user-pill-bg: #ffffff;
+    --ann-user-pill-border: #000000;
+    --ann-user-pill-text: #000000;
+    --ann-chip-bg: #ffffff;
+    --ann-chip-border: #000000;
+    --ann-chip-text: #000000;
+    --ann-chip-hover-bg: #e0e0e0;
+    --ann-danger: #000000;
+    --ann-danger-bg: #d8d8d8;
+    --ann-shadow: none;
+    --ann-radius-sm: 2px;
+    --ann-radius-md: 4px;
+    --ann-radius-lg: 4px;
+}
+
+/* Terminal theme: green phosphor CRT on pure black */
+html[data-theme="terminal"] {
+    --ann-surface: #000000;
+    --ann-surface-elevated: #001a00;
+    --ann-surface-hover: #003300;
+    --ann-border: #00ff00;
+    --ann-border-strong: #00ff00;
+    --ann-text: #00ff00;
+    --ann-text-muted: #7dff7d;
+    --ann-accent: #00ccff;
+    --ann-accent-hover: #66e0ff;
+    --ann-accent-contrast: #000000;
+    --ann-focus-ring: #00ccff;
+    --ann-highlight-bg: rgba(0, 204, 255, 0.28);
+    --ann-highlight-border: #00ccff;
+    --ann-highlight-text: #ffffff;
+    --ann-pill-bg: #000000;
+    --ann-pill-border: #00ff00;
+    --ann-pill-text: #00ff00;
+    --ann-user-pill-bg: #001a00;
+    --ann-user-pill-border: #00ccff;
+    --ann-user-pill-text: #66e0ff;
+    --ann-chip-bg: #001b24;
+    --ann-chip-border: #00ccff;
+    --ann-chip-text: #66e0ff;
+    --ann-chip-hover-bg: #003344;
+    --ann-danger: #ff5555;
+    --ann-danger-bg: rgba(255, 85, 85, 0.18);
+    --ann-shadow: 0 0 12px rgba(0, 255, 0, 0.28);
+    --ann-radius-sm: 0;
+    --ann-radius-md: 0;
+    --ann-radius-lg: 0;
+    --ann-radius-pill: 0;
+    --ann-font: 'Courier New', Consolas, monospace;
+}
+
+/* NekoGlass theme: translucent frosted dark glass */
+html[data-theme="nekoglass"] {
+    --ann-surface: rgba(18, 20, 38, 0.88);
+    --ann-surface-elevated: rgba(30, 34, 62, 0.90);
+    --ann-surface-hover: rgba(255, 255, 255, 0.12);
+    --ann-border: rgba(255, 255, 255, 0.22);
+    --ann-border-strong: rgba(255, 255, 255, 0.34);
+    --ann-text: #f0f2f8;
+    --ann-text-muted: #c2c8d8;
+    --ann-accent: #4c5fd7;
+    --ann-accent-hover: #3d4fc2;
+    --ann-accent-contrast: #ffffff;
+    --ann-focus-ring: #8ea2ff;
+    --ann-highlight-bg: rgba(18, 22, 52, 0.90);
+    --ann-highlight-border: #99a8ff;
+    --ann-highlight-text: #f0f2f8;
+    --ann-pill-bg: rgba(18, 20, 38, 0.78);
+    --ann-pill-border: rgba(255, 255, 255, 0.24);
+    --ann-pill-text: #f0f2f8;
+    --ann-user-pill-bg: rgba(15, 18, 42, 0.62);
+    --ann-user-pill-border: rgba(255, 255, 255, 0.32);
+    --ann-user-pill-text: #ffffff;
+    --ann-chip-bg: rgba(18, 24, 58, 0.82);
+    --ann-chip-border: rgba(124, 141, 255, 0.55);
+    --ann-chip-text: #e4e9ff;
+    --ann-chip-hover-bg: rgba(34, 44, 96, 0.92);
+    --ann-backdrop: blur(16px);
+    --ann-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+
+/* Frutiger Aero theme: glossy sky-blue glass */
+html[data-theme="frutigeraero"] {
+    --ann-surface: rgba(250, 254, 255, 0.96);
+    --ann-surface-elevated: #e4f5ff;
+    --ann-surface-hover: rgba(0, 136, 204, 0.10);
+    --ann-border: #8bc6ec;
+    --ann-border-strong: #4aa3df;
+    --ann-text: #1c3549;
+    --ann-text-muted: #456279;
+    --ann-accent: #0077b6;
+    --ann-accent-hover: #005b8f;
+    --ann-accent-contrast: #ffffff;
+    --ann-focus-ring: #0077b6;
+    --ann-highlight-bg: rgba(0, 149, 218, 0.20);
+    --ann-highlight-border: #0077b6;
+    --ann-highlight-text: #1c3549;
+    --ann-pill-bg: linear-gradient(180deg, #ffffff 0%, #e4f6ff 100%);
+    --ann-pill-border: #7bc0eb;
+    --ann-pill-text: #1c3549;
+    --ann-user-pill-bg: rgba(255, 255, 255, 0.78);
+    --ann-user-pill-border: #59a8d8;
+    --ann-user-pill-text: #005482;
+    --ann-chip-bg: rgba(255, 255, 255, 0.84);
+    --ann-chip-border: #59a8d8;
+    --ann-chip-text: #005482;
+    --ann-chip-hover-bg: #ffffff;
+    --ann-danger: #c62828;
+    --ann-danger-bg: rgba(198, 40, 40, 0.12);
+    --ann-shadow: 0 8px 24px rgba(0, 100, 150, 0.20);
+}
+
+/* Memphis theme: neo-brutalist bold ink borders & hard offset shadow */
+html[data-theme="memphis"] {
+    --ann-surface: #fffef5;
+    --ann-surface-elevated: #ffd700;
+    --ann-surface-hover: rgba(0, 0, 0, 0.08);
+    --ann-border: #000000;
+    --ann-border-strong: #000000;
+    --ann-text: #000000;
+    --ann-text-muted: #2e2e2e;
+    --ann-accent: #0047ab;
+    --ann-accent-hover: #003580;
+    --ann-accent-contrast: #ffffff;
+    --ann-focus-ring: #0047ab;
+    --ann-highlight-bg: #fff176;
+    --ann-highlight-border: #000000;
+    --ann-highlight-text: #000000;
+    --ann-pill-bg: #ffd700;
+    --ann-pill-border: #000000;
+    --ann-pill-text: #000000;
+    --ann-user-pill-bg: #fffef5;
+    --ann-user-pill-border: #000000;
+    --ann-user-pill-text: #000000;
+    --ann-chip-bg: #fffef5;
+    --ann-chip-border: #000000;
+    --ann-chip-text: #000000;
+    --ann-chip-hover-bg: #ffd700;
+    --ann-danger: #cc0000;
+    --ann-danger-bg: rgba(204, 0, 0, 0.14);
+    --ann-shadow: 5px 5px 0 #000000;
+    --ann-radius-sm: 0;
+    --ann-radius-md: 0;
+    --ann-radius-lg: 0;
+    --ann-radius-pill: 0;
+}
+
+/* Katari Shoji theme: cream, deep navy, muted gold */
+html[data-theme="katarishoji"] {
+    --ann-surface: #ffffff;
+    --ann-surface-elevated: #f8f3e6;
+    --ann-surface-hover: rgba(10, 25, 47, 0.06);
+    --ann-border: #d8c9a7;
+    --ann-border-strong: #bfa16a;
+    --ann-text: #2c2822;
+    --ann-text-muted: #5c5446;
+    --ann-accent: #172a45;
+    --ann-accent-hover: #0a192f;
+    --ann-accent-contrast: #f8f3e6;
+    --ann-focus-ring: #172a45;
+    --ann-highlight-bg: #f3e4c2;
+    --ann-highlight-border: #9a7c45;
+    --ann-highlight-text: #172a45;
+    --ann-pill-bg: #f8f3e6;
+    --ann-pill-border: #d8c9a7;
+    --ann-pill-text: #172a45;
+    --ann-user-pill-bg: rgba(239, 227, 196, 0.16);
+    --ann-user-pill-border: rgba(217, 196, 154, 0.55);
+    --ann-user-pill-text: #f8f3e6;
+    --ann-chip-bg: rgba(10, 25, 47, 0.08);
+    --ann-chip-border: rgba(10, 25, 47, 0.28);
+    --ann-chip-text: #0a192f;
+    --ann-chip-hover-bg: rgba(10, 25, 47, 0.16);
+    --ann-danger: #b52b27;
+    --ann-danger-bg: rgba(192, 57, 43, 0.10);
+    --ann-shadow: 0 10px 26px rgba(10, 25, 47, 0.14);
+}
+
+/* Christmas theme: evergreen & crimson */
+html[data-theme="xmas"] {
+    --ann-surface: #143722;
+    --ann-surface-elevated: #1b4a2e;
+    --ann-surface-hover: rgba(255, 255, 255, 0.10);
+    --ann-border: #5d9b84;
+    --ann-border-strong: #87c4ad;
+    --ann-text: #ffffff;
+    --ann-text-muted: #d0e5db;
+    --ann-accent: #d3212f;
+    --ann-accent-hover: #b31925;
+    --ann-accent-contrast: #ffffff;
+    --ann-focus-ring: #ffd700;
+    --ann-highlight-bg: #fff3b0;
+    --ann-highlight-border: #ffd700;
+    --ann-highlight-text: #143722;
+    --ann-pill-bg: #12331f;
+    --ann-pill-border: #5d9b84;
+    --ann-pill-text: #ffffff;
+    --ann-user-pill-bg: rgba(15, 13, 14, 0.38);
+    --ann-user-pill-border: rgba(255, 255, 255, 0.42);
+    --ann-user-pill-text: #ffffff;
+    --ann-chip-bg: rgba(15, 13, 14, 0.44);
+    --ann-chip-border: rgba(255, 215, 0, 0.55);
+    --ann-chip-text: #fff3b0;
+    --ann-chip-hover-bg: rgba(15, 13, 14, 0.68);
+    --ann-danger: #ff7b7b;
+    --ann-danger-bg: rgba(255, 90, 90, 0.20);
+}
+
+/* Halloween theme: deep ember & pumpkin orange */
+html[data-theme="halloween"] {
+    --ann-surface: #221000;
+    --ann-surface-elevated: #361a00;
+    --ann-surface-hover: rgba(255, 102, 0, 0.16);
+    --ann-border: #cc5200;
+    --ann-border-strong: #ff7b1a;
+    --ann-text: #ffd6b3;
+    --ann-text-muted: #ffaa66;
+    --ann-accent: #ffd700;
+    --ann-accent-hover: #ffaa00;
+    --ann-accent-contrast: #1a0d00;
+    --ann-focus-ring: #ffd700;
+    --ann-highlight-bg: #ffd700;
+    --ann-highlight-border: #1a0d00;
+    --ann-highlight-text: #1a0d00;
+    --ann-pill-bg: #1d0d00;
+    --ann-pill-border: #cc5200;
+    --ann-pill-text: #ffd6b3;
+    --ann-user-pill-bg: rgba(26, 13, 0, 0.52);
+    --ann-user-pill-border: rgba(255, 215, 0, 0.50);
+    --ann-user-pill-text: #fff2cc;
+    --ann-chip-bg: rgba(26, 13, 0, 0.56);
+    --ann-chip-border: rgba(255, 180, 60, 0.55);
+    --ann-chip-text: #ffe5b4;
+    --ann-chip-hover-bg: rgba(26, 13, 0, 0.78);
+    --ann-danger: #ff6b4a;
+    --ann-danger-bg: rgba(255, 69, 0, 0.22);
+}
+
+/* Valentine's Day theme: soft blush & deep magenta */
+html[data-theme="valentinesday"] {
+    --ann-surface: #fff7fa;
+    --ann-surface-elevated: #ffe4ee;
+    --ann-surface-hover: rgba(199, 21, 133, 0.08);
+    --ann-border: #e87da3;
+    --ann-border-strong: #c71585;
+    --ann-text: #4a1228;
+    --ann-text-muted: #7a2d4a;
+    --ann-accent: #b81278;
+    --ann-accent-hover: #920e5f;
+    --ann-accent-contrast: #ffffff;
+    --ann-focus-ring: #b81278;
+    --ann-highlight-bg: #ffe4ee;
+    --ann-highlight-border: #ffffff;
+    --ann-highlight-text: #4a1228;
+    --ann-pill-bg: #fff0f6;
+    --ann-pill-border: #e87da3;
+    --ann-pill-text: #4a1228;
+    --ann-user-pill-bg: rgba(74, 18, 40, 0.84);
+    --ann-user-pill-border: rgba(255, 255, 255, 0.55);
+    --ann-user-pill-text: #ffffff;
+    --ann-chip-bg: #fff0f6;
+    --ann-chip-border: rgba(255, 255, 255, 0.85);
+    --ann-chip-text: #6d0d47;
+    --ann-chip-hover-bg: #ffffff;
+    --ann-danger: #b41e3c;
+    --ann-danger-bg: rgba(180, 30, 60, 0.12);
+    --ann-shadow: 0 8px 22px rgba(199, 21, 133, 0.18);
+}
+
+/* ==========================================================================
+   Composer Container Stacking & Pending Annotations Tray
+   ========================================================================== */
+
+#message-input-container {
+    flex-direction: column;
+    align-items: center;
+}
+
+html[data-embed-presentation="entry"] #message-input-container {
+    flex-direction: row;
+}
+
+html[data-embed-presentation="entry"] #annotation-composer-tray,
+#message-input-container[data-disabled="true"] #annotation-composer-tray,
+#annotation-composer-tray[hidden] {
+    display: none !important;
+}
+
+.annotation-composer-tray {
+    width: 100%;
+    max-width: 48rem;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+    font-family: var(--ann-font);
+}
+
+.annotation-composer-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px 4px 10px;
+    border-radius: var(--ann-radius-md);
+    background: var(--ann-pill-bg);
+    border: 1px solid var(--ann-pill-border);
+    color: var(--ann-pill-text);
+    font-size: 0.82rem;
+    font-weight: 500;
+    line-height: 1.25;
+    max-width: 100%;
+    transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+html[data-theme="memphis"] .annotation-composer-pill {
+    border-width: 2px;
+    box-shadow: 3px 3px 0 #000000;
+}
+
+.annotation-composer-pill:hover,
+.annotation-composer-pill.is-open {
+    border-color: var(--ann-border-strong);
+}
+
+.annotation-composer-pill-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0;
+    margin: 0;
+    border: none;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+}
+
+.annotation-composer-pill-trigger:focus-visible {
+    outline: 2px solid var(--ann-focus-ring);
+    outline-offset: 2px;
+    border-radius: 4px;
+}
+
+.annotation-pill-icon {
+    font-size: 0.85em;
+    opacity: 0.85;
+    flex-shrink: 0;
+}
+
+.annotation-composer-clear {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    margin-left: 2px;
+    border: none;
+    border-radius: var(--ann-radius-sm);
+    background: transparent;
+    color: var(--ann-text-muted);
+    cursor: pointer;
+    font-size: 0.8rem;
+    transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.annotation-composer-clear:hover,
+.annotation-composer-clear:focus-visible {
+    background: var(--ann-surface-hover);
+    color: var(--ann-text);
+}
+
+.annotation-composer-clear:focus-visible {
+    outline: 2px solid var(--ann-focus-ring);
+    outline-offset: 1px;
+}
+
+/* ==========================================================================
+   Inline Message Highlights & Numbered Pins
+   ========================================================================== */
+
+mark.annotation-highlight {
+    background: transparent;
+    color: inherit;
+    padding: 0;
+    border-radius: 3px;
+    transition: background-color 0.15s ease;
+}
+
+mark.annotation-highlight.is-active {
+    background: var(--ann-highlight-bg);
+    color: var(--ann-highlight-text);
+    box-shadow: 0 0 0 1px var(--ann-highlight-border);
+}
+
+html[data-theme="eink"] mark.annotation-highlight.is-active {
+    text-decoration: underline;
+    text-decoration-thickness: 2px;
+}
+
+.annotation-pin {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 20px;
+    height: 20px;
+    padding: 0 5px;
+    margin: 0 2px 0 3px;
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    border-radius: 10px 10px 10px 3px;
+    background: var(--ann-accent);
+    color: var(--ann-accent-contrast);
+    font-family: var(--ann-font);
+    font-size: 0.7rem;
+    font-weight: 700;
+    line-height: 1;
+    vertical-align: super;
+    cursor: pointer;
+    user-select: none;
+    -webkit-user-select: none;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
+    transition: transform 0.12s ease, background-color 0.15s ease;
+}
+
+html[data-theme="eink"] .annotation-pin {
+    border: 1px solid #000000;
+    box-shadow: none;
+}
+
+html[data-theme="memphis"] .annotation-pin {
+    border: 2px solid #000000;
+    border-radius: 0;
+    box-shadow: 2px 2px 0 #000000;
+}
+
+html[data-theme="katarishoji"] .annotation-pin {
+    border-color: rgba(217, 196, 154, 0.85);
+}
+
+html[data-theme="xmas"] .annotation-pin {
+    border-color: rgba(255, 215, 0, 0.85);
+}
+
+html[data-theme="halloween"] .annotation-pin {
+    border-color: #1a0d00;
+}
+
+html[data-theme="valentinesday"] .annotation-pin {
+    background: #4a1228;
+    border-color: rgba(255, 255, 255, 0.85);
+}
+
+html[data-theme="valentinesday"] .annotation-pin:hover,
+html[data-theme="valentinesday"] .annotation-pin.is-active {
+    background: #6d0d47;
+}
+
+.annotation-pin:hover,
+.annotation-pin.is-active {
+    background: var(--ann-accent-hover);
+    transform: translateY(-1px) scale(1.06);
+}
+
+/* Protect inline annotation controls and descendants from theme wildcard !important rules */
+#chat-messages-container mark.annotation-highlight.is-active,
+#chat-messages-container mark.annotation-highlight.is-active :not(.annotation-pin):not(.annotation-pin *) {
+    color: var(--ann-highlight-text) !important;
+}
+
+#chat-messages-container .annotation-pin,
+#chat-messages-container .annotation-pin * {
+    color: var(--ann-accent-contrast) !important;
+}
+
+#chat-messages-container .annotation-ref-chip,
+#chat-messages-container .annotation-ref-chip * {
+    color: var(--ann-chip-text) !important;
+}
+
+#chat-messages-container .message-annotations-pill,
+#chat-messages-container .message-annotations-pill * {
+    color: var(--ann-user-pill-text) !important;
+}
+
+/* Two-tone keyboard focus ring guaranteed >=3:1 over any theme bubble or wallpaper */
+#chat-messages-container :is(.annotation-pin, .message-annotations-pill, .annotation-ref-chip):focus-visible {
+    outline: 2px solid var(--ann-focus-ring);
+    outline-offset: 2px;
+    box-shadow: 0 0 0 2px var(--ann-surface);
+}
+
+/* ==========================================================================
+   Sent User Message Annotations Pill
+   ========================================================================== */
+
+.message-annotations-header {
+    display: flex;
+    align-items: center;
+    margin-bottom: 6px;
+}
+
+.message.user.has-annotations-only .message-annotations-header {
+    margin-bottom: 0;
+}
+
+.message-annotations-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: var(--ann-radius-pill);
+    background: var(--ann-user-pill-bg);
+    border: 1px solid var(--ann-user-pill-border);
+    color: var(--ann-user-pill-text);
+    font-family: var(--ann-font);
+    font-size: 0.82rem;
+    font-weight: 500;
+    line-height: 1.25;
+    cursor: pointer;
+    transition: filter 0.15s ease, transform 0.12s ease;
+}
+
+.message-annotations-pill:hover,
+.message-annotations-pill.is-open {
+    filter: brightness(1.08);
+}
+
+/* ==========================================================================
+   Bot Reply Inline "Annotation N" Reference Chips
+   ========================================================================== */
+
+.annotation-ref-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 7px;
+    margin: 0 1px;
+    border-radius: var(--ann-radius-sm);
+    border: 1px solid var(--ann-chip-border);
+    background: var(--ann-chip-bg);
+    color: var(--ann-chip-text);
+    font-family: var(--ann-font);
+    font-size: 0.88em;
+    font-weight: 600;
+    line-height: 1.35;
+    cursor: pointer;
+    vertical-align: baseline;
+    text-decoration: none;
+    transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.annotation-ref-chip:hover,
+.annotation-ref-chip.is-open {
+    background: var(--ann-chip-hover-bg);
+    text-decoration: underline;
+}
+
+/* ==========================================================================
+   Floating Portals (Mounted on document.body, position: fixed, z-index: 1040)
+   ========================================================================== */
+
+.annotation-portal {
+    position: fixed;
+    z-index: 1040;
+    font-family: var(--ann-font);
+    color: var(--ann-text);
+    box-sizing: border-box;
+}
+
+.annotation-portal[hidden] {
+    display: none !important;
+}
+
+/* 1. Selection Floating Bar ("Add to chat" only) */
+.annotation-selection-bar {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px;
+    border-radius: var(--ann-radius-md);
+    background: var(--ann-surface);
+    border: 1px solid var(--ann-border);
+    box-shadow: var(--ann-shadow);
+    backdrop-filter: var(--ann-backdrop);
+    -webkit-backdrop-filter: var(--ann-backdrop);
+}
+
+html[data-theme="memphis"] .annotation-selection-bar {
+    border-width: 2px;
+}
+
+.annotation-selection-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border: none;
+    border-radius: var(--ann-radius-sm);
+    background: transparent;
+    color: var(--ann-text);
+    font-family: inherit;
+    font-size: 0.84rem;
+    font-weight: 500;
+    line-height: 1.2;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 0.15s ease;
+}
+
+.annotation-selection-btn:hover,
+.annotation-selection-btn:focus-visible {
+    background: var(--ann-surface-hover);
+}
+
+.annotation-selection-btn:focus-visible {
+    outline: 2px solid var(--ann-focus-ring);
+    outline-offset: -2px;
+}
+
+/* 2. Inline Create & Edit Popover */
+.annotation-editor-popover {
+    width: min(360px, calc(100vw - 24px));
+    background: var(--ann-surface);
+    border: 1px solid var(--ann-border);
+    border-radius: var(--ann-radius-lg);
+    box-shadow: var(--ann-shadow);
+    backdrop-filter: var(--ann-backdrop);
+    -webkit-backdrop-filter: var(--ann-backdrop);
+    padding: 8px 10px;
+}
+
+html[data-theme="memphis"] .annotation-editor-popover {
+    border-width: 2px;
+}
+
+/* Compact inline-create mode (Screenshot 6) */
+.annotation-editor-popover.is-create {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    border-radius: var(--ann-radius-pill);
+    padding: 6px 8px 6px 14px;
+}
+
+.annotation-editor-popover.is-create .annotation-editor-textarea {
+    min-height: 28px;
+    max-height: 110px;
+    padding: 3px 0;
+    resize: none;
+}
+
+.annotation-editor-popover.is-create .annotation-editor-footer {
+    margin-top: 0;
+    padding-top: 0;
+    border-top: none;
+}
+
+/* Expanded edit mode (Screenshot 9) */
+.annotation-editor-popover.is-edit {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px 14px 10px;
+}
+
+.annotation-editor-textarea {
+    width: 100%;
+    min-height: 54px;
+    max-height: 180px;
+    padding: 4px 2px;
+    border: none;
+    outline: none;
+    background: transparent;
+    color: var(--ann-text);
+    font-family: inherit;
+    font-size: 0.88rem;
+    line-height: 1.4;
+    resize: vertical;
+    box-sizing: border-box;
+}
+
+.annotation-editor-textarea::placeholder {
+    color: var(--ann-text-muted);
+    opacity: 1;
+}
+
+.annotation-editor-textarea:focus-visible {
+    outline: 2px solid var(--ann-focus-ring);
+    outline-offset: 2px;
+    border-radius: var(--ann-radius-sm);
+}
+
+.annotation-editor-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.annotation-editor-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: auto;
+}
+
+.annotation-confirm-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    border: none;
+    border-radius: 50%;
+    background: var(--ann-text);
+    color: var(--ann-surface);
+    cursor: pointer;
+    font-size: 0.84rem;
+    flex-shrink: 0;
+    transition: opacity 0.15s ease, transform 0.12s ease;
+}
+
+html[data-theme="memphis"] .annotation-confirm-btn,
+html[data-theme="terminal"] .annotation-confirm-btn {
+    border-radius: 0;
+}
+
+.annotation-confirm-btn:hover {
+    opacity: 0.9;
+    transform: scale(1.04);
+}
+
+.annotation-confirm-btn:focus-visible {
+    outline: 2px solid var(--ann-focus-ring);
+    outline-offset: 2px;
+}
+
+.annotation-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: none;
+    border-radius: var(--ann-radius-sm);
+    background: transparent;
+    color: var(--ann-text-muted);
+    cursor: pointer;
+    font-size: 0.84rem;
+    transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.annotation-icon-btn:hover,
+.annotation-icon-btn:focus-visible {
+    background: var(--ann-surface-hover);
+    color: var(--ann-text);
+}
+
+.annotation-icon-btn.is-danger:hover,
+.annotation-icon-btn.is-danger:focus-visible {
+    background: var(--ann-danger-bg);
+    color: var(--ann-danger);
+}
+
+.annotation-icon-btn:focus-visible {
+    outline: 2px solid var(--ann-focus-ring);
+    outline-offset: 1px;
+}
+
+.annotation-btn-secondary,
+.annotation-btn-primary {
+    padding: 5px 12px;
+    border-radius: var(--ann-radius-pill);
+    font-family: inherit;
+    font-size: 0.82rem;
+    font-weight: 600;
+    line-height: 1.25;
+    cursor: pointer;
+    transition: background-color 0.15s ease, opacity 0.15s ease;
+}
+
+.annotation-btn-secondary {
+    border: 1px solid var(--ann-border);
+    background: transparent;
+    color: var(--ann-text);
+}
+
+.annotation-btn-secondary:hover,
+.annotation-btn-secondary:focus-visible {
+    background: var(--ann-surface-hover);
+}
+
+.annotation-btn-primary {
+    border: 1px solid transparent;
+    background: var(--ann-text);
+    color: var(--ann-surface);
+}
+
+.annotation-btn-primary:hover,
+.annotation-btn-primary:focus-visible {
+    opacity: 0.9;
+}
+
+.annotation-btn-secondary:focus-visible,
+.annotation-btn-primary:focus-visible {
+    outline: 2px solid var(--ann-focus-ring);
+    outline-offset: 2px;
+}
+
+/* 3. List Popover (Composer pending list & Sent user message read-only list) & Single Ref Popover */
+.annotation-popover-card {
+    width: min(370px, calc(100vw - 24px));
+    max-height: min(360px, calc(100vh - 96px));
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    background: var(--ann-surface);
+    border: 1px solid var(--ann-border);
+    border-radius: var(--ann-radius-lg);
+    box-shadow: var(--ann-shadow);
+    backdrop-filter: var(--ann-backdrop);
+    -webkit-backdrop-filter: var(--ann-backdrop);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+html[data-theme="memphis"] .annotation-popover-card {
+    border-width: 2px;
+}
+
+.annotation-popover-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--ann-border);
+}
+
+.annotation-popover-item:last-child {
+    padding-bottom: 0;
+    border-bottom: none;
+}
+
+.annotation-popover-index {
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: var(--ann-text-muted);
+    min-width: 18px;
+    flex-shrink: 0;
+    padding-top: 1px;
+}
+
+.annotation-popover-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.annotation-popover-section {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.annotation-popover-label {
+    font-size: 0.76rem;
+    font-weight: 500;
+    color: var(--ann-text-muted);
+    line-height: 1.25;
+}
+
+.annotation-popover-value {
+    font-size: 0.84rem;
+    line-height: 1.42;
+    color: var(--ann-text);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
+
+.annotation-popover-value.is-muted {
+    color: var(--ann-text-muted);
+    font-style: italic;
+}
+
+.annotation-popover-item-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+    margin-left: 4px;
+}
+
+/* Keep fullsize image viewer above annotation portals (1040/1045) and below Bootstrap modals (1050) */
+#fullsizeContainer {
+    z-index: 1046;
+}
+
+/* ==========================================================================
+   Toast / Inline Notice for Limits or Scratchpad Guard
+   ========================================================================== */
+
+.annotation-toast {
+    position: fixed;
+    left: 50%;
+    bottom: calc(var(--chat-input-h, 96px) + 16px);
+    transform: translateX(-50%);
+    z-index: 1045;
+    max-width: min(460px, calc(100vw - 24px));
+    padding: 8px 14px;
+    border-radius: var(--ann-radius-md);
+    background: var(--ann-surface);
+    border: 1px solid var(--ann-border-strong);
+    color: var(--ann-text);
+    font-family: var(--ann-font);
+    font-size: 0.84rem;
+    box-shadow: var(--ann-shadow);
+    backdrop-filter: var(--ann-backdrop);
+    -webkit-backdrop-filter: var(--ann-backdrop);
+    pointer-events: none;
+}
+
+.annotation-toast[hidden] {
+    display: none !important;
+}
+
+/* ==========================================================================
+   Responsive & Reduced-Motion Refinements
+   ========================================================================== */
+
+@media (max-width: 768px) {
+    .annotation-composer-tray {
+        margin-bottom: 6px;
+    }
+
+    .annotation-selection-btn {
+        padding: 8px 14px;
+        min-height: 36px;
+    }
+
+    .annotation-icon-btn {
+        width: 34px;
+        height: 34px;
+    }
+
+    .annotation-popover-card,
+    .annotation-editor-popover {
+        width: min(360px, calc(100vw - 16px));
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .annotation-composer-pill,
+    .annotation-composer-clear,
+    mark.annotation-highlight,
+    .annotation-pin,
+    .message-annotations-pill,
+    .annotation-ref-chip,
+    .annotation-selection-btn,
+    .annotation-confirm-btn,
+    .annotation-icon-btn,
+    .annotation-btn-secondary,
+    .annotation-btn-primary {
+        transition: none !important;
+    }
+}

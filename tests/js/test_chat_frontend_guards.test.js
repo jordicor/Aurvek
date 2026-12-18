@@ -29,6 +29,49 @@ function extract(source, startMarker, endMarker) {
     return source.slice(start, end);
 }
 
+function loadBackgroundUpdates(source, context) {
+    vm.runInContext(extract(source, 'let backgroundUpdates = null;', 'function notifyConversationChannelControls()'), context);
+}
+
+test('background delivery retries HTTP and history failures before acknowledging its cursor', async () => {
+    const source = fs.readFileSync(chatPath, 'utf8');
+    const timers = [];
+    let requests = 0;
+    let refreshes = 0;
+    const context = vm.createContext({
+        AbortController, TextDecoder, queueMicrotask,
+        window: {applicationConversation: {id: 1}}, currentConversationId: 1, isLoading: false,
+        document: {getElementById: () => ({dataset: {streaming: 'false'}})},
+        conversationIdsMatch: (a, b) => String(a) === String(b),
+        console: {error() {}},
+        setTimeout: callback => { timers.push(callback); return timers.length; }, clearTimeout() {},
+        refreshActiveConversation: async () => ++refreshes === 1 ? null : {messages: [{id: 9}]},
+        fetch: async () => {
+            if (++requests === 1) return {ok: false, status: 503};
+            return {ok: true, body: new ReadableStream({start(controller) {
+                controller.enqueue(new TextEncoder().encode('data: 9\n\n'));
+            }})};
+        },
+    });
+    loadBackgroundUpdates(source, context);
+    vm.runInContext('followBackgroundUpdates(1, []);', context);
+    await new Promise(setImmediate);
+    assert.equal(timers.length, 1);
+    void timers.shift()();
+    await new Promise(setImmediate);
+    assert.equal(vm.runInContext('backgroundUpdates.after', context), 0);
+    assert.equal(vm.runInContext('backgroundUpdates.pending', context), true);
+    assert.equal(timers.length, 1);
+    void timers.shift()();
+    await new Promise(setImmediate);
+    assert.equal(requests, 3);
+    assert.equal(refreshes, 2);
+    assert.equal(vm.runInContext('backgroundUpdates.after', context), 9);
+    assert.equal(vm.runInContext('backgroundUpdates.pending', context), false);
+    await vm.runInContext('backgroundUpdates.reader.cancel();', context);
+    vm.runInContext('stopBackgroundUpdates();', context);
+});
+
 function classList() {
     const values = new Set();
     return {
@@ -340,6 +383,7 @@ test('paginated history shows the prompt card only at the beginning and preserve
     };
     createChatContext(context);
     vm.runInContext(extract(source, 'function showPromptInfo()', '// Model Selector functionality'), context);
+    loadBackgroundUpdates(source, context);
     vm.runInContext(extract(source, 'async function loadMessages(', 'function refreshActiveConversation()'), context);
 
     assert.ok(await context.loadMessages(91));
@@ -718,6 +762,7 @@ test('conversation navigation replaces provider health before the model header u
     vm.runInContext(extract(source, 'function conversationIdsMatch(', '// Auto-scroll state management'), context);
     vm.runInContext(extract(source, 'function providerHealthShouldSurface(', 'function escapeProviderHealthHtml('), context);
     vm.runInContext(extract(source, 'function getCurrentConversationLlmIdForUi()', 'function currentConversationUsesChatGptSubscription()'), context);
+    loadBackgroundUpdates(source, context);
     vm.runInContext(extract(source, 'async function loadMessages(', 'function refreshActiveConversation()'), context);
     vm.runInContext(`${extract(source, 'class ModelSelector {', 'class ExtensionSelector {')}; globalThis.ModelSelector = ModelSelector;`, context);
     const selector = Object.create(context.ModelSelector.prototype);
@@ -1375,6 +1420,7 @@ test('disabled-model refusals restore the draft without overwriting another chat
             hadOutgoingAttachments: true,
             discardUploadedRefs: () => cleanup.push('uploaded refs'),
             removeRetryEcho: () => cleanup.push('temporary messages'),
+            restoreOutgoingAnnotations: () => cleanup.push('annotations'),
             conversationIdsMatch: (left, right) => String(left) === String(right),
             document: {
                 getElementById: id => id === 'message-text' ? restoredDraft : null,
@@ -1382,7 +1428,12 @@ test('disabled-model refusals restore the draft without overwriting another chat
             },
         });
         assert.equal(vm.runInContext(`(function () { ${refusalBranch} })()`, context), null);
-        assert.deepEqual(cleanup, ['uploaded refs', 'temporary messages']);
+        assert.deepEqual(
+            cleanup,
+            activeId === 91
+                ? ['uploaded refs', 'temporary messages', 'annotations']
+                : ['uploaded refs', 'temporary messages']
+        );
         assert.equal(restoredDraft.value, activeId === 91 ? 'Unsent message' : 'Draft in another chat');
         assert.equal(context.isCurrentModelUnavailable(), activeId === 91);
         if (activeId === 91) assert.match(warnings.at(-1)[1], /Re-attach/);
@@ -1650,6 +1701,38 @@ test('folder chat keeps exact model identity and passes its payload on load', ()
     assert.equal(continueCalls[0][0], 2193);
     assert.equal(continueCalls[0][2], 'GPTSub');
     assert.equal(continueCalls[0][5], conversation);
+});
+
+test('renaming selects the full title and preserves Japanese composition and the chat draft', () => {
+    const source = fs.readFileSync(chatPath, 'utf8');
+    let restored = false;
+    const title = { textContent: 'Long title '.repeat(11).trim(), replaceWith() {} };
+    const input = Object.assign(new FakeElement('input'), {
+        focus() {}, setAttribute() {},
+        select() { this.selection = this.value; },
+        addEventListener(type, handler) { this[type] = handler; },
+        replaceWith(element) { restored = element === title; },
+    });
+    const context = createChatContext({
+        document: {
+            querySelector: () => ({ querySelector: () => title }),
+            createElement: () => input, addEventListener() {}, removeEventListener() {},
+        },
+        withSession: fn => fn, closeAllChatMenus() {},
+    });
+    vm.runInContext(extract(source, 'const renameConversation =', 'function createMenuLink(')
+        + '\nrenameConversation(5);', context);
+    assert.equal(input.selection, title.textContent);
+    input.selection = '';
+    const event = { preventDefault() {}, stopPropagation() { this.stopped = true; } };
+    input.keydown({ ...event, key: 'ArrowUp', altKey: true });
+    assert.equal(input.selection, title.textContent);
+    input.keydown({ ...event, key: 'Enter', isComposing: true });
+    assert.equal(restored, false);
+    const escape = { ...event, key: 'Escape' };
+    input.keydown(escape);
+    assert.equal(escape.stopped, true);
+    assert.equal(restored, true);
 });
 
 test('chat menus use one delegated outside-click listener', () => {
@@ -1933,4 +2016,214 @@ test('embedded text uses sponsor availability with a zero personal balance', () 
         assert.equal(context.messageInputContainer.style.display, available ? 'flex' : 'none');
         assert.equal(context.insufficientBalanceMessage.style.display, available ? 'none' : 'block');
     }
+});
+
+test('attachment previews render a per-item X remove button and ignore clicks while uploading', () => {
+    const source = fs.readFileSync(fileHandlingPath, 'utf8');
+    const makeEl = (tag) => {
+        const el = {
+            tagName: tag.toUpperCase(),
+            className: '',
+            children: [],
+            attributes: {},
+            listeners: {},
+            disabled: false,
+            parentElement: null,
+            classList: {
+                _set: new Set(),
+                add(c) { this._set.add(c); },
+                remove(c) { this._set.delete(c); },
+                toggle(c, force) {
+                    if (force) this._set.add(c);
+                    else this._set.delete(c);
+                },
+                contains(c) { return this._set.has(c); },
+            },
+            appendChild(child) {
+                child.parentElement = el;
+                el.children.push(child);
+                return child;
+            },
+            remove() {
+                if (!el.parentElement) return;
+                const idx = el.parentElement.children.indexOf(el);
+                if (idx >= 0) el.parentElement.children.splice(idx, 1);
+                el.parentElement = null;
+            },
+            setAttribute(k, v) { el.attributes[k] = String(v); },
+            addEventListener(type, fn) { el.listeners[type] = fn; },
+            querySelector(sel) {
+                const cls = sel.replace(/^\./, '');
+                for (const c of el.children) {
+                    if (String(c.className).split(/\s+/).includes(cls)) return c;
+                }
+                return null;
+            },
+        };
+        return el;
+    };
+
+    const previews = makeEl('div');
+    previews.classList.add('hidden');
+    const fileInput = { value: 'fakepath\\pic.png' };
+    const imgFile = { name: 'shot.png', type: 'image/png', size: 120 };
+    const pdfFile = { name: 'doc.pdf', type: 'application/pdf', size: 240 };
+    const txtFile = { name: 'notes.txt', type: 'text/plain', size: 80 };
+
+    const context = createChatContext({
+        window: {},
+        attachedFiles: [imgFile, pdfFile, txtFile],
+        document: {
+            createElement: makeEl,
+            getElementById(id) {
+                if (id === 'image-previews') return previews;
+                if (id === 'chat-files') return fileInput;
+                return null;
+            },
+        },
+        console,
+        Array,
+        Set,
+        WeakMap,
+        Promise,
+        Object,
+        Math,
+    });
+    vm.runInContext(source, context);
+
+    const imgWrap = context.window.appendImageAttachmentPreview(imgFile, 'data:image/png;base64,AA==');
+    const pdfWrap = context.window.appendPdfAttachmentPreview(pdfFile);
+    const txtWrap = context.window.appendTextAttachmentPreview(txtFile);
+
+    assert.equal(previews.children.length, 3);
+    assert.equal(previews.classList.contains('hidden'), false);
+    for (const wrap of [imgWrap, pdfWrap, txtWrap]) {
+        const btn = wrap.querySelector('.attachment-preview-remove');
+        assert.ok(btn, 'expected remove X button on preview');
+        assert.equal(btn.type, 'button');
+        assert.equal(typeof btn.listeners.click, 'function');
+    }
+
+    // Clicking the middle PDF's X removes only pdfFile and keeps the others.
+    let prevented = false;
+    let stopped = false;
+    pdfWrap.querySelector('.attachment-preview-remove').listeners.click({
+        preventDefault() { prevented = true; },
+        stopPropagation() { stopped = true; },
+    });
+    assert.equal(prevented, true);
+    assert.equal(stopped, true);
+    assert.deepEqual(context.attachedFiles, [imgFile, txtFile]);
+    assert.equal(previews.children.length, 2);
+    assert.equal(fileInput.value, '');
+    assert.equal(previews.classList.contains('hidden'), false);
+
+    // While uploading, clicking X is ignored and button is disabled.
+    context.setAttachmentBatchUploading([imgFile], true);
+    const imgBtn = imgWrap.querySelector('.attachment-preview-remove');
+    assert.equal(imgBtn.disabled, true);
+    imgBtn.listeners.click({ preventDefault() {}, stopPropagation() {} });
+    assert.deepEqual(context.attachedFiles, [imgFile, txtFile]);
+
+    // After upload finishes (or cancels), button re-enables and clicking removes the remaining items.
+    context.setAttachmentBatchUploading([imgFile], false);
+    assert.equal(imgBtn.disabled, false);
+    imgBtn.listeners.click({ preventDefault() {}, stopPropagation() {} });
+    txtWrap.querySelector('.attachment-preview-remove').listeners.click({ preventDefault() {}, stopPropagation() {} });
+    assert.deepEqual(context.attachedFiles, []);
+    assert.equal(previews.children.length, 0);
+    assert.equal(previews.classList.contains('hidden'), true);
+});
+
+test('scratchpad UI renders per-user thread_number while keeping global id for routing', () => {
+    const scratchpadPath = path.join(repoRoot, 'data', 'static', 'js', 'chat', 'scratchpad.js');
+    const source = fs.readFileSync(scratchpadPath, 'utf8');
+    assert.match(source, /function getThreadDisplayNumber\(threadId, threadObj\)/);
+    assert.match(source, /badge\.textContent = `#\$\{getThreadDisplayNumber\(threadId, \{ thread_number: threadNumber \}\)\}`/);
+    assert.match(source, /id: getThreadDisplayNumber\(state\.activeThreadId, cached\)/);
+    assert.match(source, /article\.dataset\.threadId = String\(thread\.id\)/);
+    assert.match(source, /article\.dataset\.threadNumber = String\(displayNumber\)/);
+});
+
+test('theme/language reload restores Scratchpad instead of falling back to external conversation', () => {
+    const themeMgrPath = path.join(repoRoot, 'data', 'static', 'js', 'themeManager.js');
+    const langPath = path.join(repoRoot, 'data', 'static', 'js', 'common', 'ui-language.js');
+    const themeMgrSource = fs.readFileSync(themeMgrPath, 'utf8');
+    const langSource = fs.readFileSync(langPath, 'utf8');
+    const mainSource = fs.readFileSync(mainPath, 'utf8');
+    const chatSource = fs.readFileSync(chatPath, 'utf8');
+
+    // ThemeManager and ui-language persist restoreScratchpad when Scratchpad is active.
+    assert.match(themeMgrSource, /window\.AurvekScratchpad\?\.isActive\?\.\(\)/);
+    assert.match(themeMgrSource, /localStorage\.setItem\('restoreScratchpad', '1'\)/);
+    assert.match(langSource, /root\.AurvekScratchpad\?\.isActive\?\.\(\)/);
+    assert.match(langSource, /localStorage\.setItem\('restoreScratchpad', '1'\)/);
+    assert.match(mainSource, /window\.__restoreScratchpadOnInit = true/);
+
+    // Execute processConversations in VM to verify it reopens Scratchpad even when external chats exist or list is empty.
+    const processFn = extract(chatSource, 'function processConversations(', 'function loadMoreConversations()');
+    let scratchpadOpenCount = 0;
+    let continuedIds = [];
+    let startedNew = 0;
+    const addedActiveIds = [];
+    const context = createChatContext({
+        window: {
+            __restoreScratchpadOnInit: true,
+            AurvekScratchpad: {
+                open() {
+                    scratchpadOpenCount += 1;
+                    return Promise.resolve();
+                },
+            },
+        },
+        currentConversationId: 99,
+        allConversationsLoaded: false,
+        oldestLoadedActivity: null,
+        oldestLoadedId: null,
+        limit: 20,
+        document: {
+            getElementById() { return { style: {} }; },
+            querySelector() { return null; },
+        },
+        addConversationElement(_conv, _name, activeId) { addedActiveIds.push(activeId); },
+        conversationHasExternalChannel(conv) { return Boolean(conv.external); },
+        conversationIdsMatch(a, b) { return String(a) === String(b); },
+        continueConversation(id) { continuedIds.push(id); return Promise.resolve(); },
+        startNewConversation() { startedNew += 1; return Promise.resolve(); },
+    });
+    vm.runInContext(processFn, context);
+
+    // Case 1: sidebar has external + normal chats, scratchpad is excluded from sidebar -> must reopen Scratchpad, NOT external chat 1.
+    context.processConversations([
+        { id: 1, chat_name: 'WhatsApp External', external: true, last_activity: '2026-12-17 06:00:00' },
+        { id: 2, chat_name: 'Normal Chat', external: false, last_activity: '2026-12-17 05:00:00' },
+    ], false, true);
+    assert.equal(scratchpadOpenCount, 1);
+    assert.deepEqual(continuedIds, []);
+    assert.deepEqual(addedActiveIds, [null, null]);
+    assert.equal(context.window.__restoreScratchpadOnInit, false);
+
+    // Case 2: brand-new user with zero normal conversations -> must reopen Scratchpad, NOT startNewConversation.
+    context.window.__restoreScratchpadOnInit = true;
+    context.processConversations([], false, true);
+    assert.equal(scratchpadOpenCount, 2);
+    assert.equal(startedNew, 0);
+});
+
+test('scratchpad prompt selector wires PATCH sync, thread auto-sync, outgoing formData, and paid-prompt balance guard', () => {
+    const scratchpadPath = path.join(repoRoot, 'data', 'static', 'js', 'chat', 'scratchpad.js');
+    const scratchpadSource = fs.readFileSync(scratchpadPath, 'utf8');
+    const chatSource = fs.readFileSync(chatPath, 'utf8');
+    const mainSource = fs.readFileSync(mainPath, 'utf8');
+
+    assert.match(scratchpadSource, /fetchFn\('\/api\/scratchpad\/prompt', \{/);
+    assert.match(scratchpadSource, /enqueueConversationModelMutation\(task\)/);
+    assert.match(scratchpadSource, /selectPrompt\(threadPromptId, \{ updateDefault: false, silent: true \}\)/);
+    assert.match(scratchpadSource, /selectPrompt\(state\.defaultPromptId, \{ updateDefault: false, silent: true \}\)/);
+    assert.match(scratchpadSource, /promptId: state\.selectedPromptId/);
+    assert.match(scratchpadSource, /isPaidPrompt: \(\) => Boolean\(state\.active && state\.conversationData\?\.is_paid\)/);
+    assert.match(chatSource, /formData\.append\(\s*'scratchpad_prompt_id',\s*scratchpadTurn\.promptId === null \? 'none' : String\(scratchpadTurn\.promptId\)/);
+    assert.match(chatSource, /window\.AurvekScratchpad\?\.closePromptMenu\?\.\(\)/);
+    assert.match(mainSource, /window\.AurvekScratchpad\?\.isActive\?\.\(\)/);
+    assert.match(mainSource, /window\.AurvekScratchpad\.isPaidPrompt\?\.\(\)/);
 });

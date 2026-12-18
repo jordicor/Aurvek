@@ -9,5 +9,8 @@
   "model_number": "モデル{number}",
   "pdf_attached": "[添付PDF: {filename}（{pages}ページ）]",
   "file_content": "[アップロードされたファイルの内容: {filename}（{lines}行）]",
-  "file_unavailable": "[添付ファイル: {filename} -- 内容を取得できません]"
+  "file_unavailable": "[添付ファイル: {filename} -- 内容を取得できません]",
+  "annotation_label": "注釈",
+  "annotation_selected_text": "選択したテキスト",
+  "annotation_user_comment": "ユーザーのコメント"
 }

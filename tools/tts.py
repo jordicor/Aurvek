@@ -22,6 +22,7 @@ from database import get_db_connection
 
 # Own libraries
 from models import User, ConnectionManager
+from chat.services.annotations import format_annotation_markers_for_plain_text
 from tools.tts_load_balancer import get_elevenlabs_key
 from tools.tts_config import get_tts_profile, TTSProfile, format_to_pydub
 from tools.voice_sync import mark_voice_deprecated
@@ -88,7 +89,7 @@ class TTSBillingAdapter(Protocol):
     ) -> None: ...
 
 
-def process_plain_text(text):
+def process_plain_text(text, *, annotation_label: str = "Annotation"):
     #logger.debug(f"entra en process_plain_text: {text}")
     # Decode HTML entities
     text = html.unescape(text)
@@ -112,6 +113,11 @@ def process_plain_text(text):
     
     # Get the clean text
     clean_text = soup.get_text()
+    clean_text = format_annotation_markers_for_plain_text(
+        clean_text,
+        label=annotation_label,
+        preserve_code_blocks=False,
+    )
 
     # Process Markdown
     # Replace Markdown links including the domain
@@ -194,11 +200,20 @@ async def insert_tts_break(text, min_length=50, max_length=90, look_ahead=30):
 
     return chunks
 
-def process_text_for_tts(message):
+def process_text_for_tts(message, *, annotation_label: str = "Annotation"):
     try:
         # Try to parse message as JSON
         message_data = orjson.loads(message)
         
+        if isinstance(message_data, dict) and message_data.get("multi_ai") and isinstance(message_data.get("responses"), list):
+            processed_parts = []
+            for resp in message_data["responses"]:
+                if isinstance(resp, dict) and not resp.get("error") and resp.get("content"):
+                    cleaned = process_plain_text(str(resp["content"]), annotation_label=annotation_label)
+                    if cleaned:
+                        processed_parts.append(cleaned)
+            return " ".join(processed_parts)
+
         # Check if message_data is a list/dict that we can iterate over
         if isinstance(message_data, (list, dict)):
             processed_parts = []
@@ -208,7 +223,9 @@ def process_text_for_tts(message):
             for item in items:
                 if isinstance(item, dict):
                     if item.get('type') == 'text':
-                        processed_parts.append(process_plain_text(item['text']))
+                        processed_parts.append(
+                            process_plain_text(item['text'], annotation_label=annotation_label)
+                        )
                     elif item.get('type') == 'image_url':
                         processed_parts.append("IMAGE")
                     elif item.get('type') == 'audio_url':
@@ -222,15 +239,15 @@ def process_text_for_tts(message):
             return ' '.join(processed_parts)
         else:
             # If message_data is not iterable, treat it as plain text
-            return process_plain_text(str(message_data))
+            return process_plain_text(str(message_data), annotation_label=annotation_label)
 
     except orjson.JSONDecodeError:
         # If not JSON, treat as plain text
-        return process_plain_text(message)
+        return process_plain_text(message, annotation_label=annotation_label)
     except Exception as e:
         # Log the error and return the message as plain text
         logger.error(f"Error processing text for TTS: {str(e)}")
-        return process_plain_text(str(message))
+        return process_plain_text(str(message), annotation_label=annotation_label)
 
 
 @dataclass(frozen=True)
@@ -863,7 +880,10 @@ async def handle_tts_request(
             return None, "Conversation ID not found or not available"
 
         if text:
-            text = process_text_for_tts(text)
+            text = process_text_for_tts(
+                text,
+                annotation_label=ui_translator.t("exports.annotation_label"),
+            )
 
         try:
             if not sample_voice_id:

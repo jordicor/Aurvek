@@ -22,7 +22,7 @@ keywords:
 required_role: public
 tool_visible: true
 approval_status: approved
-last_reviewed: 2026-09-03
+last_reviewed: 2026-12-16
 ---
 
 ## Short answer
@@ -40,7 +40,7 @@ Aurvek is an AI chat platform for desktop and mobile browsers.
 7. **Talk in real time** through **AI Voice** in your browser, or use **Call me** for an actual telephone call.
 8. **Search the web** from within conversations. The AI can look up current information using native search or Perplexity.
 9. **Export conversations** to PDF (full formatted document) or MP3 (audio narration of the conversation).
-10. **Organize chats** with folders, bookmarks, message search across all conversations, and conversation branching (fork from any message).
+10. **Organize and annotate chats** with inline message annotations (**Add to chat**), folders, bookmarks, message search, and branching.
 11. **Compare AI models** side by side with Multi-AI mode (send one message, get responses from 2-4 models).
 12. **Customize the look** with 13 visual themes.
 13. **Use your own API keys** (BYOK) if your account allows it.
@@ -58,5 +58,6 @@ Aurvek is an AI chat platform for desktop and mobile browsers.
 - limitations_free_models
 - plus_menu_overview
 - phone_calls_usage
+- chat_annotations
 - chat_export_pdf
 - chat_export_mp3

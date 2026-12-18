@@ -38,6 +38,13 @@ from ai_runtime.multi_ai.service import create_multi_ai_response
 from ai_runtime.provider_health import provider_from_machine, touch_provider_activity
 from log_config import logger
 from models import User
+from chat.services.annotations import (
+    AnnotationValidationError,
+    deserialize_annotations,
+    has_annotations_column,
+    parse_and_validate_annotations,
+    resolve_referenced_annotations_for_payloads,
+)
 from chat.services.attachment_uploads import parse_attachment_refs_value
 from chat.services.avatar_urls import get_signed_bot_avatar_urls
 from chat.services.file_inputs import is_text_file
@@ -61,6 +68,51 @@ from integrations.embed.context import is_embed_request
 from chat.services.localization import chat_text, chat_error, chat_translator, localize_chat_response
 
 router = APIRouter()
+
+
+@router.get("/api/conversations/{conversation_id}/background-updates")
+async def background_updates(conversation_id: int, current_user: User = Depends(get_current_user),
+                             after_id: int = Query(0, ge=0)):
+    """Send only a message cursor; the ordinary history route renders content."""
+    if current_user is None:
+        return unauthenticated_response()
+    async with get_db_connection(readonly=True) as connection:
+        try:
+            scope = await authorize_application_read(connection, conversation_id, current_user.id)
+            if scope is None:
+                raise EmbedError("not_found", 404)
+        except EmbedError as exc:
+            return JSONResponse({"error_code": exc.code}, status_code=exc.status_code)
+
+    async def stream():
+        import asyncio
+        from integrations.applications.conversation_events import listen
+        cursor = after_id
+        async with listen(conversation_id) as changed:
+            while True:
+                changed.clear()
+                async with get_db_connection(readonly=True) as connection:
+                    try:
+                        live = await authorize_application_read(connection, conversation_id, current_user.id)
+                    except EmbedError:
+                        return
+                    if live is None or live.app_id != scope.app_id:
+                        return
+                    row = await (await connection.execute("""SELECT MAX(assistant_message_id)
+                        FROM APPLICATION_BACKGROUND_TURNS WHERE app_id=? AND conversation_id=?""",
+                        (scope.app_id, conversation_id))).fetchone()
+                if row and row[0] is not None and row[0] > cursor:
+                    cursor = row[0]
+                    yield f"data: {cursor}\n\n"
+                while not changed.is_set():
+                    try:
+                        await asyncio.wait_for(changed.wait(), 20)
+                    except asyncio.TimeoutError:
+                        # Transport heartbeat, no model or database polling.
+                        yield ": keepalive\n\n"
+
+    return StreamingResponse(stream(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 
 def _reasoning_selection_from_form(
@@ -122,6 +174,7 @@ async def build_message_payloads(
     can_admin_view: bool = False,
     application=None,
     phone_metadata: dict | None = None,
+    rows_are_contiguous: bool = True,
 ) -> list[dict]:
     """Render stored message rows into public chat payloads, keeping row order.
 
@@ -161,6 +214,11 @@ async def build_message_payloads(
         original_recordings = await load_original_recordings(
             conn, application, message_ids,
             conversation_id=conversation_id, user_id=owner_user_id,
+        )
+        referenced_annotations = await resolve_referenced_annotations_for_payloads(
+            conn,
+            [row for row, _message in render_rows],
+            rows_are_contiguous=rows_are_contiguous,
         )
 
     payloads = []
@@ -202,6 +260,15 @@ async def build_message_payloads(
                 msg_data["citations"] = orjson.loads(row["citations_json"])
             except (orjson.JSONDecodeError, Exception):
                 pass
+        if row["type"] == "user":
+            raw_annotations_json = (
+                row["annotations_json"] if "annotations_json" in row.keys() else None
+            )
+            parsed_row_annotations = deserialize_annotations(raw_annotations_json)
+            if parsed_row_annotations:
+                msg_data["annotations"] = parsed_row_annotations
+        elif message_id in referenced_annotations:
+            msg_data["referenced_annotations"] = referenced_annotations[message_id]
         payloads.append(msg_data)
     return payloads
 
@@ -279,13 +346,18 @@ async def get_messages(
         conv_row = await cursor.fetchone()
 
         fetch_limit = limit + 1
+        annotations_select = (
+            "m.annotations_json"
+            if await has_annotations_column(conn)
+            else "NULL AS annotations_json"
+        )
         if before_id is not None:
             await cursor.execute(
-                """
+                f"""
                 SELECT m.id AS message_id, m.conversation_id, m.user_id, u.username,
                        m.message, m.type, strftime('%Y-%m-%d %H:%M:%S', m.date) as date_utc,
                        m.is_bookmarked, m.llm_id, l.machine AS llm_machine, l.model AS llm_model,
-                       m.citations_json, m.thread_id
+                       m.citations_json, {annotations_select}, m.thread_id
                 FROM MESSAGES m
                 LEFT JOIN USERS u ON m.user_id = u.id
                 LEFT JOIN LLM l ON m.llm_id = l.id
@@ -297,11 +369,11 @@ async def get_messages(
             )
         else:
             await cursor.execute(
-                """
+                f"""
                 SELECT m.id AS message_id, m.conversation_id, m.user_id, u.username,
                        m.message, m.type, strftime('%Y-%m-%d %H:%M:%S', m.date) as date_utc,
                        m.is_bookmarked, m.llm_id, l.machine AS llm_machine, l.model AS llm_model,
-                       m.citations_json, m.thread_id
+                       m.citations_json, {annotations_select}, m.thread_id
                 FROM MESSAGES m
                 LEFT JOIN USERS u ON m.user_id = u.id
                 LEFT JOIN LLM l ON m.llm_id = l.id
@@ -384,7 +456,9 @@ async def get_messages(
     empty_user_ids = [
         row["message_id"]
         for row in rows
-        if row["type"] == "user" and (not row["message"] or not row["message"].strip())
+        if row["type"] == "user"
+        and (not row["message"] or not row["message"].strip())
+        and not row["annotations_json"]
     ]
     if empty_user_ids:
         logger.warning(
@@ -543,6 +617,8 @@ async def save_message(
     attachment_refs: Optional[str] = Form(None),
     expected_llm_id: Optional[int] = Form(None),
     thread_id: Optional[int] = Form(None),
+    scratchpad_prompt_id: Optional[str] = Form(None),
+    annotations: Optional[str] = Form(None),
 ):
     logger.info("enters in save_message (wrapper)")
     if current_user is None:
@@ -578,6 +654,8 @@ async def save_message(
             )
 
         is_scratchpad = await is_scratchpad_conversation(conn, conversation_id)
+        parsed_scratchpad_prompt_explicit = False
+        parsed_scratchpad_prompt_id: Optional[int] = None
         if is_scratchpad:
             if (
                 application is not None
@@ -597,6 +675,26 @@ async def save_message(
                     },
                     status_code=400,
                 )
+            if scratchpad_prompt_id is not None:
+                raw_sp_prompt = scratchpad_prompt_id.strip()
+                parsed_scratchpad_prompt_explicit = True
+                if raw_sp_prompt == "" or raw_sp_prompt.lower() == "none":
+                    parsed_scratchpad_prompt_id = None
+                else:
+                    try:
+                        parsed_pid = int(raw_sp_prompt)
+                    except ValueError:
+                        parsed_pid = 0
+                    if parsed_pid <= 0:
+                        return JSONResponse(
+                            content={
+                                "success": False,
+                                "error_code": "invalid_request",
+                                "message": chat_error(current_user, "invalid_request"),
+                            },
+                            status_code=400,
+                        )
+                    parsed_scratchpad_prompt_id = parsed_pid
             if thread_id is not None:
                 try:
                     await validate_scratchpad_thread(
@@ -614,7 +712,7 @@ async def save_message(
                         },
                         status_code=exc.status_code,
                     )
-        elif thread_id is not None:
+        elif thread_id is not None or scratchpad_prompt_id is not None:
             return JSONResponse(
                 content={
                     "success": False,
@@ -636,6 +734,18 @@ async def save_message(
         parsed_attachment_refs = parse_attachment_refs_value(attachment_refs)
     except ValueError as exc:
         return JSONResponse(content={"success": False, "message": chat_error(current_user, "invalid_reasoning_selection" if isinstance(exc, ReasoningValidationError) else "upload_invalid")}, status_code=400)
+
+    try:
+        parsed_annotations = parse_and_validate_annotations(annotations)
+    except AnnotationValidationError as exc:
+        return JSONResponse(
+            content={
+                "success": False,
+                "error_code": exc.error_code,
+                "message": chat_error(current_user, exc.error_code),
+            },
+            status_code=400,
+        )
 
     foreground_turn = await capture_non_phone_channel_turn(
         conversation_id=conversation_id,
@@ -825,9 +935,14 @@ async def save_message(
                 if decompressor.unconsumed_tail:
                     return JSONResponse(content={"error": chat_text(current_user, "message_too_large")}, status_code=400)
                 multi_user_message = decompressed.decode("utf-8")
-            elif text_plain:
+            elif text_plain is not None:
                 multi_user_message = text_plain
+            elif parsed_annotations:
+                multi_user_message = ""
             else:
+                return JSONResponse(content={"error": chat_text(current_user, "message_required")}, status_code=400)
+
+            if not multi_user_message.strip() and not parsed_annotations:
                 return JSONResponse(content={"error": chat_text(current_user, "message_required")}, status_code=400)
 
             response_awaitable = create_multi_ai_response(
@@ -839,6 +954,7 @@ async def save_message(
                 reasoning_selection=requested_reasoning,
                 user_api_keys=user_api_keys,
                 channel_context=foreground_turn.context,
+                annotations=parsed_annotations,
             )
             if application is not None:
                 response = await response_awaitable
@@ -910,6 +1026,9 @@ async def save_message(
             expected_llm_id=expected_llm_id,
             channel_context=foreground_turn.context,
             thread_id=thread_id,
+            scratchpad_prompt_id=parsed_scratchpad_prompt_id,
+            scratchpad_prompt_explicit=parsed_scratchpad_prompt_explicit,
+            annotations=parsed_annotations,
         )
     if application is not None:
         # The canonical runtime admits app funding before taking its payer lease.

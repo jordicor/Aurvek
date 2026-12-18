@@ -26,7 +26,7 @@ _PRIVACY_COLUMNS: dict[str, str] = {
     "incognito_closed_at": "incognito_closed_at TEXT",
 }
 
-_PRIVACY_SCHEMA_VERSION = 2
+_PRIVACY_SCHEMA_VERSION = 4
 _privacy_schema_ready: set[tuple[str, int]] = set()
 _privacy_schema_lock = asyncio.Lock()
 _DEFAULT_DATABASE_CONNECTION_FACTORY = database.get_db_connection

@@ -46,6 +46,8 @@ def _finish_generation_if_idle(active: ActiveGeneration) -> asyncio.Task | None:
         watcher.cancel()
     if _active.get(active.conversation_id) is active:
         del _active[active.conversation_id]
+        from integrations.applications.activity import notify_activity_changed
+        notify_activity_changed(active.conversation_id)
     return watcher
 
 
@@ -114,16 +116,18 @@ async def track_embed_generation(principal):
     if str(principal.delegated_session_id) in _ended_sessions:
         raise HTTPException(status_code=401, detail="unauthenticated")
     conversation_id = int(principal.conversation_id)
-    from integrations.applications.activity import check_application_admission
-    check_application_admission(conversation_id)
-    # No await between the admission check and insertion: one event loop/worker.
-    if conversation_id in _active:
-        raise HTTPException(status_code=409, detail="activity_in_progress")
-    active = ActiveGeneration(
-        conversation_id, int(principal.user_id), str(principal.delegated_session_id),
-        principal=principal,
-    )
-    _active[conversation_id] = active
+    from integrations.applications.activity import check_application_admission, priority_admission
+    async with priority_admission(conversation_id):
+        await _revalidate(principal)
+        check_application_admission(conversation_id)
+        # No await between the admission check and insertion: one event loop/worker.
+        if conversation_id in _active:
+            raise HTTPException(status_code=409, detail="activity_in_progress")
+        active = ActiveGeneration(
+            conversation_id, int(principal.user_id), str(principal.delegated_session_id),
+            principal=principal,
+        )
+        _active[conversation_id] = active
     watcher = asyncio.create_task(_watch_access(principal, active))
     active.watcher = watcher
     token = _current_generation.set(active)

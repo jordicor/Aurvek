@@ -172,8 +172,9 @@ function makeFixture() {
             error() {},
             success() {},
         },
-        secureFetch: (...args) => wellbeingFetch(...args),
-        fetch: (...args) => passwordFetch(...args),
+        secureFetch: (url, options) => url === '/api/change-password'
+            ? passwordFetch(url, options)
+            : wellbeingFetch(url, options),
         requestAnimationFrame: callback => callback(),
         queueMicrotask,
         setTimeout() {},

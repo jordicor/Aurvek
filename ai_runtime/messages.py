@@ -96,12 +96,26 @@ from ai_runtime.channel_turns import (
 from ai_runtime.persistence.messages import (
     _current_scratchpad_turn,
     ScratchpadTurnContext,
+    bind_annotations_turn,
     bind_scratchpad_turn,
+    current_annotations_turn,
     current_scratchpad_turn,
     persistence_error_payload,
     persistence_result_payload,
     save_content_to_db,
     save_interrupted_channel_turn,
+)
+from chat.services.annotations import (
+    AnnotationValidationError,
+    build_annotations_system_instruction,
+    context_messages_have_annotations,
+    deserialize_annotations,
+    extract_annotation_preview_text,
+    format_message_with_annotations,
+    has_annotations_column,
+    inject_annotations_into_context_message,
+    parse_and_validate_annotations,
+    serialize_annotations,
 )
 from chat.services.scratchpad import (
     SCRATCHPAD_UNAVAILABLE_CODE,
@@ -351,6 +365,9 @@ async def process_save_message(
     runtime_llm_id: Optional[int] = None,
     channel_context: ChannelContext | None = None,
     thread_id: Optional[int] = None,
+    scratchpad_prompt_id: Optional[int] = None,
+    scratchpad_prompt_explicit: bool = False,
+    annotations: Optional[str | list[dict]] = None,
 ):
     """
     Pure business logic function for processing and saving messages.
@@ -408,6 +425,15 @@ async def process_save_message(
     except ValueError as exc:
         return JSONResponse(content={'success': False, 'message': str(exc)}, status_code=400)
 
+    try:
+        parsed_annotations = parse_and_validate_annotations(annotations)
+    except AnnotationValidationError as exc:
+        return JSONResponse(
+            content={'success': False, 'error_code': exc.error_code, 'message': str(exc)},
+            status_code=400,
+        )
+    annotations_json = serialize_annotations(parsed_annotations)
+
     if (files or attachment_refs) and not current_user.can_send_files:
         return JSONResponse(
             content={'error_code': 'file_uploads_disabled', 'success': False, 'message': 'File uploads are not enabled for your account'},
@@ -462,14 +488,17 @@ async def process_save_message(
                 return JSONResponse(content={'error_code': 'message_too_large', 'success': False, 'message': 'Decompressed message exceeds size limit'}, status_code=400)
 
             user_message = decompressed.decode('utf-8')
+        elif parsed_annotations:
+            user_message = ""
         else:
             raise ValueError("[process_save_message] - No message provided")
 
-        # Reject empty messages when no files are attached
-        if (not user_message or not user_message.strip()) and not files and not attachment_refs:
+        # Reject empty messages when no files or annotations are attached
+        if (not user_message or not user_message.strip()) and not files and not attachment_refs and not parsed_annotations:
             raise ValueError("Message content cannot be empty")
 
-        message_size = len(user_message.encode('utf-8'))
+        formatted_user_text = format_message_with_annotations(user_message, parsed_annotations)
+        message_size = len(formatted_user_text.encode('utf-8'))
         perf_trace.mark(
             "message_parsed",
             message_chars=len(user_message),
@@ -582,6 +611,16 @@ async def process_save_message(
 
         conversation_incognito = bool(conversation_incognito)
         conversation_scratchpad = await is_scratchpad_conversation(conn_ro, conversation_id)
+        if not conversation_scratchpad and scratchpad_prompt_explicit:
+            return await _attachment_json_error_response(
+                {
+                    "success": False,
+                    "error_code": SCRATCHPAD_UNAVAILABLE_CODE,
+                    "message": ui_translator.t(f"chat_errors.{SCRATCHPAD_UNAVAILABLE_CODE}"),
+                },
+                status_code=400,
+            )
+
         if conversation_scratchpad:
             role_cursor = await conn_ro.execute(
                 "SELECT role_id FROM CONVERSATIONS WHERE id = ?",
@@ -594,6 +633,8 @@ async def process_save_message(
                 enable_moderation = 0
                 prompt_is_paid = 0
                 gransabio_enabled_col = 0
+            else:
+                effective_prompt_id = int(role_row[0])
 
         if is_locked:
             logger.info(f"Ignored message to conversation ID {conversation_id}, Locked state: {is_locked}")
@@ -627,9 +668,10 @@ async def process_save_message(
                     },
                     status_code=403,
                 )
+            validated_sp_thread: dict | None = None
             if thread_id is not None:
                 try:
-                    await validate_scratchpad_thread(
+                    validated_sp_thread = await validate_scratchpad_thread(
                         conn_ro,
                         thread_id=thread_id,
                         conversation_id=conversation_id,
@@ -644,6 +686,83 @@ async def process_save_message(
                         },
                         status_code=exc.status_code,
                     )
+            if scratchpad_prompt_explicit:
+                effective_prompt_id = int(scratchpad_prompt_id) if scratchpad_prompt_id is not None else None
+            elif validated_sp_thread is not None:
+                effective_prompt_id = (
+                    int(validated_sp_thread["prompt_id"])
+                    if validated_sp_thread.get("prompt_id") is not None
+                    else None
+                )
+
+            if effective_prompt_id is None:
+                enable_moderation = 0
+                prompt_is_paid = 0
+                gransabio_enabled_col = 0
+            else:
+                sp_prompt_cur = await conn_ro.execute(
+                    """
+                    SELECT COALESCE(enable_moderation, 0),
+                           COALESCE(is_paid, 0),
+                           COALESCE(gransabio_enabled, 0),
+                           forced_llm_id,
+                           allowed_llms
+                    FROM PROMPTS
+                    WHERE id = ?
+                    """,
+                    (effective_prompt_id,),
+                )
+                sp_prompt_row = await sp_prompt_cur.fetchone()
+                if sp_prompt_row is None:
+                    return await _attachment_json_error_response(
+                        {
+                            "success": False,
+                            "error_code": "prompt_not_found",
+                            "message": ui_translator.t("chat_errors.prompt_not_found"),
+                        },
+                        status_code=404,
+                    )
+                if channel_context.application is None:
+                    from prompts import can_user_access_prompt
+                    if not await can_user_access_prompt(current_user, effective_prompt_id, await conn_ro.cursor()):
+                        return await _attachment_json_error_response(
+                            {"success": False, "error_code": "prompt_access_denied", "message": "Access denied to this prompt."},
+                            status_code=403,
+                        )
+                enable_moderation = sp_prompt_row[0]
+                prompt_is_paid = sp_prompt_row[1]
+                gransabio_enabled_col = sp_prompt_row[2]
+                sp_forced_llm_id = int(sp_prompt_row[3]) if sp_prompt_row[3] is not None else None
+                sp_allowed_llms = None
+                if sp_prompt_row[4]:
+                    try:
+                        parsed_allowed = orjson.loads(sp_prompt_row[4])
+                        if isinstance(parsed_allowed, list):
+                            sp_allowed_llms = [int(x) for x in parsed_allowed if isinstance(x, (int, str)) and str(x).isdigit()]
+                    except orjson.JSONDecodeError:
+                        sp_allowed_llms = None
+                if sp_forced_llm_id is not None and int(conversation_llm_id) != sp_forced_llm_id:
+                    return await _attachment_json_error_response(
+                        {
+                            "success": False,
+                            "error_code": "conversation_model_changed",
+                            "message": ui_translator.t("chat_errors.conversation_model_changed"),
+                            "llm_id": int(conversation_llm_id),
+                            "model": model,
+                        },
+                        status_code=409,
+                    )
+                if sp_forced_llm_id is None and sp_allowed_llms and int(conversation_llm_id) not in sp_allowed_llms:
+                    return await _attachment_json_error_response(
+                        {
+                            "success": False,
+                            "error_code": "conversation_model_changed",
+                            "message": ui_translator.t("chat_errors.conversation_model_changed"),
+                            "llm_id": int(conversation_llm_id),
+                            "model": model,
+                        },
+                        status_code=409,
+                    )
             if bool(gransabio_enabled_col) or machine == "GranSabio":
                 return await _attachment_json_error_response(
                     {
@@ -654,7 +773,7 @@ async def process_save_message(
                     status_code=400,
                 )
 
-        if effective_prompt_id and channel_context.application is None:
+        if effective_prompt_id and not conversation_scratchpad and channel_context.application is None:
             from prompts import can_user_access_prompt
             if not await can_user_access_prompt(current_user, effective_prompt_id, await conn_ro.cursor()):
                 return await _attachment_json_error_response(
@@ -905,7 +1024,7 @@ async def process_save_message(
 
         logger.debug(f"text en process_save_message: {user_message}")
 
-        input_tokens = estimate_message_tokens(user_message)
+        input_tokens = estimate_message_tokens(formatted_user_text)
         pdf_pages_in_request = 0
         pdf_range_requested_preflight = pdf_page_start is not None or pdf_page_end is not None
         pdf_file_count = 0
@@ -1303,14 +1422,31 @@ async def process_save_message(
             byok=bool(is_byok),
         )
 
+        annotations_col_exists = await has_annotations_column(conn_ro)
+        if parsed_annotations and not annotations_col_exists:
+            logger.error(
+                "[process_save_message] Rejecting annotated message for conversation %s: MESSAGES.annotations_json column missing",
+                conversation_id,
+            )
+            return await _attachment_json_error_response(
+                {
+                    "success": False,
+                    "error_code": "persistence_error",
+                    "message": "Annotations storage is not initialized yet.",
+                },
+                status_code=503,
+            )
+        annotations_select = (
+            "annotations_json" if annotations_col_exists else "NULL AS annotations_json"
+        )
         if conversation_scratchpad:
             warmup_hit = False
             if thread_id is None:
                 context_messages_dicts = []
             else:
                 async with conn_ro.execute(
-                    '''
-                    SELECT id, message, type
+                    f'''
+                    SELECT id, message, type, {annotations_select}
                     FROM messages
                     WHERE conversation_id = ?
                     AND thread_id = ?
@@ -1320,14 +1456,21 @@ async def process_save_message(
                 ) as cursor:
                     context_messages = await cursor.fetchall()
 
-                context_messages_dicts = [
-                    {
-                        "id": int(msg[0]),
-                        "message": parse_stored_message(custom_unescape(msg[1])),
-                        "type": msg[2],
-                    }
-                    for msg in context_messages
-                ]
+                context_messages_dicts = []
+                for msg in context_messages:
+                    parsed_msg = parse_stored_message(custom_unescape(msg[1]))
+                    row_anns = msg[3] if msg[2] == "user" else None
+                    has_row_anns = bool(deserialize_annotations(row_anns))
+                    if has_row_anns:
+                        parsed_msg = inject_annotations_into_context_message(parsed_msg, row_anns)
+                    context_messages_dicts.append(
+                        {
+                            "id": int(msg[0]),
+                            "message": parsed_msg,
+                            "type": msg[2],
+                            "has_annotations": has_row_anns,
+                        }
+                    )
                 context_messages_dicts = flatten_multi_ai_context(context_messages_dicts)
         else:
             warmup_state = {
@@ -1354,8 +1497,8 @@ async def process_save_message(
                 )
             else:
                 async with conn_ro.execute(
-                    '''
-                    SELECT id, message, type
+                    f'''
+                    SELECT id, message, type, {annotations_select}
                     FROM messages
                     WHERE conversation_id = ?
                     AND date >= ?
@@ -1364,14 +1507,21 @@ async def process_save_message(
                 ) as cursor:
                     context_messages = await cursor.fetchall()
 
-                context_messages_dicts = [
-                    {
-                        "id": int(msg[0]),
-                        "message": parse_stored_message(custom_unescape(msg[1])),
-                        "type": msg[2],
-                    }
-                    for msg in context_messages
-                ]
+                context_messages_dicts = []
+                for msg in context_messages:
+                    parsed_msg = parse_stored_message(custom_unescape(msg[1]))
+                    row_anns = msg[3] if msg[2] == "user" else None
+                    has_row_anns = bool(deserialize_annotations(row_anns))
+                    if has_row_anns:
+                        parsed_msg = inject_annotations_into_context_message(parsed_msg, row_anns)
+                    context_messages_dicts.append(
+                        {
+                            "id": int(msg[0]),
+                            "message": parsed_msg,
+                            "type": msg[2],
+                            "has_annotations": has_row_anns,
+                        }
+                    )
                 context_messages_dicts = flatten_multi_ai_context(context_messages_dicts)
         perf_trace.mark(
             "history_loaded",
@@ -1635,12 +1785,15 @@ async def process_save_message(
             message_list_to_send.append(image_content_to_send)
 
         if user_message:
-            message_content = {
+            message_list_to_save.append({
                 "type": "text",
-                "text": user_message
-            }
-            message_list_to_save.append(message_content)
-            message_list_to_send.append(message_content)
+                "text": user_message,
+            })
+        if formatted_user_text:
+            message_list_to_send.append({
+                "type": "text",
+                "text": formatted_user_text,
+            })
 
         if storage_quota_skip is not None and not message_list_to_send:
             # Media-only message whose every attachment was quota-rejected:
@@ -1661,11 +1814,15 @@ async def process_save_message(
                 headers=_storage_quota_skip_headers(storage_quota_skip),
             )
 
-        message_to_save = orjson.dumps(message_list_to_save).decode()
+        message_to_save = (
+            orjson.dumps(message_list_to_save).decode()
+            if message_list_to_save
+            else user_message
+        )
     else:
         logger.debug("NO has file")
         message_to_save = user_message
-        message_list_to_send = user_message
+        message_list_to_send = formatted_user_text
 
     current_time = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")
 
@@ -1733,12 +1890,17 @@ async def process_save_message(
 
     updated_chat_name = None
 
-    if chat_name is None and not conversation_scratchpad:
+    if chat_name is None and not conversation_scratchpad and not message_flagged:
         try:
             # Try to load message_to_save as JSON
             message_list = orjson.loads(message_to_save)
-            # Find the first element that is type 'text'
-            message_text = next((m['text'] for m in message_list if m.get('type') == 'text'), '')
+            if isinstance(message_list, list) and message_list and all(
+                isinstance(m, dict) and isinstance(m.get("type"), str) for m in message_list
+            ):
+                # Find the first element that is type 'text'
+                message_text = next((str(m.get('text', '')) for m in message_list if m.get('type') == 'text'), '')
+            else:
+                message_text = message_to_save
         except (orjson.JSONDecodeError, TypeError, ValueError):
             # If not valid JSON, use message_to_save directly
             message_text = message_to_save
@@ -1747,7 +1909,10 @@ async def process_save_message(
         message_text = re.sub(r'<[^>]+>', '', message_text)
         message_text = message_text[:120]
 
-        updated_chat_name = message_text
+        updated_chat_name = message_text.strip()
+
+        if not updated_chat_name and parsed_annotations:
+            updated_chat_name = extract_annotation_preview_text(parsed_annotations, 120)
 
         if not updated_chat_name and message_list_to_save:
             for block in message_list_to_save:
@@ -1799,6 +1964,7 @@ async def process_save_message(
         *,
         recovery_user_message,
         recovery_attachment_refs,
+        suppress_annotations: bool = False,
     ) -> dict:
         recovery_callback = channel_context.recover_stale_context
         if recovery_callback is None:
@@ -1822,6 +1988,7 @@ async def process_save_message(
                     prompt_id=effective_prompt_id,
                     llm_id=conversation_llm_id,
                     pending_attachment_refs=recovery_attachment_refs,
+                    suppress_annotations=suppress_annotations,
                 )
             if user_message_id is None:
                 return _stale_channel_terminal_payload(persistence_error=True)
@@ -1865,11 +2032,13 @@ async def process_save_message(
                     prompt_id=effective_prompt_id,
                     llm_id=conversation_llm_id,
                     persistence_only=True,
+                    suppress_annotations=True,
                 )
             except StaleChannelTurnError:
                 payload = await _recover_stale_as_ingest(
                     recovery_user_message=blocked_message,
                     recovery_attachment_refs=None,
+                    suppress_annotations=True,
                 )
                 yield f"data: {orjson.dumps(payload).decode()}\n\n"
                 return
@@ -1940,6 +2109,8 @@ async def process_save_message(
                     ),
                     runtime_kind=runtime_kind,
                     thread_id=thread_id,
+                    scratchpad_prompt_id=effective_prompt_id if conversation_scratchpad else None,
+                    scratchpad_prompt_resolved=conversation_scratchpad,
                 )
                 async for chunk in _stream_with_sse_keepalives(response_stream):
                     yield chunk
@@ -1987,6 +2158,8 @@ async def process_save_message(
                 pending_attachment_refs=fallback_attachments,
                 on_database_commit=on_database_commit,
                 persistence_only=bool(message_flagged),
+                annotations_json=None if message_flagged else annotations_json,
+                suppress_annotations=bool(message_flagged),
             )
 
         channel_handle.register_interruption_fallback(persist_interruption)
@@ -2000,9 +2173,15 @@ async def process_save_message(
                     conversation_id=conversation_id,
                     is_scratchpad=conversation_scratchpad,
                     thread_id=thread_id,
+                    prompt_id=effective_prompt_id if conversation_scratchpad else None,
+                    has_prompt_override=bool(conversation_scratchpad and scratchpad_prompt_explicit),
                 ):
-                    async for chunk in _stream_response_impl():
-                        yield chunk
+                    with bind_annotations_turn(
+                        conversation_id=conversation_id,
+                        annotations_json=None if message_flagged else annotations_json,
+                    ):
+                        async for chunk in _stream_response_impl():
+                            yield chunk
         finally:
             if channel_handle is not None:
                 await channel_handle.close_unfinished(
@@ -2106,6 +2285,8 @@ async def get_ai_response(
     internal_turn_context: str | None = None,
     runtime_kind: str = "standard",
     thread_id: int | None = None,
+    scratchpad_prompt_id: int | None = None,
+    scratchpad_prompt_resolved: bool = False,
 ):
     if runtime_kind not in {"standard", "openai_realtime"}:
         raise ValueError("Unsupported AI runtime kind")
@@ -2211,8 +2392,45 @@ async def get_ai_response(
                      conversation_incognito) = result
                     conversation_incognito = bool(conversation_incognito)
                     conversation_scratchpad = await is_scratchpad_conversation(conn_ro, conversation_id)
-                    if conversation_scratchpad and conversation_role_id is None:
-                        effective_role_id = None
+                    if conversation_scratchpad:
+                        if scratchpad_prompt_resolved:
+                            effective_role_id = (
+                                int(scratchpad_prompt_id) if scratchpad_prompt_id is not None else None
+                            )
+                        elif conversation_role_id is None:
+                            effective_role_id = None
+                        extensions_enabled = False
+                        extensions_auto_advance = False
+                        active_extension_id = None
+                        extension_name = None
+                        extension_prompt_text = None
+                        if effective_role_id != conversation_role_id:
+                            if effective_role_id is None:
+                                prompt = None
+                                disable_web_search = False
+                                force_web_search = False
+                                gransabio_enabled = False
+                                gransabio_config_raw = None
+                            else:
+                                await cursor_ro.execute(
+                                    """SELECT prompt, gransabio_enabled, gransabio_config,
+                                              force_web_search, disable_web_search
+                                       FROM PROMPTS WHERE id = ?""",
+                                    (effective_role_id,),
+                                )
+                                sp_eff_row = await cursor_ro.fetchone()
+                                if sp_eff_row:
+                                    prompt = sp_eff_row[0]
+                                    gransabio_enabled = bool(sp_eff_row[1]) if sp_eff_row[1] else False
+                                    gransabio_config_raw = sp_eff_row[2]
+                                    force_web_search = bool(sp_eff_row[3]) if sp_eff_row[3] else False
+                                    disable_web_search = bool(sp_eff_row[4]) if sp_eff_row[4] else False
+                                else:
+                                    prompt = None
+                                    disable_web_search = False
+                                    force_web_search = False
+                                    gransabio_enabled = False
+                                    gransabio_config_raw = None
                     existing_turn = current_scratchpad_turn()
                     if existing_turn is None or existing_turn.conversation_id != int(conversation_id):
                         scratchpad_turn_token = _current_scratchpad_turn.set(
@@ -2220,6 +2438,8 @@ async def get_ai_response(
                                 conversation_id=int(conversation_id),
                                 is_scratchpad=conversation_scratchpad,
                                 requested_thread_id=int(thread_id) if thread_id is not None else None,
+                                prompt_id=effective_role_id if conversation_scratchpad else None,
+                                has_prompt_override=bool(conversation_scratchpad and scratchpad_prompt_resolved),
                             )
                         )
 
@@ -2279,10 +2499,21 @@ async def get_ai_response(
                     )
                     prompt_base = assistant_context["prompt_base"]
                     has_extensions = assistant_context["has_extensions"]
+                    ann_turn = current_annotations_turn()
+                    has_current_annotations = bool(
+                        ann_turn is not None
+                        and ann_turn.conversation_id == int(conversation_id)
+                        and ann_turn.annotations_json
+                    )
+                    annotations_instruction = build_annotations_system_instruction(
+                        has_current_annotations=has_current_annotations,
+                        has_history_annotations=context_messages_have_annotations(context_messages),
+                    )
                     internal_turn_context = merge_internal_turn_context(
                         internal_turn_context,
                         assistant_context["internal_turn_context"],
                         current_input_context,
+                        annotations_instruction,
                     )
                     _, pre_watchdog_prompt_context = (
                         prepare_pre_watchdog_and_model_prompt(
@@ -3408,13 +3639,21 @@ async def get_ai_response(
                                       else "tool_not_available")
                         yield f"data: {orjson.dumps({'error': error_code, 'error_code': error_code}).decode()}\n\n"
                         return
+                    rejected_tool_result = None
                     if application_tool_context is not None:
-                        from integrations.applications.tools import authorize_application_tool
+                        from integrations.applications.tools import InvalidApplicationToolArguments, authorize_application_tool
                         from integrations.embed.models import EmbedError
                         try:
                             await authorize_application_tool(current_user.id, conversation_id,
                                 collected_tool_call['name'], collected_tool_call['arguments'],
                                 offered_tools=filtered_tools)
+                        except InvalidApplicationToolArguments as exc:
+                            if runtime_kind != "standard" or not collected_tool_call["name"].startswith("app_http_"):
+                                yield f"data: {orjson.dumps({'error': exc.code}).decode()}\n\n"
+                                return
+                            rejected_tool_result = orjson.dumps({"ok": False, "error_code": exc.code,
+                                "schema_path": exc.schema_path, "instruction": "No action was taken. Correct the "
+                                    "arguments using the offered schema. Omit unused optional fields."}).decode()
                         except EmbedError as exc:
                             yield f"data: {orjson.dumps({'error': exc.code}).decode()}\n\n"
                             return
@@ -3655,17 +3894,18 @@ async def get_ai_response(
                     logger.info(f"[get_ai_response] - Processing tool call: {function_name}")
 
                     if tool_loop is not None and not tool_loop.start_round(collected_tool_call, pre_tool_content):
-                        # A repeat of the previous call does not run again: the model
-                        # answers from the results it already has, without tools.
+                        rejected_tool_result = REPEATED_TOOL_CALL_RESULT
+                    if rejected_tool_result is not None:
+                        # Keep the application budget, round limit and authority checks on the follow-up.
                         follow_up_error = await _extend_for_tool_follow_up()
                         if follow_up_error:
                             yield f"data: {orjson.dumps({'error': follow_up_error}).decode()}\n\n"
                             return
                         if application_tool_budget is not None:
-                            api_messages[:] = application_tool_budget.result_messages(REPEATED_TOOL_CALL_RESULT)
+                            api_messages[:] = application_tool_budget.result_messages(rejected_tool_result)
                         else:
                             _build_tool_response_messages(api_messages, collected_tool_call,
-                                                          REPEATED_TOOL_CALL_RESULT, machine)
+                                                          rejected_tool_result, machine)
                         if pre_tool_content:
                             yield "data: " + orjson.dumps({'content': '\n\n'}).decode() + "\n\n"
                         async for chunk in _stream_lookup_follow_up():

@@ -546,6 +546,13 @@ textarea {
     transition: background 0.3s ease, border-color 0.3s ease, color 0.3s ease;
 }
 
+/* Inline Markdown often contains ordinary prose. Respect each bubble's text
+   settings while leaving fenced code and its syntax theme alone. */
+.message code:not(pre code) {
+    color: inherit;
+    font-size: inherit;
+}
+
 .message.bot img,
 .message.user img {
     max-width: 256px;
@@ -1025,6 +1032,12 @@ textarea {
 #dynamic-chats-container .list-group-item:hover,
 #external-chats-container .list-group-item:hover {
     background: rgba(255, 255, 255, 0.10);
+}
+
+/* Keep the title editor clear of the menu at the end of the row. */
+.list-group-item .rename-input {
+    width: calc(100% - 2rem);
+    min-width: 0;
 }
 
 #dynamic-chats-container .list-group-item.active-chat,

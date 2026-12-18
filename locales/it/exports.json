@@ -9,5 +9,8 @@
   "model_number": "Modello {number}",
   "pdf_attached": "[PDF allegato: {filename} ({pages} pagine)]",
   "file_content": "[Contenuto del file caricato: {filename} ({lines} righe)]",
-  "file_unavailable": "[File allegato: {filename} -- contenuto non disponibile]"
+  "file_unavailable": "[File allegato: {filename} -- contenuto non disponibile]",
+  "annotation_label": "Annotazione",
+  "annotation_selected_text": "Testo selezionato",
+  "annotation_user_comment": "Commento dell’utente"
 }

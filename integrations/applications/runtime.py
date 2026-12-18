@@ -305,7 +305,17 @@ def application_billing_turn(function):
                 )
                 with _bind_turn_admission(turn_admission):
                     return await function(*args, **kwargs)
+            from .background_context import current_background
+            background = current_background()
+            if background is not None:
+                if not background.matches(context.application) or background.prepare_message is None:
+                    raise EmbedError("application_scope_mismatch", 403)
+                values.arguments["text_plain"] = await background.prepare_message(context.application)
             operation = await admit_application_billing(context.application)
+            if background is not None:
+                from .background import associate_native_operation
+                from integrations.embed.identity import get_embed_store
+                await associate_native_operation(get_embed_store(), background, operation)
             from .external_execution import guarded_response
             if operation.mode == "external" and (context.channel != "web"
                     or context.input_perception != "text" or context.ingest_only
@@ -341,4 +351,14 @@ def application_billing_turn(function):
         finally:
             end_application_operation(admission)
 
-    return guarded
+    @wraps(function)
+    async def queued(*args, **kwargs):
+        from .activity import priority_admission
+        from .billing import current_application_operation
+        values = parameters.bind(*args, **kwargs)
+        if current_application_operation(values.arguments["current_user"].id) is not None:
+            return await guarded(*args, **kwargs)
+        async with priority_admission(values.arguments["conversation_id"]):
+            return await guarded(*args, **kwargs)
+
+    return queued

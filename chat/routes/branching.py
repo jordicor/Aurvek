@@ -24,6 +24,7 @@ from prompts import can_user_access_prompt
 from storage_quota import StorageQuotaExceededError, ensure_known_growth_fits
 
 from chat.schemas import BranchConversationRequest
+from chat.services.annotations import has_annotations_column, remap_annotations_source_ids
 from chat.services.privacy import delete_message_rows, ensure_conversation_privacy_schema
 from chat.services.scratchpad import SCRATCHPAD_UNAVAILABLE_CODE, is_scratchpad_conversation
 
@@ -244,10 +245,16 @@ async def branch_conversation(
             raise HTTPException(status_code=413, detail=chat_text(current_user, "storage_quota_exceeded"))
 
         await ensure_file_storage_schema(conn)
+        annotations_col_available = await has_annotations_column(conn)
+        annotations_select = (
+            "annotations_json"
+            if annotations_col_available
+            else "NULL AS annotations_json"
+        )
         await cursor.execute(
-            """
+            f"""
             SELECT id, message, type, date, input_tokens_used, output_tokens_used,
-                   llm_id, citations_json
+                   llm_id, citations_json, {annotations_select}
             FROM MESSAGES
             WHERE conversation_id = ? AND id <= ?
             ORDER BY id ASC
@@ -255,28 +262,61 @@ async def branch_conversation(
             (conversation_id, request.message_id),
         )
         source_messages = await cursor.fetchall()
+        old_to_new_id_map: dict[int, int] = {}
 
         for source_message in source_messages:
-            await cursor.execute(
-                """
-                INSERT INTO MESSAGES (conversation_id, user_id, message, type, date,
-                                      input_tokens_used, output_tokens_used, is_bookmarked, llm_id, citations_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-                RETURNING id
-                """,
-                (
-                    new_conv_id,
-                    current_user.id,
-                    source_message["message"],
-                    source_message["type"],
-                    source_message["date"],
-                    source_message["input_tokens_used"],
-                    source_message["output_tokens_used"],
-                    source_message["llm_id"],
-                    source_message["citations_json"],
-                ),
+            remapped_annotations = (
+                remap_annotations_source_ids(
+                    source_message["annotations_json"],
+                    old_to_new_id_map,
+                )
+                if source_message["annotations_json"]
+                else None
             )
+            if annotations_col_available:
+                await cursor.execute(
+                    """
+                    INSERT INTO MESSAGES (conversation_id, user_id, message, type, date,
+                                          input_tokens_used, output_tokens_used, is_bookmarked,
+                                          llm_id, citations_json, annotations_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                    RETURNING id
+                    """,
+                    (
+                        new_conv_id,
+                        current_user.id,
+                        source_message["message"],
+                        source_message["type"],
+                        source_message["date"],
+                        source_message["input_tokens_used"],
+                        source_message["output_tokens_used"],
+                        source_message["llm_id"],
+                        source_message["citations_json"],
+                        remapped_annotations,
+                    ),
+                )
+            else:
+                await cursor.execute(
+                    """
+                    INSERT INTO MESSAGES (conversation_id, user_id, message, type, date,
+                                          input_tokens_used, output_tokens_used, is_bookmarked, llm_id, citations_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                    RETURNING id
+                    """,
+                    (
+                        new_conv_id,
+                        current_user.id,
+                        source_message["message"],
+                        source_message["type"],
+                        source_message["date"],
+                        source_message["input_tokens_used"],
+                        source_message["output_tokens_used"],
+                        source_message["llm_id"],
+                        source_message["citations_json"],
+                    ),
+                )
             new_message_id = (await cursor.fetchone())[0]
+            old_to_new_id_map[int(source_message["id"])] = int(new_message_id)
             rewritten_message = await clone_attachments_for_branch(
                 conn,
                 old_message_id=source_message["id"],

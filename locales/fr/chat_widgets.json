@@ -38,6 +38,7 @@
   "files.network_error": "Erreur réseau lors de l’envoi de la pièce jointe",
   "files.pdf_too_large": "Les fichiers PDF doivent faire moins de {size} Mo",
   "files.processing": "Traitement en cours",
+  "files.remove_attachment": "Retirer la pièce jointe",
   "files.text_too_large": "Les fichiers texte doivent faire moins de {size} Mo",
   "files.timed_out": "Délai d’envoi dépassé",
   "files.too_large_title": "Fichier trop volumineux",
@@ -290,6 +291,10 @@
     "other": "{count} résultats{suffix}"
   },
   "wellbeing.break_suggestion": "Envisagez de faire une courte pause avant de continuer.",
+  "wellbeing.active_duration": "{minutes} min d’activité après déduction des pauses.",
+  "wellbeing.paused_until": "En pause jusqu’à {time}.",
+  "wellbeing.notice_prolonged": "Vous êtes actif depuis plusieurs heures. Pensez à prendre une pause plus longue.",
+  "wellbeing.title_prolonged": "Session prolongée",
   "wellbeing.continue": "Continuer",
   "wellbeing.notice_intense": "Cette session devient intense. Ce serait peut-être un bon moment pour vous reposer avant de continuer.",
   "wellbeing.notice_soft": "Vous utilisez le chat sans interruption depuis un moment. Envisagez de faire une courte pause.",

@@ -14,9 +14,9 @@ keywords:
 required_role: public
 tool_visible: true
 approval_status: approved
-last_reviewed: 2026-09-03
+last_reviewed: 2026-12-16
 locale: ja
-base_source_hash: 0d5dc5482656504ce2fc96fe8ba2f6958be4af5f8c47f3a0af5b37399327cc87
+base_source_hash: 2c409c453e1ca47fe9f8452c0ec9c3cc0559d1ebeab91e8bf55002c04421cfaf
 ---
 
 ## 要点
@@ -34,7 +34,7 @@ Aurvekはパソコンとモバイルのブラウザで使えるAIチャットプ
 7. **リアルタイム会話**：ブラウザの**AI音声**、または実際の電話による**電話をかける**を使います。
 8. **ウェブ検索**：ネイティブ検索かPerplexityで最新情報を調べられます。
 9. **書き出し**：会話を書式付きPDFまたは会話の音声MP3にできます。
-10. **整理**：フォルダー、ブックマーク、全会話のメッセージ検索、任意のメッセージからの分岐が使えます。
+10. **整理と注釈**：インライン注釈（**チャットに追加**）、フォルダー、ブックマーク、メッセージ検索、任意のメッセージからの分岐が使えます。
 11. **AI比較**：1メッセージで2～4モデルの回答を見比べられます。
 12. **外観**：13のテーマから選べます。
 13. 許可されていれば**自分のAPIキー**（BYOK）を使えます。
@@ -52,5 +52,6 @@ Aurvekはパソコンとモバイルのブラウザで使えるAIチャットプ
 - limitations_free_models
 - plus_menu_overview
 - phone_calls_usage
+- chat_annotations
 - chat_export_pdf
 - chat_export_mp3

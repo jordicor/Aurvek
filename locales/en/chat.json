@@ -284,5 +284,25 @@
   "gransabio.failed": "Failed",
   "gransabio.summary": "GranSabio: {status} (score: {score}; iterations: {iterations})",
   "gransabio.summary_cost": "GranSabio: {status} (score: {score}; iterations: {iterations}; cost: {cost})",
-  "reasoning.auto": "Automatic"
+  "reasoning.auto": "Automatic",
+  "annotations_add_to_chat": "Add to chat",
+  "annotations_count": {
+    "one": "{count} annotation",
+    "other": "{count} annotations"
+  },
+  "annotations_item_label": "Annotation {index}",
+  "annotations_selected_text": "Selected text:",
+  "annotations_user_comment": "User comment:",
+  "annotations_comment_placeholder": "Add a comment...",
+  "annotations_no_comment": "No comment",
+  "annotations_confirm": "Confirm annotation",
+  "annotations_clear_all": "Clear all annotations",
+  "annotations_edit": "Edit annotation",
+  "annotations_delete": "Delete annotation",
+  "annotations_cancel": "Cancel",
+  "annotations_save": "Save",
+  "annotations_pin_aria": "Edit annotation {index}",
+  "annotations_limit_reached": "Maximum of {max} annotations reached.",
+  "annotations_scratchpad_single_thread": "Finish or clear pending annotations from the current thread before annotating another thread.",
+  "annotations_list_aria": "Annotations"
 }

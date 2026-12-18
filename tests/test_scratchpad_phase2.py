@@ -121,6 +121,8 @@ async def env(tmp_path, monkeypatch):
             INSERT INTO PROMPTS(id, name, prompt, created_by_user_id, gransabio_enabled)
                 VALUES (10, 'Default', 'You are helpful.', 1, 0),
                        (11, 'GranSabioPrompt', 'GS prompt', 1, 1);
+            INSERT INTO PROMPT_PERMISSIONS(prompt_id, user_id, permission_level)
+                VALUES (10, 1, 'owner'), (11, 1, 'owner');
             INSERT INTO USER_DETAILS(
                 user_id, llm_id, current_prompt_id, balance,
                 authentication_mode, api_key_mode, web_search_enabled
@@ -983,3 +985,257 @@ async def test_scratchpad_pdf_preflight_scopes_to_active_thread_only(env, monkey
     assert normal_body["error_code"] == "pdf_too_large"
     assert normal_body["pages"] == 11
     assert normal_body["context_pdf_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_new_scratchpad_threads_number_independently_per_user(env, monkeypatch):
+    """A new user's first scratchpad thread starts at #1 even after other users created threads."""
+    captured: list[dict] = []
+    _install_fake_gpt_provider(monkeypatch, captured)
+    monkeypatch.setattr(
+        message_requests_service,
+        "decode_jwt_cached",
+        lambda *_a, **_kw: {"sub": env.users["current"].username},
+    )
+
+    # Alice creates two threads -> thread_number 1 and 2.
+    alice_sp = (await env.client.post("/api/scratchpad")).json()["id"]
+    a1_events = _parse_sse_events(
+        (await env.client.post(
+            f"/api/conversations/{alice_sp}/messages",
+            data={"text_plain": "Alice first", "expected_llm_id": "8"},
+        )).text
+    )
+    a2_events = _parse_sse_events(
+        (await env.client.post(
+            f"/api/conversations/{alice_sp}/messages",
+            data={"text_plain": "Alice second", "expected_llm_id": "8"},
+        )).text
+    )
+    a1 = next(e for e in a1_events if "message_ids" in e)
+    a2 = next(e for e in a2_events if "message_ids" in e)
+    assert a1["thread"]["thread_number"] == 1
+    assert a2["thread"]["thread_number"] == 2
+
+    # Bob opens his scratchpad for the first time -> global DB id is > 2, but thread_number MUST be 1.
+    env.users["current"] = FakeUser(2, "bob")
+    bob_sp = (await env.client.post("/api/scratchpad")).json()["id"]
+    b1_events = _parse_sse_events(
+        (await env.client.post(
+            f"/api/conversations/{bob_sp}/messages",
+            data={"text_plain": "Bob first", "expected_llm_id": "8"},
+        )).text
+    )
+    b1 = next(e for e in b1_events if "message_ids" in e)
+    assert b1["thread"]["id"] > 2
+    assert b1["thread"]["thread_number"] == 1
+
+    # Follow-up on Bob's thread preserves thread_number 1, and GET /api/scratchpad/threads reports 1.
+    b1_followup_events = _parse_sse_events(
+        (await env.client.post(
+            f"/api/conversations/{bob_sp}/messages",
+            data={
+                "text_plain": "Bob follow-up",
+                "expected_llm_id": "8",
+                "thread_id": str(b1["thread_id"]),
+            },
+        )).text
+    )
+    b1_followup = next(e for e in b1_followup_events if "message_ids" in e)
+    assert b1_followup["thread"]["id"] == b1["thread_id"]
+    assert b1_followup["thread"]["thread_number"] == 1
+
+    bob_feed = (await env.client.get("/api/scratchpad/threads")).json()
+    assert len(bob_feed["threads"]) == 1
+    assert bob_feed["threads"][0]["id"] == b1["thread_id"]
+    assert bob_feed["threads"][0]["thread_number"] == 1
+
+    # Deleting Alice's thread #1 keeps #2 intact and numbers her next thread #3.
+    env.users["current"] = FakeUser(1, "alice")
+    del_resp = await env.client.delete(f"/api/scratchpad/threads/{a1['thread_id']}")
+    assert del_resp.status_code == 200
+    a3_events = _parse_sse_events(
+        (await env.client.post(
+            f"/api/conversations/{alice_sp}/messages",
+            data={"text_plain": "Alice third", "expected_llm_id": "8"},
+        )).text
+    )
+    a3 = next(e for e in a3_events if "message_ids" in e)
+    assert a3["thread"]["thread_number"] == 3
+    alice_feed = (await env.client.get("/api/scratchpad/threads")).json()
+    assert [t["thread_number"] for t in alice_feed["threads"]] == [2, 3]
+
+
+@pytest.mark.asyncio
+async def test_scratchpad_per_thread_prompt_selector_and_enforcement(env, monkeypatch):
+    with sqlite3.connect(env.path) as conn:
+        conn.executescript(
+            """
+            INSERT INTO LLM(id, machine, model, enabled, input_token_cost, output_token_cost)
+            VALUES (9, 'GPT', 'gpt-4.1-mini', 1, 0.5, 1.5),
+                   (10, 'GPT', 'gpt-retired', 0, 1.0, 2.0);
+            INSERT INTO PROMPTS(id, name, prompt, created_by_user_id, gransabio_enabled, forced_llm_id, public)
+            VALUES
+                (21, 'Translator', 'PROMPT_TRANSLATOR_TEXT', 1, 0, NULL, 0),
+                (22, 'ForcedMini', 'PROMPT_FORCED_MINI_TEXT', 1, 0, 9, 0),
+                (23, 'BrokenForced', 'PROMPT_BROKEN', 1, 0, 10, 0),
+                (24, 'BobSecretForced', 'SECRET_BOB_PROMPT', 2, 0, 9, 0),
+                (25, 'BobSecretGS', 'SECRET_BOB_GS', 2, 1, NULL, 0);
+            INSERT INTO PROMPT_PERMISSIONS(prompt_id, user_id, permission_level)
+            VALUES
+                (21, 1, 'owner'),
+                (22, 1, 'owner'),
+                (23, 1, 'owner'),
+                (24, 2, 'owner'),
+                (25, 2, 'owner');
+            """
+        )
+
+    # POST /api/scratchpad lists accessible non-GranSabio prompts only (excludes 11 GranSabio and Bob's 24/25).
+    open_resp = await env.client.post("/api/scratchpad")
+    assert open_resp.status_code == 201, open_resp.text
+    open_data = open_resp.json()
+    scratchpad_id = open_data["id"]
+    avail_ids = {p["id"] for p in open_data["available_prompts"]}
+    assert {10, 21, 22, 23}.issubset(avail_ids)
+    assert 11 not in avail_ids
+    assert 24 not in avail_ids
+    assert 25 not in avail_ids
+
+    # PATCH /api/scratchpad/prompt validates access, GranSabio, missing, and forced LLM availability.
+    assert (await env.client.patch("/api/scratchpad/prompt", json={"prompt_id": 9999})).status_code == 404
+    assert (await env.client.patch("/api/scratchpad/prompt", json={"prompt_id": 24})).status_code == 403
+    assert (await env.client.patch("/api/scratchpad/prompt", json={"prompt_id": 11})).status_code == 400
+    assert (await env.client.patch("/api/scratchpad/prompt", json={"prompt_id": 23})).status_code == 409
+
+    # Switching to ForcedMini (22) updates role_id AND switches conversation llm_id to 9.
+    sw_forced = await env.client.patch("/api/scratchpad/prompt", json={"prompt_id": 22})
+    assert sw_forced.status_code == 200, sw_forced.text
+    assert sw_forced.json()["prompt_id"] == 22
+    assert sw_forced.json()["llm_id"] == 9
+    assert sw_forced.json()["forced_llm_id"] == 9
+    assert sw_forced.json()["llm_enabled"] is True
+
+    # Switching to None (promptless) clears role_id and restrictions.
+    sw_none = await env.client.patch("/api/scratchpad/prompt", json={"prompt_id": None})
+    assert sw_none.status_code == 200, sw_none.text
+    assert sw_none.json()["prompt_id"] is None
+    assert sw_none.json()["forced_llm_id"] is None
+
+    # Reset conversation llm_id to 8 for turn checks.
+    with sqlite3.connect(env.path) as conn:
+        conn.execute("UPDATE CONVERSATIONS SET llm_id = 8 WHERE id = ?", (scratchpad_id,))
+        normal_conv_id = int(
+            conn.execute(
+                "INSERT INTO CONVERSATIONS (user_id, role_id, llm_id, chat_name, is_scratchpad) "
+                "VALUES (1, 10, 8, 'Normal', 0)"
+            ).lastrowid
+        )
+
+    # Non-scratchpad conversation rejects scratchpad_prompt_id.
+    bad_normal = await env.client.post(
+        f"/api/conversations/{normal_conv_id}/messages",
+        data={"text_plain": "hi", "expected_llm_id": "8", "scratchpad_prompt_id": "21"},
+    )
+    assert bad_normal.status_code == 400
+    assert bad_normal.json()["error_code"] == "scratchpad_operation_unavailable"
+
+    # Unauthorized private prompts MUST return 403 even when forced_llm_id mismatches or GranSabio is enabled.
+    for private_pid in ("24", "25"):
+        denied = await env.client.post(
+            f"/api/conversations/{scratchpad_id}/messages",
+            data={"text_plain": "probe", "expected_llm_id": "8", "scratchpad_prompt_id": private_pid},
+        )
+        assert denied.status_code == 403, (private_pid, denied.text)
+        assert denied.json()["error_code"] == "prompt_access_denied"
+
+    # Accessible forced prompt (22 forces LLM 9) rejects send when conversation llm_id is still 8.
+    mismatch = await env.client.post(
+        f"/api/conversations/{scratchpad_id}/messages",
+        data={"text_plain": "wrong llm", "expected_llm_id": "8", "scratchpad_prompt_id": "22"},
+    )
+    assert mismatch.status_code == 409
+    assert mismatch.json()["error_code"] == "conversation_model_changed"
+
+    captured: list[dict] = []
+    _install_fake_gpt_provider(monkeypatch, captured, reply_text="Prompt reply")
+
+    # Thread #1 with Prompt 21 (Translator).
+    t1_events = _parse_sse_events(
+        (await env.client.post(
+            f"/api/conversations/{scratchpad_id}/messages",
+            data={"text_plain": "Translate hola", "expected_llm_id": "8", "scratchpad_prompt_id": "21"},
+        )).text
+    )
+    t1 = next(e for e in t1_events if "message_ids" in e)
+    assert t1["thread"]["prompt_id"] == 21
+    assert t1["thread"]["prompt_name"] == "Translator"
+    assert "PROMPT_TRANSLATOR_TEXT" in (captured[-1]["prompt_text"] or "")
+
+    # Thread #2 explicitly promptless ("none").
+    t2_events = _parse_sse_events(
+        (await env.client.post(
+            f"/api/conversations/{scratchpad_id}/messages",
+            data={"text_plain": "No prompt question", "expected_llm_id": "8", "scratchpad_prompt_id": "none"},
+        )).text
+    )
+    t2 = next(e for e in t2_events if "message_ids" in e)
+    assert t2["thread"]["prompt_id"] is None
+    assert t2["thread"]["prompt_name"] is None
+    assert "PROMPT_TRANSLATOR_TEXT" not in (captured[-1]["prompt_text"] or "")
+
+    # Switch scratchpad default prompt to 10 ('Default'); replying to Thread #2 without override MUST stay promptless,
+    # and replying to Thread #1 without override MUST keep Prompt 21!
+    assert (await env.client.patch("/api/scratchpad/prompt", json={"prompt_id": 10})).status_code == 200
+
+    t2_reply_events = _parse_sse_events(
+        (await env.client.post(
+            f"/api/conversations/{scratchpad_id}/messages",
+            data={
+                "text_plain": "Still promptless",
+                "expected_llm_id": "8",
+                "thread_id": str(t2["thread_id"]),
+            },
+        )).text
+    )
+    t2_reply = next(e for e in t2_reply_events if "message_ids" in e)
+    assert t2_reply["thread"]["prompt_id"] is None
+    assert "You are helpful." not in (captured[-1]["prompt_text"] or "")
+
+    t1_reply_events = _parse_sse_events(
+        (await env.client.post(
+            f"/api/conversations/{scratchpad_id}/messages",
+            data={
+                "text_plain": "Continue translating",
+                "expected_llm_id": "8",
+                "thread_id": str(t1["thread_id"]),
+            },
+        )).text
+    )
+    t1_reply = next(e for e in t1_reply_events if "message_ids" in e)
+    assert t1_reply["thread"]["prompt_id"] == 21
+    assert "PROMPT_TRANSLATOR_TEXT" in (captured[-1]["prompt_text"] or "")
+
+    # Explicit override on follow-up updates the thread's persisted prompt_id.
+    t1_override_events = _parse_sse_events(
+        (await env.client.post(
+            f"/api/conversations/{scratchpad_id}/messages",
+            data={
+                "text_plain": "Switch this thread to Default",
+                "expected_llm_id": "8",
+                "thread_id": str(t1["thread_id"]),
+                "scratchpad_prompt_id": "10",
+            },
+        )).text
+    )
+    t1_override = next(e for e in t1_override_events if "message_ids" in e)
+    assert t1_override["thread"]["prompt_id"] == 10
+    assert t1_override["thread"]["prompt_name"] == "Default"
+    assert "You are helpful." in (captured[-1]["prompt_text"] or "")
+
+    feed = (await env.client.get("/api/scratchpad/threads")).json()["threads"]
+    by_id = {row["id"]: row for row in feed}
+    assert by_id[t1["thread_id"]]["prompt_id"] == 10
+    assert by_id[t1["thread_id"]]["prompt_name"] == "Default"
+    assert by_id[t2["thread_id"]]["prompt_id"] is None
+    assert by_id[t2["thread_id"]]["prompt_name"] is None

@@ -29,8 +29,103 @@ let incognitoClosePromise = null;
 let userStopped = false;
 let currentProviderHealth = null;
 let currentMemoryHealth = null;
+let backgroundUpdates = null;
+
+function stopBackgroundUpdates() {
+    if (backgroundUpdates) {
+        backgroundUpdates.controller.abort();
+        clearTimeout(backgroundUpdates.retry);
+        backgroundUpdates = null;
+    }
+}
+
+function followBackgroundUpdates(conversationId, messages) {
+    if (!window.applicationConversation || !conversationIdsMatch(window.applicationConversation.id, conversationId)) {
+        stopBackgroundUpdates();
+        return;
+    }
+    if (backgroundUpdates && conversationIdsMatch(backgroundUpdates.conversationId, conversationId)) return;
+    stopBackgroundUpdates();
+    const state = {conversationId, controller: new AbortController(), after: Math.max(0, ...messages.map(item => Number(item.id))),
+        target: 0, retry: null, reader: null, failures: 0, pending: false, refreshing: false};
+    backgroundUpdates = state;
+
+    async function connect() {
+        try {
+            const response = await fetch(`/api/conversations/${conversationId}/background-updates?after_id=${state.after}`,
+                {signal: state.controller.signal, cache: 'no-store'});
+            if (!response.ok) {
+                if (response.status < 500) {
+                    if (backgroundUpdates === state) stopBackgroundUpdates();
+                    return;
+                }
+                throw new Error('Background message service is unavailable');
+            }
+            const reader = response.body.getReader();
+            state.reader = reader;
+            const decoder = new TextDecoder();
+            let buffer = '';
+            try {
+                while (backgroundUpdates === state) {
+                    const {value, done} = await reader.read();
+                    if (done) break;
+                    buffer += decoder.decode(value, {stream: true});
+                    let boundary;
+                    while ((boundary = buffer.indexOf('\n\n')) !== -1) {
+                        const event = buffer.slice(0, boundary);
+                        buffer = buffer.slice(boundary + 2);
+                        if (!event.startsWith('data: ')) {
+                            if (!state.pending) state.failures = 0;
+                            continue;
+                        }
+                        const messageId = Number(event.slice(6));
+                        if (!Number.isSafeInteger(messageId) || messageId <= state.after) continue;
+                        state.target = Math.max(state.target, messageId);
+                        state.pending = true;
+                        await refreshBackgroundMessages();
+                    }
+                }
+            } finally {
+                if (state.reader === reader) state.reader = null;
+                reader.releaseLock();
+            }
+        } catch (error) {
+            if (error.name === 'AbortError') return;
+            console.error('Background message connection failed:', error);
+        }
+        if (backgroundUpdates === state && ++state.failures <= 3) {
+            state.retry = setTimeout(connect, 5000);
+        }
+    }
+    void connect();
+}
+
+async function refreshBackgroundMessages() {
+    const state = backgroundUpdates;
+    if (!state?.pending || state.refreshing || !conversationIdsMatch(currentConversationId, state.conversationId) || isLoading ||
+        document.getElementById('send-button')?.dataset.streaming === 'true') return;
+    const target = state.target;
+    state.refreshing = true;
+    try {
+        const loaded = await refreshActiveConversation();
+        if (backgroundUpdates !== state) return;
+        if (!loaded) {
+            // Reconnect through the existing bounded policy using the last
+            // displayed cursor, so a failed history request cannot lose an alert.
+            if (state.reader) await state.reader.cancel();
+            return;
+        }
+        state.after = target;
+        state.pending = state.target > target;
+        state.failures = 0;
+    } finally {
+        state.refreshing = false;
+    }
+    if (state.pending) queueMicrotask(() => void refreshBackgroundMessages());
+}
 
 function notifyConversationChannelControls() {
+    if (backgroundUpdates && !conversationIdsMatch(backgroundUpdates.conversationId, currentConversationId)) stopBackgroundUpdates();
     window.dispatchEvent(new CustomEvent('aurvek:conversation-changed', {
         detail: {
             conversationId: typeof currentConversationId === 'undefined'
@@ -592,6 +687,12 @@ function renderMarkdownIntoElement(targetElement, markdownText) {
     targetElement.querySelectorAll('pre code').forEach((el) => {
         hljs.highlightElement(el);
     });
+
+    const ownerMessage = typeof targetElement.closest === 'function' ? targetElement.closest('.message') : null;
+    const refAnnotations = ownerMessage?._referencedAnnotations;
+    if (refAnnotations && refAnnotations.length && window.AurvekAnnotations) {
+        window.AurvekAnnotations.enhanceAssistantAnnotations(targetElement, refAnnotations);
+    }
 }
 
 function getActiveMultiAiSlideText(messageElement) {
@@ -607,7 +708,9 @@ function getActiveMultiAiSlideText(messageElement) {
     }
 
     const activeContent = carousel.querySelector('.multi-ai-slide.active .multi-ai-slide-content');
-    return activeContent ? activeContent.textContent.trim() : '';
+    if (!activeContent) return '';
+    const raw = window.AurvekAnnotations ? window.AurvekAnnotations.getCleanElementText(activeContent) : activeContent.textContent;
+    return raw.trim();
 }
 
 function createMultiAiCarousel(models = []) {
@@ -740,10 +843,26 @@ function createMultiAiCarousel(models = []) {
     function getActiveText() {
         if (!slides.length) return '';
         const activeSlide = slides[activeIndex];
-        if (!activeSlide || !activeSlide.content || typeof activeSlide.content.textContent !== 'string') {
+        if (!activeSlide) return '';
+        const rawMarkdown = textsByLlmId.get(activeSlide.llmId);
+        if (typeof rawMarkdown === 'string' && rawMarkdown.trim()) {
+            return rawMarkdown.trim();
+        }
+        if (!activeSlide.content || typeof activeSlide.content.textContent !== 'string') {
             return '';
         }
-        return activeSlide.content.textContent.trim();
+        const raw = window.AurvekAnnotations ? window.AurvekAnnotations.getCleanElementText(activeSlide.content) : activeSlide.content.textContent;
+        return raw.trim();
+    }
+
+    function setActiveSlideByLlmId(llmId) {
+        const normalized = Number.parseInt(llmId, 10);
+        const idx = slides.findIndex((slide) => slide.llmId === normalized);
+        if (idx >= 0) {
+            setActiveSlide(idx);
+            return true;
+        }
+        return false;
     }
 
     normalizedModels.forEach((model, index) => {
@@ -813,6 +932,7 @@ function createMultiAiCarousel(models = []) {
         appendChunk: (llmId, chunk) => setSlideContent(llmId, chunk, true),
         setSlideError,
         markSlideDone,
+        setActiveSlideByLlmId,
         setGlobalError,
         setActiveByLlmId: (llmId) => {
             const target = getSlideState(llmId);
@@ -967,6 +1087,9 @@ function addMessage(author, message, timestampInfo = null, isTemporary = false, 
     if (messageId) {
         divMessage.dataset.messageId = messageId;
     }
+    if (author === 'bot' && Array.isArray(messageObj?.referenced_annotations) && messageObj.referenced_annotations.length > 0) {
+        divMessage._referencedAnnotations = messageObj.referenced_annotations;
+    }
 
     var messageContentContainer = document.createElement('div');
     messageContentContainer.classList.add('message-content-container');
@@ -1031,19 +1154,27 @@ function addMessage(author, message, timestampInfo = null, isTemporary = false, 
     if (messageObj) {
         if (messageObj.type === 'text') {
             messageText = messageObj.text;
-            var divText = document.createElement('p');
-            if (author === 'user') {
-                divText.classList.add('preserve-whitespace');
-                divText.textContent = messageText;
-            } else {
-                renderMarkdownIntoElement(divText, messageText);
+            const hasUserAnnotationsOnly = (
+                author === 'user' &&
+                !String(messageText || '').trim() &&
+                Array.isArray(messageObj.annotations) &&
+                messageObj.annotations.length > 0
+            );
+            if (!hasUserAnnotationsOnly) {
+                var divText = document.createElement('p');
+                if (author === 'user') {
+                    divText.classList.add('preserve-whitespace');
+                    divText.textContent = messageText;
+                } else {
+                    renderMarkdownIntoElement(divText, messageText);
+                }
+                if (interruptionPresentation?.appendEllipsis) {
+                    appendInterruptionEllipsis(divText, messageText);
+                }
+                messageContent.appendChild(divText);
+                if (author === 'user') applyCollapsibleUserMsg(divText, messageContent);
+                else applyCollapsibleCodeBlocks(divText);
             }
-            if (interruptionPresentation?.appendEllipsis) {
-                appendInterruptionEllipsis(divText, messageText);
-            }
-            messageContent.appendChild(divText);
-            if (author === 'user') applyCollapsibleUserMsg(divText, messageContent);
-            else applyCollapsibleCodeBlocks(divText);
         } else if (messageObj.type === 'multi_ai' && author === 'bot') {
             const rawResponses = Array.isArray(messageObj.responses) ? messageObj.responses : [];
             const normalizedResponses = rawResponses.map((response, index) => {
@@ -1209,11 +1340,18 @@ function addMessage(author, message, timestampInfo = null, isTemporary = false, 
         window.AurvekI18n.bindAttribute(audioIcon, 'data-play-label', audioActionKey);
 
         const resolveMessageText = () => {
+            let rawText = messageText;
             if (divMessage.classList.contains('multi-ai-message')) {
                 const activeText = getActiveMultiAiSlideText(divMessage);
-                if (activeText) return activeText;
+                if (activeText) rawText = activeText;
             }
-            return messageText;
+            if (author === 'bot' && divMessage._referencedAnnotations?.length && window.AurvekAnnotations) {
+                return window.AurvekAnnotations.formatTextForCopyOrTts(rawText, divMessage._referencedAnnotations);
+            }
+            if (author === 'user' && messageObj?.annotations?.length && window.AurvekAnnotations) {
+                return window.AurvekAnnotations.formatUserAnnotationsForCopyOrTts(rawText, messageObj.annotations);
+            }
+            return rawText;
         };
 
         audioIcon.dataset.id = currentConversationId;
@@ -1449,6 +1587,18 @@ function addMessage(author, message, timestampInfo = null, isTemporary = false, 
     messageContentContainer.appendChild(messageContent);
     divMessage.appendChild(messageContentContainer);
 
+    if (author === 'user' && Array.isArray(messageObj?.annotations) && messageObj.annotations.length > 0) {
+        window.AurvekAnnotations?.renderMessageAnnotationsHeader?.(divMessage, messageObj.annotations);
+    } else if (author === 'bot' && Array.isArray(divMessage._referencedAnnotations) && divMessage._referencedAnnotations.length > 0 && window.AurvekAnnotations) {
+        if (divMessage.classList.contains('multi-ai-message')) {
+            divMessage.querySelectorAll('.multi-ai-slide-content').forEach((slideEl) => {
+                window.AurvekAnnotations.enhanceAssistantAnnotations(slideEl, divMessage._referencedAnnotations);
+            });
+        } else {
+            window.AurvekAnnotations.enhanceAssistantAnnotations(messageContent, divMessage._referencedAnnotations);
+        }
+    }
+
     if (container) {
         container.appendChild(divMessage);
     } else {
@@ -1517,6 +1667,7 @@ function rollbackConversation(messageId, conversationId) {
                     }
 
                     if (foundIndex !== -1) {
+                        window.AurvekAnnotations?.clearPending?.();
                         for (let i = messages.length - 1; i > foundIndex; i--) {
                             messages[i].remove();
                         }
@@ -1651,7 +1802,10 @@ function formatCodeBlocks(html, targetElement = null) {
 
 function copyCode(button) {
     const codeBlock = button.closest('.code-block');
-    const code = codeBlock.querySelector('code').innerText;
+    const codeEl = codeBlock.querySelector('code');
+    const code = window.AurvekAnnotations
+        ? window.AurvekAnnotations.getCleanElementText(codeEl)
+        : codeEl.innerText;
     navigator.clipboard.writeText(code).then(() => {
         button.innerHTML = '<i class="fas fa-check"></i>';
         setTimeout(() => {
@@ -1779,13 +1933,81 @@ function sendMessage(messageText, options = {}) {
     const outgoingFiles = Object.freeze(Array.from(
         Array.isArray(options.filesOverride) ? options.filesOverride : attachedFiles
     ));
+    const hasOutgoingAnnotations = Array.isArray(options.annotationsOverride)
+        ? options.annotationsOverride.length > 0
+        : Boolean(window.AurvekAnnotations?.hasPending?.());
 
-    if (!messageText.trim() && (!outgoingFiles || outgoingFiles.length === 0)) {
+    if (!Array.isArray(options.annotationsOverride) && window.AurvekAnnotations?.validateBeforeSend?.() === false) {
+        return false;
+    }
+    if (!messageText.trim() && (!outgoingFiles || outgoingFiles.length === 0) && !hasOutgoingAnnotations) {
+        return false;
+    }
+
+    const selectedMultiAiModels = window.multiAiManager?.enabled
+        ? window.multiAiManager.selectedModels.map((model) => ({ ...model }))
+        : [];
+    const isMultiAiRequest = selectedMultiAiModels.length >= 2;
+    if (isMultiAiRequest && outgoingFiles && outgoingFiles.length > 0) {
+        NotificationModal.warning(
+            'Multi-AI',
+            window.AurvekI18n.t('chat.multi_files')
+        );
+        document.getElementById('message-text').disabled = false;
+        document.getElementById('message-text').focus();
         return false;
     }
 
     if (window.ChatWarmup && typeof window.ChatWarmup.cancel === 'function') {
         window.ChatWarmup.cancel();
+    }
+
+    if (!Array.isArray(options.annotationsOverride) && window.AurvekAnnotations?.hasPending?.()) {
+        const pendingConvId = window.AurvekAnnotations.getPendingConversationId?.();
+        if (pendingConvId !== null && pendingConvId !== undefined && !conversationIdsMatch(pendingConvId, sendConversationId)) {
+            window.AurvekAnnotations.clearPending();
+            if (!messageText.trim() && (!outgoingFiles || outgoingFiles.length === 0)) {
+                return false;
+            }
+        } else if (window.AurvekScratchpad?.isActive?.()) {
+            const pendingTid = window.AurvekAnnotations.getPendingThreadId?.();
+            const activeTid = window.AurvekScratchpad.getActiveThreadId?.();
+            if (pendingTid !== null && pendingTid !== undefined && activeTid !== null && activeTid !== undefined && pendingTid !== activeTid) {
+                window.AurvekAnnotations.notifyScratchpadThreadBlocked?.();
+                return false;
+            }
+        }
+    }
+
+    const fallbackScratchpadTid = window.AurvekScratchpad?.isActive?.()
+        ? (window.AurvekScratchpad.getActiveThreadId?.() ?? null)
+        : null;
+    if (Array.isArray(options.annotationsOverride) && options.annotationsOverride.length > 0 && window.AurvekScratchpad?.isActive?.()) {
+        const overrideTid = options.annotationsThreadIdOverride;
+        if (overrideTid !== undefined && overrideTid !== null && fallbackScratchpadTid !== null && overrideTid !== fallbackScratchpadTid) {
+            window.AurvekAnnotations?.notifyScratchpadThreadBlocked?.();
+            return false;
+        }
+    }
+    const annotationSendSnapshot = Array.isArray(options.annotationsOverride)
+        ? (options.annotationsOverride.length > 0
+            ? {
+                payload: options.annotationsOverride,
+                items: Array.isArray(options.annotationsItemsOverride) ? options.annotationsItemsOverride : options.annotationsOverride,
+                threadId: options.annotationsThreadIdOverride !== undefined ? options.annotationsThreadIdOverride : fallbackScratchpadTid,
+                conversationId: String(sendConversationId),
+            }
+            : null)
+        : (window.AurvekAnnotations?.takePendingForSend?.(sendConversationId) || null);
+    const outgoingAnnotations = annotationSendSnapshot?.payload || [];
+    window.AurvekAnnotations?.dismissPopovers?.();
+
+    let annotationsRestored = false;
+    function restoreOutgoingAnnotations() {
+        if (annotationsRestored || !annotationSendSnapshot || !outgoingAnnotations.length) return;
+        if (!conversationIdsMatch(currentConversationId, sendConversationId)) return;
+        annotationsRestored = true;
+        window.AurvekAnnotations?.restorePendingSnapshot?.(annotationSendSnapshot);
     }
 
     const scratchpadTurn = (window.AurvekScratchpad && window.AurvekScratchpad.isActive())
@@ -1804,10 +2026,6 @@ function sendMessage(messageText, options = {}) {
 
     // Send the compressed message with pako
     const messageText_raw = messageText;
-    const selectedMultiAiModels = window.multiAiManager?.enabled
-        ? window.multiAiManager.selectedModels.map((model) => ({ ...model }))
-        : [];
-    const isMultiAiRequest = selectedMultiAiModels.length >= 2;
 
     let timestamp = new Date().toISOString();
 
@@ -1818,7 +2036,21 @@ function sendMessage(messageText, options = {}) {
             messageText_raw,
             { timestamp: convertToLocalTime(timestamp), isNewMessage: true },
             false,
-            { type: 'text', text: messageText_raw },
+            {
+                type: 'text',
+                text: messageText_raw,
+                ...(outgoingAnnotations.length > 0 ? { annotations: outgoingAnnotations } : {}),
+            },
+            false,
+            scratchpadTurn ? scratchpadTurn.container : null
+        );
+    } else if (outgoingAnnotations.length > 0 && (!outgoingFiles || outgoingFiles.length === 0)) {
+        userMessageElement = addMessage(
+            'user',
+            '',
+            { timestamp: convertToLocalTime(timestamp), isNewMessage: true },
+            false,
+            { type: 'text', text: '', annotations: outgoingAnnotations },
             false,
             scratchpadTurn ? scratchpadTurn.container : null
         );
@@ -1835,14 +2067,25 @@ function sendMessage(messageText, options = {}) {
 
     var formData = new FormData();
     formData.append('expected_llm_id', String(expectedLlmId));
-    if (scratchpadTurn && scratchpadTurn.threadId !== null) {
-        formData.append('thread_id', String(scratchpadTurn.threadId));
+    if (scratchpadTurn) {
+        if (scratchpadTurn.threadId !== null) {
+            formData.append('thread_id', String(scratchpadTurn.threadId));
+        }
+        if (scratchpadTurn.promptId !== undefined) {
+            formData.append(
+                'scratchpad_prompt_id',
+                scratchpadTurn.promptId === null ? 'none' : String(scratchpadTurn.promptId)
+            );
+        }
     }
 
     // Compress message with pako (maximum compression level)
     const compressedMessage = pako.deflate(messageText_raw, { level: 9 });
     formData.append('text_compressed', new Blob([compressedMessage], { type: 'application/octet-stream' }));
     formData.append('is_compressed', 'true'); // Indicate that message is compressed
+    if (outgoingAnnotations.length > 0) {
+        formData.append('annotations', JSON.stringify(outgoingAnnotations));
+    }
     
     const reasoningSelection = getCurrentReasoningSelection();
     if ((!window.AurvekEmbed || window.AurvekEmbed.config?.controls?.reasoning) && reasoningSelection?.mode) {
@@ -1862,18 +2105,6 @@ function sendMessage(messageText, options = {}) {
 
     // Multi-AI: append model IDs if active
     if (isMultiAiRequest) {
-        // Block file attachments in Multi-AI v1
-        if (outgoingFiles && outgoingFiles.length > 0) {
-            NotificationModal.warning(
-                'Multi-AI',
-                window.AurvekI18n.t('chat.multi_files')
-            );
-            if (userMessageElement) userMessageElement.remove();
-            removeLoadingIndicator();
-            document.getElementById('message-text').disabled = false;
-            document.getElementById('message-text').focus();
-            return false;
-        }
         formData.append('multi_ai_models', JSON.stringify(selectedMultiAiModels.map((model) => model.llm_id)));
     }
 
@@ -1894,6 +2125,7 @@ function sendMessage(messageText, options = {}) {
     let botMessageElement = null;
     let botMessageParagraph = null;
     let streamContentReceived = false;
+    let persistedByServer = false;
     let streamErrorOccurred = false;
     let persistenceErrorOccurred = false;
     let streamSucceeded = false;
@@ -1964,14 +2196,20 @@ function sendMessage(messageText, options = {}) {
         // Handle user message cleanup
         if (hadAttachments) {
             // Files were sent -- keep user message in DOM for visual context
+            if (restoreText) {
+                restoreOutgoingAnnotations();
+            }
         } else if (userMsgEl && userMsgEl.parentNode) {
             if (restoreText) {
                 const originalText = userMsgEl.querySelector('p')?.textContent;
                 if (originalText) {
                     document.getElementById('message-text').value = originalText;
                 }
+                restoreOutgoingAnnotations();
             }
             userMsgEl.remove();
+        } else if (restoreText && !hadAttachments) {
+            restoreOutgoingAnnotations();
         }
 
         removeLoadingIndicator();
@@ -2041,6 +2279,7 @@ function sendMessage(messageText, options = {}) {
         if (errorData.range_retry_available === false) {
             removeRetryEcho();
             document.getElementById('message-text').value = messageText_raw;
+            restoreOutgoingAnnotations();
             NotificationModal.warning(
                 () => window.AurvekI18n.t('chat.pdf_large_title'),
                 () => window.AurvekI18n.t('chat.pdf_existing_large')
@@ -2053,6 +2292,7 @@ function sendMessage(messageText, options = {}) {
             removeRetryEcho();
             if (currentConversationId === sendConversationId) {
                 document.getElementById('message-text').value = messageText_raw;
+                restoreOutgoingAnnotations();
             }
             NotificationModal.warning(
                 () => window.AurvekI18n.t('chat.pdf_large_title'),
@@ -2130,18 +2370,26 @@ function sendMessage(messageText, options = {}) {
                 removeRetryEcho();
                 const absoluteStart = retryRangeBaseStart + start - 1;
                 const absoluteEnd = retryRangeBaseStart + end - 1;
-                sendMessage(messageText_raw, {
+                const retryAccepted = sendMessage(messageText_raw, {
                     filesOverride: filesForRetry,
+                    annotationsOverride: outgoingAnnotations,
+                    annotationsItemsOverride: annotationSendSnapshot?.items || outgoingAnnotations,
+                    annotationsThreadIdOverride: annotationSendSnapshot?.threadId ?? null,
                     pdfPageStart: absoluteStart,
                     pdfPageEnd: absoluteEnd,
                     pdfRetryToken: errorData.retry_token || null
                 });
+                if (retryAccepted === false && currentConversationId === sendConversationId) {
+                    document.getElementById('message-text').value = messageText_raw;
+                    restoreOutgoingAnnotations();
+                }
             },
             () => {
                 rangeActionTaken = true;
                 removeRetryEcho();
                 if (currentConversationId === sendConversationId) {
                     document.getElementById('message-text').value = messageText_raw;
+                    restoreOutgoingAnnotations();
                 }
             },
             {
@@ -2169,6 +2417,7 @@ function sendMessage(messageText, options = {}) {
                 removeRetryEcho();
                 if (currentConversationId === sendConversationId) {
                     document.getElementById('message-text').value = messageText_raw;
+                    restoreOutgoingAnnotations();
                 }
             }, { once: true });
         }
@@ -2208,6 +2457,9 @@ function sendMessage(messageText, options = {}) {
                         scratchpadTurn.container.appendChild(el);
                     }
                 });
+            }
+            if (!userMessageElement && outgoingAnnotations.length > 0 && uploadedElements[0]) {
+                window.AurvekAnnotations?.renderMessageAnnotationsHeader?.(uploadedElements[0], outgoingAnnotations);
             }
             const refs = (uploadedElements.attachmentRefs || [])
                 .map((attachment) => attachment.attachment_ref)
@@ -2316,6 +2568,20 @@ function sendMessage(messageText, options = {}) {
                         showPdfRangeRetryModal(body);
                         return null;
                     }
+                    if (body?.error === 'wellbeing_pause_required' || body?.error === 'wellbeing_pause_active') {
+                        discardUploadedRefs();
+                        const sameChat = conversationIdsMatch(currentConversationId, sendConversationId);
+                        removeRetryEcho(sameChat);
+                        if (sameChat) {
+                            document.getElementById('message-text').value = messageText_raw;
+                            restoreOutgoingAnnotations();
+                        } else resetSendUiForActiveConversation();
+                        if (scratchpadTurn) window.AurvekScratchpad?.onTurnFailed(scratchpadTurn, body.error);
+                        const message = body.message || window.AurvekI18n.t('chat_errors.' + body.error);
+                        NotificationModal.toast(message + (hadOutgoingAttachments
+                            ? ' ' + window.AurvekI18n.t('chat.reattach') : ''), 'warning');
+                        return null;
+                    }
                     if (body?.error_code === 'model_unavailable') {
                         discardUploadedRefs();
                         removeRetryEcho();
@@ -2324,6 +2590,7 @@ function sendMessage(messageText, options = {}) {
                         }
                         if (conversationIdsMatch(currentConversationId, sendConversationId)) {
                             document.getElementById('message-text').value = messageText_raw;
+                            restoreOutgoingAnnotations();
                             setCurrentModelAvailability(false, body.llm_id || expectedLlmId);
                             showModelUnavailableNotice(() => hadOutgoingAttachments
                                 ? ' ' + window.AurvekI18n.t('chat.reattach') : '');
@@ -2347,6 +2614,7 @@ function sendMessage(messageText, options = {}) {
                             sendConversationId
                         )) {
                             document.getElementById('message-text').value = messageText_raw;
+                            restoreOutgoingAnnotations();
                         }
                         if (conversationIdsMatch(
                             currentConversationId,
@@ -2484,6 +2752,13 @@ function sendMessage(messageText, options = {}) {
         botMessageElement = document.createElement('div');
         botMessageElement.classList.add('message', 'text-white', 'bot');
         botMessageElement.dataset.conversationId = sendConversationId;
+        if (outgoingAnnotations.length > 0) {
+            botMessageElement._referencedAnnotations = outgoingAnnotations.map((a, idx) => ({
+                index: idx + 1,
+                selected_text: a.selected_text,
+                comment: a.comment,
+            }));
+        }
         if (userMessageElement) {
             userMessageElement.dataset.conversationId = sendConversationId;
         }
@@ -2532,11 +2807,12 @@ function sendMessage(messageText, options = {}) {
         iconContainer.classList.add('icon-container');
 
         const getCurrentBotText = () => {
-            if (isMultiAiRequest) {
-                const activeText = getActiveMultiAiSlideText(botMessageElement);
-                return activeText || botMessageText;
-            }
-            return botMessageText;
+            const rawText = isMultiAiRequest
+                ? (getActiveMultiAiSlideText(botMessageElement) || botMessageText)
+                : botMessageText;
+            return botMessageElement._referencedAnnotations?.length && window.AurvekAnnotations
+                ? window.AurvekAnnotations.formatTextForCopyOrTts(rawText, botMessageElement._referencedAnnotations)
+                : rawText;
         };
 
         const audioIcon = createIcon('fa-volume-up', 'inline', () => textToSpeech(getCurrentBotText(), user_id, sendConversationId, audioIcon, 'bot'));
@@ -2647,8 +2923,16 @@ function sendMessage(messageText, options = {}) {
                 if (done) {
                     finishChatPerf();
                     refreshMemoryHealthBanner();
-                    if (userStopped && !streamContentReceived) {
+                    if (userStopped && !streamContentReceived && !persistedByServer) {
                         if (botMessageElement?.parentNode) botMessageElement.remove();
+                        if (userMessageElement?.parentNode && !hadOutgoingAttachments) {
+                            const inputEl = document.getElementById('message-text');
+                            if (messageText_raw && inputEl && !inputEl.value && conversationIdsMatch(currentConversationId, sendConversationId)) {
+                                inputEl.value = messageText_raw;
+                            }
+                            userMessageElement.remove();
+                        }
+                        restoreOutgoingAnnotations();
                         toggleSendButton(false);
                         return;
                     }
@@ -2668,7 +2952,7 @@ function sendMessage(messageText, options = {}) {
                     if (queuedForActivePhone) {
                         if (botMessageElement?.parentNode) botMessageElement.remove();
                     }
-                    if (!streamContentReceived && !streamErrorOccurred) {
+                    if (!streamContentReceived && !streamErrorOccurred && !persistedByServer) {
                         cleanupFailedStream(userMessageElement, botMessageElement, true);
                         const hadAttachments = hadOutgoingAttachments;
                         if (hadAttachments) {
@@ -2680,7 +2964,7 @@ function sendMessage(messageText, options = {}) {
                         }
                         return;
                     }
-                    if (streamErrorOccurred && !streamContentReceived) {
+                    if (streamErrorOccurred && !streamContentReceived && !persistedByServer) {
                         cleanupFailedStream(userMessageElement, botMessageElement, true);
                         return;
                     }
@@ -2705,8 +2989,16 @@ function sendMessage(messageText, options = {}) {
                         if (data === '[DONE]') {
                             finishChatPerf();
                             refreshMemoryHealthBanner();
-                            if (userStopped && !streamContentReceived) {
+                            if (userStopped && !streamContentReceived && !persistedByServer) {
                                 if (botMessageElement?.parentNode) botMessageElement.remove();
+                                if (userMessageElement?.parentNode && !hadOutgoingAttachments) {
+                                    const inputEl = document.getElementById('message-text');
+                                    if (messageText_raw && inputEl && !inputEl.value && conversationIdsMatch(currentConversationId, sendConversationId)) {
+                                        inputEl.value = messageText_raw;
+                                    }
+                                    userMessageElement.remove();
+                                }
+                                restoreOutgoingAnnotations();
                                 toggleSendButton(false);
                                 return;
                             }
@@ -2726,7 +3018,7 @@ function sendMessage(messageText, options = {}) {
                             if (queuedForActivePhone) {
                                 if (botMessageElement?.parentNode) botMessageElement.remove();
                             }
-                            if (!streamContentReceived && !streamErrorOccurred) {
+                            if (!streamContentReceived && !streamErrorOccurred && !persistedByServer) {
                                 cleanupFailedStream(userMessageElement, botMessageElement, true);
                                 const hadAttachments = hadOutgoingAttachments;
                                 if (hadAttachments) {
@@ -2738,7 +3030,7 @@ function sendMessage(messageText, options = {}) {
                                 }
                                 return;
                             }
-                            if (streamErrorOccurred && !streamContentReceived) {
+                            if (streamErrorOccurred && !streamContentReceived && !persistedByServer) {
                                 cleanupFailedStream(userMessageElement, botMessageElement, true);
                                 return;
                             }
@@ -2848,6 +3140,7 @@ function sendMessage(messageText, options = {}) {
                                 scrollToBottomIfNeeded();
                             } else if (parsedData.terminal === 'queued_for_active_phone') {
                                 queuedForActivePhone = true;
+                                persistedByServer = true;
                                 streamContentReceived = true;
                                 if (parsedData.message_id) {
                                     newUserMessageId = parsedData.message_id;
@@ -2984,9 +3277,11 @@ function sendMessage(messageText, options = {}) {
                             } else if (parsedData.message_ids) {
 								if (parsedData.message_ids.bot) {
 									newMessageId = parsedData.message_ids.bot;
+									persistedByServer = true;
 								}
                                 if (parsedData.message_ids.user) {
                                     newUserMessageId = parsedData.message_ids.user;
+                                    persistedByServer = true;
                                 }
                                 if (parsedData.thread_id) {
                                     resolvedScratchpadThreadId = parsedData.thread_id;
@@ -3165,6 +3460,7 @@ function sendMessage(messageText, options = {}) {
                 document.getElementById('message-text').value = messageText_raw;
                 userMessageElement.remove();
             }
+            restoreOutgoingAnnotations();
             if (scratchpadTurn && window.AurvekScratchpad) {
                 window.AurvekScratchpad.onTurnFailed(scratchpadTurn, null);
             }
@@ -3196,6 +3492,20 @@ function sendMessage(messageText, options = {}) {
                     }
                 });
             }
+            if (!streamContentReceived && !persistedByServer) {
+                const abortedDuringUpload = Boolean(error.renderedAttachmentElements);
+                if (userMessageElement && userMessageElement.parentNode && (!hadOutgoingAttachments || abortedDuringUpload)) {
+                    const inputEl = document.getElementById('message-text');
+                    if (messageText_raw && inputEl && !inputEl.value && conversationIdsMatch(currentConversationId, sendConversationId)) {
+                        inputEl.value = messageText_raw;
+                    }
+                    userMessageElement.remove();
+                }
+                if (botMessageElement && botMessageElement.parentNode) {
+                    botMessageElement.remove();
+                }
+                restoreOutgoingAnnotations();
+            }
             removeLoadingIndicator();
             if (scratchpadTurn && window.AurvekScratchpad) {
                 window.AurvekScratchpad.onTurnFailed(scratchpadTurn, null);
@@ -3209,8 +3519,8 @@ function sendMessage(messageText, options = {}) {
         }
         console.error('Stream error:', error);
 
-        if (streamContentReceived) {
-            // Partial content received -- backend likely saved. Keep messages.
+        if (streamContentReceived || persistedByServer) {
+            // Partial content or server persistence confirmed -- keep messages.
             removeLoadingIndicator();
             toggleSendButton(false);
             document.getElementById('message-text').disabled = false;
@@ -3612,8 +3922,9 @@ const renameConversation = withSession(function(conversationId) {
     // Close menu immediately
     closeAllChatMenus();
 
-    const conversationElement = document.querySelector(`[data-conversation-id="${conversationId}"]`);
-    const nameSpan = conversationElement.querySelector('.chat-name');
+    const conversationElement = document.querySelector(`.list-group-item[data-conversation-id="${conversationId}"]`);
+    const nameSpan = conversationElement?.querySelector('.chat-name');
+    if (!nameSpan) return;
     const currentName = nameSpan.textContent.trim();
 
     // Create an input to edit the name
@@ -3621,11 +3932,13 @@ const renameConversation = withSession(function(conversationId) {
     input.type = 'text';
     input.value = currentName;
     input.classList.add('rename-input');
+    input.setAttribute('aria-label', window.AurvekI18n.t('chat.rename'));
     input.maxLength = 256; // Limit to 256 characters
 
     // Replace the span with the input
     nameSpan.replaceWith(input);
     input.focus();
+    input.select();
 
     // Clean up all rename listeners and restore span
     function exitRenameMode() {
@@ -3635,8 +3948,10 @@ const renameConversation = withSession(function(conversationId) {
 
     // Function to save new name
     async function saveNewName() {
+        if (input.readOnly) return;
         const newName = input.value.trim().substring(0, 256); // Ensure maximum 256 characters
         if (newName && newName !== currentName) {
+            input.readOnly = true;
             try {
                 const response = await secureFetch(`/api/conversations/${conversationId}/rename`, {
                     method: 'POST',
@@ -3666,13 +3981,17 @@ const renameConversation = withSession(function(conversationId) {
         exitRenameMode();
     }
 
-    // Handle the event of pressing Enter or ESC
     input.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') {
-            saveNewName();
-        } else if (e.key === 'Escape') {
-            exitRenameMode();
-        }
+        // Escape in the main chat stops generation or removes an attachment.
+        // Keep editing keys local, including Enter while composing Japanese.
+        e.stopPropagation();
+        if (e.isComposing || e.keyCode === 229) return;
+        const selectAll = e.key === 'ArrowUp' && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey;
+        if (!selectAll && e.key !== 'Enter' && e.key !== 'Escape') return;
+        e.preventDefault();
+        if (selectAll) input.select();
+        else if (e.key === 'Enter') saveNewName();
+        else if (!input.readOnly) exitRenameMode();
     });
 
     // Handle the event of clicking outside the input
@@ -4587,6 +4906,7 @@ function getPlatformFromElement(element) {
 }
 
 function deactivateChat() {
+    window.AurvekAnnotations?.clearPending?.();
     // Hide the input box and buttons
     document.getElementById('message-input-container').style.display = 'none';
     
@@ -4668,9 +4988,22 @@ function loadConversations(loadMore = false, isInit = false) {
 }
 
 function processConversations(conversations, loadMore, isInit) {
+    const shouldRestoreScratchpad = Boolean(
+        isInit &&
+        window.__restoreScratchpadOnInit &&
+        window.AurvekScratchpad &&
+        typeof window.AurvekScratchpad.open === 'function' &&
+        !window.AurvekEmbed &&
+        !(typeof admin_view !== 'undefined' && admin_view)
+    );
+
     if (conversations.length === 0) {
         allConversationsLoaded = true;
         document.getElementById('load-more-button').style.display = 'none';
+        if (shouldRestoreScratchpad) {
+            window.__restoreScratchpadOnInit = false;
+            return window.AurvekScratchpad.open();
+        }
         if (isInit) {
             return startNewConversation();
         }
@@ -4678,7 +5011,11 @@ function processConversations(conversations, loadMore, isInit) {
     }
 
     conversations.forEach(conversation => {
-        addConversationElement(conversation, conversation.chat_name, currentConversationId);
+        addConversationElement(
+            conversation,
+            conversation.chat_name,
+            shouldRestoreScratchpad ? null : currentConversationId
+        );
     });
 
     const normalConversations = conversations.filter(
@@ -4708,6 +5045,11 @@ function processConversations(conversations, loadMore, isInit) {
         if (firstNewElement) {
             firstNewElement.scrollIntoView({ behavior: 'smooth' });
         }
+    }
+
+    if (shouldRestoreScratchpad) {
+        window.__restoreScratchpadOnInit = false;
+        return window.AurvekScratchpad.open();
     }
 
     if (isInit && currentConversationId !== null) {
@@ -4783,6 +5125,7 @@ function continueConversation(
     }
 
     removeOverlay();
+    window.AurvekAnnotations?.clearPending?.();
     if (window.AurvekScratchpad && window.AurvekScratchpad.isActive()) {
         window.AurvekScratchpad.exitMode();
     }
@@ -4846,6 +5189,9 @@ function continueConversation(
     if (selectedChat) {
         selectedChat.classList.add('active-chat');
     }
+    // Clear previous conversation DOM so stale messages cannot be annotated while loading
+    const prevMessagesContainer = document.getElementById('chat-messages-container');
+    if (prevMessagesContainer) prevMessagesContainer.innerHTML = '';
     // Disable input controls before loading messages
     disableInputControls();
 
@@ -5153,10 +5499,16 @@ function processMessage(
         typeof message.elevenlabs_voice === 'object'
         ? { elevenlabs_voice: message.elevenlabs_voice }
         : {};
+    const userRowAnnotations = Array.isArray(message.annotations) && message.annotations.length > 0
+        ? message.annotations
+        : null;
     const messageMetadata = {
         original_audio_url: message.original_audio_url,
         original_audio_label: message.original_audio_label,
         is_scratchpad: Boolean(message.is_scratchpad),
+        ...(Array.isArray(message.referenced_annotations) && message.referenced_annotations.length > 0
+            ? { referenced_annotations: message.referenced_annotations }
+            : {}),
         ...phoneMetadata,
         ...channelMetadata,
         ...elevenLabsVoiceMetadata
@@ -5206,7 +5558,34 @@ function processMessage(
         }
 
         if (Array.isArray(parsedMessage)) {
-            parsedMessage.forEach(item => {
+            if (parsedMessage.length === 0 && userRowAnnotations) {
+                addMessage(
+                    message.type,
+                    null,
+                    { timestamp: timestamps, isNewMessage: false },
+                    false,
+                    {
+                        type: 'text',
+                        text: '',
+                        annotations: userRowAnnotations,
+                        is_bookmarked: message.is_bookmarked,
+                        conversation_id: message.conversation_id,
+                        ...messageMetadata
+                    },
+                    prepend,
+                    container,
+                    message.id,
+                    message.citations
+                );
+                processedIds.add(message.id);
+                return;
+            }
+            const firstTextIdx = parsedMessage.findIndex(item => item && item.type === 'text');
+            const annotationsOwnerIdx = firstTextIdx !== -1 ? firstTextIdx : 0;
+            parsedMessage.forEach((item, itemIdx) => {
+                const itemAnnotations = (userRowAnnotations && itemIdx === annotationsOwnerIdx)
+                    ? { annotations: userRowAnnotations }
+                    : {};
                 if (item.type === 'text') {
                     messageObj = {
                         type: 'text',
@@ -5270,6 +5649,9 @@ function processMessage(
                     };
                 }
 
+                if (messageObj && itemAnnotations.annotations) {
+                    messageObj.annotations = itemAnnotations.annotations;
+                }
                 addMessage(
                     message.type,
                     null,
@@ -5288,6 +5670,7 @@ function processMessage(
                 text: String(parsedMessage),
                 is_bookmarked: message.is_bookmarked,
                 conversation_id: message.conversation_id,
+                ...(userRowAnnotations ? { annotations: userRowAnnotations } : {}),
                 ...messageMetadata
             };
             addMessage(
@@ -5308,6 +5691,7 @@ function processMessage(
             text: String(message.message),
             is_bookmarked: message.is_bookmarked,
             conversation_id: message.conversation_id,
+            ...(userRowAnnotations ? { annotations: userRowAnnotations } : {}),
             ...messageMetadata
         };
         addMessage(
@@ -5389,6 +5773,7 @@ async function loadMessages(
         }
         window.applicationConversation = conversationInfo.application
             ? {id: conversationId, application: conversationInfo.application} : null;
+        followBackgroundUpdates(conversationId, messages);
         setCurrentModelAvailability(conversationInfo.llm_enabled, conversationInfo.llm_id);
         setIncognitoUiState(isConversationIncognitoData(conversationInfo));
         // The header can still show the previous chat's model during navigation.
@@ -5401,6 +5786,7 @@ async function loadMessages(
         allMessagesLoaded = !data.has_more;
 
         if (!prepend) {
+            window.AurvekAnnotations?.dismissPopovers?.();
             chatMessagesContainer.innerHTML = '';
         }
 
@@ -5518,6 +5904,7 @@ function refreshActiveConversation() {
 }
 
 window.refreshActiveConversation = refreshActiveConversation;
+window.refreshBackgroundMessages = refreshBackgroundMessages;
 
 function getChatMessageElementById(messageId) {
     const chatMessagesContainer = document.getElementById('chat-messages-container');
@@ -5547,6 +5934,7 @@ function highlightAndScrollToMessage(messageId) {
 }
 
 function enableInputControls() {
+    void refreshBackgroundMessages();
     if (window.AurvekEmbed && (window.AurvekEmbed.isExpired() || !canSendMessages)) {
         document.getElementById('loading-indicator').style.display = 'none';
         return;
@@ -5819,6 +6207,7 @@ function closeCurrentIncognitoConversation() {
         loadedConversationIds.delete(Number(closingId));
         loadedConversationIds.delete(String(closingId));
         if (String(currentConversationId) === String(closingId)) {
+            window.AurvekAnnotations?.clearPending?.();
             currentConversationId = null;
             notifyConversationChannelControls();
             localStorage.removeItem('activeConversationId');
@@ -6180,6 +6569,7 @@ function loadBookmarkedMessages() {
     }
 
     const viewGeneration = beginConversationViewTransition();
+    window.AurvekAnnotations?.clearPending?.();
     if (window.AurvekScratchpad && window.AurvekScratchpad.isActive()) {
         window.AurvekScratchpad.exitMode();
     }
@@ -7016,6 +7406,7 @@ class ModelSelector {
             return;
         }
         
+        window.AurvekScratchpad?.closePromptMenu?.();
         this.dropdownMenu.classList.add('show');
         this.dropdownIcon.classList.add('expanded');
         

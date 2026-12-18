@@ -23,6 +23,11 @@ import orjson
 
 import common
 import database
+from chat.services.annotations import (
+    extract_annotation_preview_text,
+    has_annotations_column,
+    remap_annotations_source_ids,
+)
 from chat.services.conversations import create_conversation_core, load_conversation_payload
 from chat.services.locks import conversation_write_lock
 from chat.services.privacy import delete_message_rows, ensure_conversation_privacy_schema
@@ -34,8 +39,10 @@ from file_storage import (
 from integrations.messaging_voice_notes.service import (
     clone_message_channel_provenance_for_branch,
 )
-from llm_catalog import get_selector_llms
+from ai_runtime.provider_health import provider_from_machine, touch_provider_activity
+from llm_catalog import get_selector_llms, normalize_runtime_capability
 from log_config import logger
+from prompt_access import get_user_accessible_prompts
 from prompts import can_user_access_prompt
 from storage_quota import StorageQuotaExceededError, ensure_known_growth_fits
 
@@ -63,7 +70,10 @@ CREATE TABLE IF NOT EXISTS SCRATCHPAD_THREADS (
     extracted_to_conversation_id INTEGER DEFAULT NULL
         REFERENCES CONVERSATIONS(id) ON DELETE SET NULL,
     extracted_at TIMESTAMP DEFAULT NULL,
-    extracted_chat_name TEXT DEFAULT NULL
+    extracted_chat_name TEXT DEFAULT NULL,
+    thread_number INTEGER DEFAULT NULL,
+    prompt_id INTEGER DEFAULT NULL
+        REFERENCES PROMPTS(id) ON DELETE SET NULL
 )
 """
 
@@ -81,6 +91,16 @@ _THREAD_INDEX_STATEMENTS = (
     CREATE INDEX IF NOT EXISTS idx_scratchpad_threads_extracted_to
     ON SCRATCHPAD_THREADS(extracted_to_conversation_id)
     WHERE extracted_to_conversation_id IS NOT NULL
+    """,
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_scratchpad_threads_number
+    ON SCRATCHPAD_THREADS(conversation_id, thread_number)
+    WHERE thread_number IS NOT NULL
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_scratchpad_threads_prompt
+    ON SCRATCHPAD_THREADS(prompt_id)
+    WHERE prompt_id IS NOT NULL
     """,
 )
 
@@ -122,6 +142,51 @@ async def ensure_scratchpad_schema_on_connection(conn: aiosqlite.Connection) -> 
         """
     )
     await conn.execute(_THREADS_TABLE_SQL)
+    thread_cols = await _columns(conn, "SCRATCHPAD_THREADS")
+    if "thread_number" not in thread_cols:
+        await conn.execute(
+            "ALTER TABLE SCRATCHPAD_THREADS ADD COLUMN thread_number INTEGER DEFAULT NULL"
+        )
+    if "prompt_id" not in thread_cols:
+        await conn.execute(
+            "ALTER TABLE SCRATCHPAD_THREADS ADD COLUMN prompt_id INTEGER DEFAULT NULL "
+            "REFERENCES PROMPTS(id) ON DELETE SET NULL"
+        )
+        if "role_id" in await _columns(conn, "CONVERSATIONS"):
+            await conn.execute(
+                """
+                UPDATE SCRATCHPAD_THREADS
+                SET prompt_id = (
+                    SELECT c.role_id
+                    FROM CONVERSATIONS c
+                    WHERE c.id = SCRATCHPAD_THREADS.conversation_id
+                )
+                WHERE prompt_id IS NULL
+                """
+            )
+    missing_cursor = await conn.execute(
+        "SELECT id, conversation_id FROM SCRATCHPAD_THREADS "
+        "WHERE thread_number IS NULL ORDER BY conversation_id ASC, id ASC"
+    )
+    missing_rows = await missing_cursor.fetchall()
+    if missing_rows:
+        max_cursor = await conn.execute(
+            "SELECT conversation_id, COALESCE(MAX(thread_number), 0) "
+            "FROM SCRATCHPAD_THREADS GROUP BY conversation_id"
+        )
+        max_by_conv = {
+            int(row[0]): int(row[1]) for row in await max_cursor.fetchall()
+        }
+        updates = []
+        for row in missing_rows:
+            cid = int(row[1])
+            next_num = max_by_conv.get(cid, 0) + 1
+            max_by_conv[cid] = next_num
+            updates.append((next_num, int(row[0])))
+        await conn.executemany(
+            "UPDATE SCRATCHPAD_THREADS SET thread_number = ? WHERE id = ?",
+            updates,
+        )
     for statement in _THREAD_INDEX_STATEMENTS:
         await conn.execute(statement)
 
@@ -338,26 +403,35 @@ def _sanitize_single_line_text(value: str | None, *, max_chars: int | None = Non
     return cleaned
 
 
-def build_thread_title_preview(message: str | None) -> str | None:
+def build_thread_title_preview(
+    message: str | None,
+    *,
+    annotations_json: str | None = None,
+) -> str | None:
     """Return a short, single-line preview of a root question.
 
     Accepts plain text or the stored multimodal JSON list
-    (``[{"type": "text", "text": ...}, {"type": "image_url", ...}]``).
+    (``[{"type": "text", "text": ...}, {"type": "image_url", ...}]``), falling
+    back to the first user annotation comment or selected text when no message
+    body text is present.
     """
-    if not message:
-        return None
-    text = message
-    try:
-        parsed = orjson.loads(message)
-    except orjson.JSONDecodeError:
-        parsed = None
-    if isinstance(parsed, list):
-        text = " ".join(
-            str(part.get("text") or "")
-            for part in parsed
-            if isinstance(part, dict) and part.get("type") == "text"
-        )
-    text = _sanitize_single_line_text(_TAG_PATTERN.sub(" ", text))
+    text = ""
+    if message:
+        text = message
+        try:
+            parsed = orjson.loads(message)
+        except orjson.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, list):
+            text = " ".join(
+                str(part.get("text") or "")
+                for part in parsed
+                if isinstance(part, dict) and part.get("type") == "text"
+            )
+        text = _sanitize_single_line_text(_TAG_PATTERN.sub(" ", text))
+    if not text and annotations_json:
+        preview = extract_annotation_preview_text(annotations_json, TITLE_PREVIEW_MAX_CHARS)
+        text = _sanitize_single_line_text(_TAG_PATTERN.sub(" ", preview))
     if not text:
         return None
     if len(text) > TITLE_PREVIEW_MAX_CHARS:
@@ -380,7 +454,7 @@ async def validate_scratchpad_thread(
         """
         SELECT t.id, t.conversation_id, t.user_id, t.title_preview,
                t.created_at, t.last_activity, t.extracted_at,
-               t.extracted_to_conversation_id
+               t.extracted_to_conversation_id, t.thread_number, t.prompt_id
         FROM SCRATCHPAD_THREADS t
         JOIN CONVERSATIONS c ON c.id = t.conversation_id
         WHERE t.id = ? AND t.conversation_id = ? AND t.user_id = ?
@@ -395,6 +469,8 @@ async def validate_scratchpad_thread(
         raise ScratchpadError("scratchpad_thread_extracted", 409)
     return {
         "id": int(row[0]),
+        "thread_number": int(row[8]) if row[8] is not None else int(row[0]),
+        "prompt_id": int(row[9]) if row[9] is not None else None,
         "conversation_id": int(row[1]),
         "user_id": int(row[2]),
         "title_preview": row[3],
@@ -407,11 +483,14 @@ _THREAD_SELECT = """
     SELECT t.id, t.title_preview, t.created_at, t.last_activity,
            t.extracted_at, t.extracted_to_conversation_id,
            t.extracted_chat_name, target.id AS target_id,
-           target.chat_name AS target_chat_name
+           target.chat_name AS target_chat_name, t.thread_number,
+           t.prompt_id, tp.name AS prompt_name
     FROM SCRATCHPAD_THREADS t
     LEFT JOIN CONVERSATIONS target
       ON target.id = t.extracted_to_conversation_id
      AND target.user_id = t.user_id
+    LEFT JOIN PROMPTS tp
+      ON tp.id = t.prompt_id
 """
 
 
@@ -420,6 +499,9 @@ def _thread_payload(row) -> dict[str, Any]:
     target_alive = row[7] is not None
     return {
         "id": int(row[0]),
+        "thread_number": int(row[9]) if row[9] is not None else int(row[0]),
+        "prompt_id": int(row[10]) if row[10] is not None else None,
+        "prompt_name": row[11],
         "title_preview": row[1],
         "created_at": row[2],
         "last_activity": row[3],
@@ -566,12 +648,17 @@ async def _load_thread_message_rows(
     if not thread_ids:
         return []
     placeholders = ",".join("?" for _ in thread_ids)
+    annotations_select = (
+        "m.annotations_json"
+        if await has_annotations_column(conn)
+        else "NULL AS annotations_json"
+    )
     cursor = await conn.execute(
         f"""
         SELECT m.id AS message_id, m.conversation_id, m.user_id, u.username,
                m.message, m.type, strftime('%Y-%m-%d %H:%M:%S', m.date) AS date_utc,
                m.is_bookmarked, m.llm_id, l.machine AS llm_machine, l.model AS llm_model,
-               m.citations_json, m.thread_id
+               m.citations_json, m.thread_id, {annotations_select}
         FROM MESSAGES m
         LEFT JOIN USERS u ON m.user_id = u.id
         LEFT JOIN LLM l ON m.llm_id = l.id
@@ -770,6 +857,346 @@ async def _check_gptsub_allowed(current_user, *, model: str | None) -> bool:
     return bool(await gptsub_allowed(current_user, model=model))
 
 
+async def _parse_allowed_llms(raw_value: Any) -> list[int] | None:
+    if not raw_value:
+        return None
+    try:
+        parsed = orjson.loads(raw_value) if isinstance(raw_value, (str, bytes)) else raw_value
+    except orjson.JSONDecodeError:
+        return None
+    if not isinstance(parsed, list):
+        return None
+    ids: list[int] = []
+    for item in parsed:
+        try:
+            val = int(item)
+        except (TypeError, ValueError):
+            continue
+        if val > 0 and val not in ids:
+            ids.append(val)
+    return ids or None
+
+
+async def list_scratchpad_prompts(conn: aiosqlite.Connection, current_user) -> list[dict[str, Any]]:
+    """Return prompts accessible to ``current_user`` that are compatible with Scratchpad.
+
+    Excludes GranSabio-enabled prompts because Scratchpad blocks GranSabio.
+    """
+    user_id = int(current_user.id)
+    if not await _table_exists(conn, "PROMPTS") or not await _table_exists(conn, "USER_DETAILS"):
+        return []
+    ud_cols = await _columns(conn, "USER_DETAILS")
+    all_access = False
+    public_access = False
+    category_access = None
+    select_parts = []
+    if "all_prompts_access" in ud_cols:
+        select_parts.append("COALESCE(all_prompts_access, 0)")
+    else:
+        select_parts.append("0")
+    if "public_prompts_access" in ud_cols:
+        select_parts.append("COALESCE(public_prompts_access, 0)")
+    else:
+        select_parts.append("0")
+    if "category_access" in ud_cols:
+        select_parts.append("category_access")
+    else:
+        select_parts.append("NULL")
+    ud_cur = await conn.execute(
+        f"SELECT {', '.join(select_parts)} FROM USER_DETAILS WHERE user_id = ?",
+        (user_id,),
+    )
+    ud_row = await ud_cur.fetchone()
+    if ud_row is not None:
+        all_access = bool(ud_row[0])
+        public_access = bool(ud_row[1])
+        category_access = ud_row[2]
+
+    cursor = await conn.cursor()
+    accessible = await get_user_accessible_prompts(
+        current_user,
+        cursor,
+        all_prompts_access=all_access,
+        public_prompts_access=public_access,
+        category_access=category_access,
+    )
+    if not accessible:
+        return []
+
+    prompt_ids = [int(p["id"]) for p in accessible]
+    prompt_cols = await _columns(conn, "PROMPTS")
+    gransabio_expr = "COALESCE(gransabio_enabled, 0)" if "gransabio_enabled" in prompt_cols else "0"
+    forced_expr = "forced_llm_id" if "forced_llm_id" in prompt_cols else "NULL"
+    allowed_expr = "allowed_llms" if "allowed_llms" in prompt_cols else "NULL"
+    hide_expr = "COALESCE(hide_llm_name, 0)" if "hide_llm_name" in prompt_cols else "0"
+    paid_expr = "COALESCE(is_paid, 0)" if "is_paid" in prompt_cols else "0"
+    disable_ws_expr = "COALESCE(disable_web_search, 0)" if "disable_web_search" in prompt_cols else "0"
+    force_ws_expr = "COALESCE(force_web_search, 0)" if "force_web_search" in prompt_cols else "0"
+
+    placeholders = ",".join("?" for _ in prompt_ids)
+    meta_cur = await conn.execute(
+        f"""
+        SELECT id, {gransabio_expr}, {forced_expr}, {allowed_expr},
+               {hide_expr}, {paid_expr}, {disable_ws_expr}, {force_ws_expr}
+        FROM PROMPTS
+        WHERE id IN ({placeholders})
+        """,
+        prompt_ids,
+    )
+    meta_by_id: dict[int, tuple[Any, ...]] = {
+        int(row[0]): tuple(row) for row in await meta_cur.fetchall()
+    }
+
+    result: list[dict[str, Any]] = []
+    for item in accessible:
+        pid = int(item["id"])
+        meta = meta_by_id.get(pid)
+        if meta is None or bool(meta[1]):
+            continue
+        if not await can_user_access_prompt(current_user, pid, cursor):
+            continue
+        allowed_list = await _parse_allowed_llms(meta[3])
+        result.append(
+            {
+                "id": pid,
+                "name": item["name"],
+                "is_favorite": bool(item.get("is_favorite")),
+                "is_mine": bool(item.get("is_mine")),
+                "forced_llm_id": int(meta[2]) if meta[2] is not None else None,
+                "allowed_llms": allowed_list,
+                "hide_llm_name": bool(meta[4]),
+                "is_paid": bool(meta[5]),
+                "web_search_allowed": not bool(meta[6]),
+                "web_search_forced": bool(meta[7]),
+            }
+        )
+    return result
+
+
+async def enrich_scratchpad_conversation_payload(
+    cursor,
+    payload: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Attach live LLM availability and provider health to a scratchpad payload."""
+    if payload is None:
+        return None
+    llm_id = payload.get("llm_id")
+    llm_enabled = False
+    machine = payload.get("machine")
+    model = payload.get("llm_model")
+    if llm_id is not None:
+        await cursor.execute(
+            "SELECT COALESCE(enabled, 1), machine, model FROM LLM WHERE id = ?",
+            (int(llm_id),),
+        )
+        llm_row = await cursor.fetchone()
+        if llm_row is not None:
+            llm_enabled = bool(llm_row[0])
+            machine = llm_row[1] or machine
+            model = llm_row[2] or model
+    payload["llm_enabled"] = llm_enabled
+    payload["provider_health"] = touch_provider_activity(
+        provider_from_machine(machine, model)
+    )
+    return payload
+
+
+async def _is_llm_usable_for_scratchpad(
+    conn: aiosqlite.Connection,
+    llm_id: int,
+    *,
+    gptsub_allowed_ids: set[int] | None,
+) -> bool:
+    cur = await conn.execute(
+        "SELECT id, COALESCE(enabled, 1), machine, model FROM LLM WHERE id = ?",
+        (int(llm_id),),
+    )
+    row = await cur.fetchone()
+    if not row or not bool(row[1]) or row[2] == "GranSabio":
+        return False
+    if "web" not in normalize_runtime_capability(row[2], row[3])["channels"]:
+        return False
+    if row[2] == "GPTSub" and (
+        gptsub_allowed_ids is None or int(row[0]) not in gptsub_allowed_ids
+    ):
+        return False
+    return True
+
+
+async def _pick_prompt_compatible_llm(
+    conn: aiosqlite.Connection,
+    *,
+    current_llm_id: int | None,
+    forced_llm_id: int | None,
+    allowed_llms: list[int] | None,
+    gptsub_allowed_ids: set[int] | None = None,
+) -> tuple[int | None, bool]:
+    """Return ``(resolved_llm_id, changed)`` honoring prompt LLM constraints.
+
+    When no change is required, returns ``(current_llm_id, False)``. When a
+    prompt forces or restricts models and no enabled web-chat model matches,
+    returns ``(None, True)``.
+    """
+    candidates: list[int] | None = None
+    if forced_llm_id is not None:
+        if (
+            current_llm_id is not None
+            and int(current_llm_id) == int(forced_llm_id)
+            and await _is_llm_usable_for_scratchpad(
+                conn, int(current_llm_id), gptsub_allowed_ids=gptsub_allowed_ids
+            )
+        ):
+            return int(current_llm_id), False
+        candidates = [int(forced_llm_id)]
+    elif allowed_llms:
+        if (
+            current_llm_id is not None
+            and int(current_llm_id) in allowed_llms
+            and await _is_llm_usable_for_scratchpad(
+                conn, int(current_llm_id), gptsub_allowed_ids=gptsub_allowed_ids
+            )
+        ):
+            return int(current_llm_id), False
+        candidates = list(allowed_llms)
+    else:
+        return current_llm_id, False
+
+    for candidate_id in candidates:
+        if await _is_llm_usable_for_scratchpad(
+            conn, int(candidate_id), gptsub_allowed_ids=gptsub_allowed_ids
+        ):
+            return int(candidate_id), True
+    return None, True
+
+
+async def _collect_allowed_gptsub_ids(
+    conn: aiosqlite.Connection,
+    current_user,
+    llm_ids: list[int],
+) -> set[int]:
+    if not llm_ids:
+        return set()
+    placeholders = ",".join("?" for _ in llm_ids)
+    cur = await conn.execute(
+        f"SELECT id, model FROM LLM WHERE id IN ({placeholders}) AND machine = 'GPTSub' AND COALESCE(enabled, 1) = 1",
+        llm_ids,
+    )
+    allowed: set[int] = set()
+    for row in await cur.fetchall():
+        if await _check_gptsub_allowed(current_user, model=row[1]):
+            allowed.add(int(row[0]))
+    return allowed
+
+
+async def set_scratchpad_prompt(
+    current_user,
+    *,
+    prompt_id: int | None,
+) -> dict[str, Any]:
+    """Update the user's scratchpad active prompt (``CONVERSATIONS.role_id``).
+
+    Validates prompt access and non-GranSabio eligibility. If the selected prompt
+    forces or restricts models, also switches ``CONVERSATIONS.llm_id`` to a
+    compatible enabled web-chat model.
+    """
+    user_id = int(current_user.id)
+    scratchpad_conv_id, _ = await ensure_scratchpad_conversation(current_user)
+    target_prompt_id = int(prompt_id) if prompt_id is not None else None
+    if target_prompt_id is not None and target_prompt_id <= 0:
+        raise ScratchpadError("invalid_request", 400)
+
+    async with conversation_write_lock(scratchpad_conv_id):
+        async with database.get_db_connection() as conn:
+            await ensure_conversation_privacy_schema(conn)
+            prompt_cols = await _columns(conn, "PROMPTS")
+            gransabio_expr = "COALESCE(gransabio_enabled, 0)" if "gransabio_enabled" in prompt_cols else "0"
+            forced_expr = "forced_llm_id" if "forced_llm_id" in prompt_cols else "NULL"
+            allowed_expr = "allowed_llms" if "allowed_llms" in prompt_cols else "NULL"
+
+            # Pre-evaluate GPTSub eligibility outside BEGIN IMMEDIATE.
+            pre_gptsub_allowed: set[int] = set()
+            if target_prompt_id is not None:
+                pre_cur = await conn.execute(
+                    f"SELECT {forced_expr}, {allowed_expr} FROM PROMPTS WHERE id = ?",
+                    (target_prompt_id,),
+                )
+                pre_p = await pre_cur.fetchone()
+                if pre_p is not None:
+                    cand_ids: list[int] = []
+                    if pre_p[0] is not None:
+                        cand_ids.append(int(pre_p[0]))
+                    allowed_pre = await _parse_allowed_llms(pre_p[1])
+                    if allowed_pre:
+                        cand_ids.extend(allowed_pre)
+                    if cand_ids:
+                        pre_gptsub_allowed = await _collect_allowed_gptsub_ids(
+                            conn, current_user, list(dict.fromkeys(cand_ids))
+                        )
+
+            await conn.execute("BEGIN IMMEDIATE")
+            try:
+                cursor = await conn.cursor()
+                await cursor.execute(
+                    "SELECT llm_id FROM CONVERSATIONS WHERE id = ? AND user_id = ? AND is_scratchpad = 1",
+                    (scratchpad_conv_id, user_id),
+                )
+                conv_row = await cursor.fetchone()
+                if conv_row is None:
+                    raise ScratchpadError("conversation_not_found", 404)
+                current_llm_id = int(conv_row[0]) if conv_row[0] is not None else None
+                next_llm_id = current_llm_id
+
+                if target_prompt_id is not None:
+                    await cursor.execute(
+                        f"SELECT id, {gransabio_expr}, {forced_expr}, {allowed_expr} FROM PROMPTS WHERE id = ?",
+                        (target_prompt_id,),
+                    )
+                    p_row = await cursor.fetchone()
+                    if p_row is None:
+                        raise ScratchpadError("prompt_not_found", 404)
+                    if not await can_user_access_prompt(current_user, target_prompt_id, cursor):
+                        raise ScratchpadError("prompt_access_denied", 403)
+                    if bool(p_row[1]):
+                        raise ScratchpadError(SCRATCHPAD_UNAVAILABLE_CODE, 400)
+                    forced_llm_id = int(p_row[2]) if p_row[2] is not None else None
+                    allowed_llms = await _parse_allowed_llms(p_row[3])
+                    resolved_llm_id, changed = await _pick_prompt_compatible_llm(
+                        conn,
+                        current_llm_id=current_llm_id,
+                        forced_llm_id=forced_llm_id,
+                        allowed_llms=allowed_llms,
+                        gptsub_allowed_ids=pre_gptsub_allowed,
+                    )
+                    if changed:
+                        if resolved_llm_id is None:
+                            raise ScratchpadError("model_unavailable", 409)
+                        next_llm_id = resolved_llm_id
+
+                await cursor.execute(
+                    """
+                    UPDATE CONVERSATIONS
+                    SET role_id = ?, llm_id = ?, active_extension_id = NULL
+                    WHERE id = ? AND user_id = ? AND is_scratchpad = 1
+                    """,
+                    (target_prompt_id, next_llm_id, scratchpad_conv_id, user_id),
+                )
+                payload = await load_conversation_payload(
+                    cursor,
+                    conversation_id=scratchpad_conv_id,
+                    user_id=user_id,
+                    default_name=SCRATCHPAD_CHAT_NAME,
+                )
+                await enrich_scratchpad_conversation_payload(cursor, payload)
+                await conn.commit()
+            except BaseException:
+                await conn.rollback()
+                raise
+
+    if payload is None:
+        raise ScratchpadError("conversation_not_found", 404)
+    return payload
+
+
 async def extract_scratchpad_thread(
     current_user,
     *,
@@ -809,10 +1236,12 @@ async def extract_scratchpad_thread(
                 # link-generation upgrade never deadlocks against our write txn.
                 pre_cursor = await conn.execute(
                     """
-                    SELECT t.extracted_at, c.llm_id, l.machine, l.model
+                    SELECT t.extracted_at, t.prompt_id AS thread_prompt_id,
+                           c.role_id, c.llm_id,
+                           p.forced_llm_id, p.allowed_llms
                     FROM SCRATCHPAD_THREADS t
                     JOIN CONVERSATIONS c ON c.id = t.conversation_id
-                    LEFT JOIN LLM l ON l.id = c.llm_id
+                    LEFT JOIN PROMPTS p ON p.id = t.prompt_id
                     WHERE t.id = ? AND t.conversation_id = ? AND t.user_id = ?
                       AND c.user_id = t.user_id AND c.is_scratchpad = 1
                     """,
@@ -820,16 +1249,21 @@ async def extract_scratchpad_thread(
                 )
                 pre_row = await pre_cursor.fetchone()
                 await pre_cursor.close()
-                pre_gptsub_llm_id: int | None = None
-                pre_gptsub_ok = False
-                if (
-                    pre_row is not None
-                    and pre_row["extracted_at"] is None
-                    and pre_row["machine"] == "GPTSub"
-                ):
-                    pre_gptsub_llm_id = int(pre_row["llm_id"])
-                    pre_gptsub_ok = await _check_gptsub_allowed(
-                        current_user, model=pre_row["model"]
+                pre_gptsub_allowed: set[int] = set()
+                pre_gptsub_checked_ids: set[int] = set()
+                if pre_row is not None and pre_row["extracted_at"] is None:
+                    cand_ids: list[int] = []
+                    if pre_row["llm_id"] is not None:
+                        cand_ids.append(int(pre_row["llm_id"]))
+                    if pre_row["forced_llm_id"] is not None:
+                        cand_ids.append(int(pre_row["forced_llm_id"]))
+                    pre_allowed_llms = await _parse_allowed_llms(pre_row["allowed_llms"])
+                    if pre_allowed_llms:
+                        cand_ids.extend(pre_allowed_llms)
+                    unique_cands = list(dict.fromkeys(cand_ids))
+                    pre_gptsub_checked_ids = set(unique_cands)
+                    pre_gptsub_allowed = await _collect_allowed_gptsub_ids(
+                        conn, current_user, unique_cands
                     )
 
                 dst_dir_created = None
@@ -842,6 +1276,7 @@ async def extract_scratchpad_thread(
                         SELECT t.id, t.conversation_id, t.user_id, t.title_preview,
                                t.created_at, t.last_activity, t.extracted_at,
                                t.extracted_to_conversation_id, t.extracted_chat_name,
+                               t.prompt_id AS thread_prompt_id,
                                target.id AS target_id,
                                c.role_id, c.llm_id, c.active_extension_id
                         FROM SCRATCHPAD_THREADS t
@@ -877,10 +1312,16 @@ async def extract_scratchpad_thread(
                         if await cursor.fetchone() is None:
                             raise ScratchpadError("folder_invalid", 400)
 
+                    annotations_col_available = await has_annotations_column(conn)
+                    annotations_select = (
+                        "annotations_json"
+                        if annotations_col_available
+                        else "NULL AS annotations_json"
+                    )
                     await cursor.execute(
-                        """
+                        f"""
                         SELECT id, message, type, date, input_tokens_used, output_tokens_used,
-                               is_bookmarked, llm_id, citations_json
+                               is_bookmarked, llm_id, citations_json, {annotations_select}
                         FROM MESSAGES
                         WHERE conversation_id = ? AND thread_id = ?
                         ORDER BY id ASC
@@ -891,14 +1332,39 @@ async def extract_scratchpad_thread(
                     if not source_messages:
                         raise ScratchpadError("invalid_request", 400)
 
-                    source_role_id = thread_row["role_id"]
+                    source_role_id = thread_row["thread_prompt_id"]
                     source_llm_id = thread_row["llm_id"]
-                    source_extension_id = thread_row["active_extension_id"]
+                    source_extension_id = (
+                        thread_row["active_extension_id"]
+                        if source_role_id is not None and source_role_id == thread_row["role_id"]
+                        else None
+                    )
 
                     if source_role_id and not await can_user_access_prompt(
                         current_user, source_role_id, cursor
                     ):
                         raise ScratchpadError("prompt_access_denied", 403)
+
+                    if source_role_id:
+                        await cursor.execute(
+                            "SELECT forced_llm_id, allowed_llms FROM PROMPTS WHERE id = ?",
+                            (source_role_id,),
+                        )
+                        prompt_limits = await cursor.fetchone()
+                        if prompt_limits is not None:
+                            forced_id = int(prompt_limits[0]) if prompt_limits[0] is not None else None
+                            allowed_ids = await _parse_allowed_llms(prompt_limits[1])
+                            resolved_llm_id, llm_changed = await _pick_prompt_compatible_llm(
+                                conn,
+                                current_llm_id=source_llm_id,
+                                forced_llm_id=forced_id,
+                                allowed_llms=allowed_ids,
+                                gptsub_allowed_ids=pre_gptsub_allowed,
+                            )
+                            if llm_changed:
+                                if resolved_llm_id is None:
+                                    raise ScratchpadError("model_unavailable", 409)
+                                source_llm_id = resolved_llm_id
 
                     await cursor.execute(
                         "SELECT COALESCE(enabled, 1), machine, model FROM LLM WHERE id = ?",
@@ -908,12 +1374,12 @@ async def extract_scratchpad_thread(
                     if not llm_row or not bool(llm_row[0]):
                         raise ScratchpadError("model_unavailable", 409)
                     if llm_row[1] == "GPTSub":
-                        if pre_gptsub_llm_id != source_llm_id:
+                        if int(source_llm_id) not in pre_gptsub_checked_ids:
                             if attempt == 0:
                                 await conn.rollback()
                                 continue
                             raise ScratchpadError("subscription_branch_required", 403)
-                        if not pre_gptsub_ok:
+                        if int(source_llm_id) not in pre_gptsub_allowed:
                             raise ScratchpadError("subscription_branch_required", 403)
 
                     cleaned_name = _sanitize_single_line_text(chat_name, max_chars=256)
@@ -922,11 +1388,17 @@ async def extract_scratchpad_thread(
                             thread_row["title_preview"], max_chars=256
                         )
                     if not cleaned_name:
-                        first_user_text = next(
-                            (m["message"] for m in source_messages if m["type"] == "user"),
-                            source_messages[0]["message"],
+                        first_user_msg = next(
+                            (m for m in source_messages if m["type"] == "user"),
+                            source_messages[0],
                         )
-                        cleaned_name = build_thread_title_preview(first_user_text) or default_chat_name
+                        cleaned_name = (
+                            build_thread_title_preview(
+                                first_user_msg["message"],
+                                annotations_json=first_user_msg["annotations_json"],
+                            )
+                            or default_chat_name
+                        )
 
                     user_prefix, old_path_segment, src_dir = _conversation_files_location(
                         current_user.username, scratchpad_conv_id
@@ -994,6 +1466,7 @@ async def extract_scratchpad_thread(
 
                     has_channel_provenance = await _table_exists(conn, "MESSAGE_CHANNEL_PROVENANCE")
                     has_input_provenance = await _table_exists(conn, "MESSAGE_INPUT_PROVENANCE")
+                    old_to_new_id_map: dict[int, int] = {}
 
                     for src_msg in source_messages:
                         initial_message = _rewrite_thread_disk_paths(
@@ -1002,30 +1475,65 @@ async def extract_scratchpad_thread(
                             new_path_segment=new_path_segment,
                             allowed_subpaths=existing_subpath_set,
                         )
-                        await cursor.execute(
-                            """
-                            INSERT INTO MESSAGES (
-                                conversation_id, user_id, message, type, date,
-                                input_tokens_used, output_tokens_used, is_bookmarked,
-                                llm_id, citations_json, thread_id
+                        remapped_annotations = (
+                            remap_annotations_source_ids(
+                                src_msg["annotations_json"],
+                                old_to_new_id_map,
                             )
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
-                            RETURNING id
-                            """,
-                            (
-                                new_conv_id,
-                                user_id,
-                                initial_message,
-                                src_msg["type"],
-                                src_msg["date"],
-                                src_msg["input_tokens_used"],
-                                src_msg["output_tokens_used"],
-                                src_msg["is_bookmarked"],
-                                src_msg["llm_id"],
-                                src_msg["citations_json"],
-                            ),
+                            if src_msg["annotations_json"]
+                            else None
                         )
+                        if annotations_col_available:
+                            await cursor.execute(
+                                """
+                                INSERT INTO MESSAGES (
+                                    conversation_id, user_id, message, type, date,
+                                    input_tokens_used, output_tokens_used, is_bookmarked,
+                                    llm_id, citations_json, thread_id, annotations_json
+                                )
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                                RETURNING id
+                                """,
+                                (
+                                    new_conv_id,
+                                    user_id,
+                                    initial_message,
+                                    src_msg["type"],
+                                    src_msg["date"],
+                                    src_msg["input_tokens_used"],
+                                    src_msg["output_tokens_used"],
+                                    src_msg["is_bookmarked"],
+                                    src_msg["llm_id"],
+                                    src_msg["citations_json"],
+                                    remapped_annotations,
+                                ),
+                            )
+                        else:
+                            await cursor.execute(
+                                """
+                                INSERT INTO MESSAGES (
+                                    conversation_id, user_id, message, type, date,
+                                    input_tokens_used, output_tokens_used, is_bookmarked,
+                                    llm_id, citations_json, thread_id
+                                )
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                                RETURNING id
+                                """,
+                                (
+                                    new_conv_id,
+                                    user_id,
+                                    initial_message,
+                                    src_msg["type"],
+                                    src_msg["date"],
+                                    src_msg["input_tokens_used"],
+                                    src_msg["output_tokens_used"],
+                                    src_msg["is_bookmarked"],
+                                    src_msg["llm_id"],
+                                    src_msg["citations_json"],
+                                ),
+                            )
                         new_msg_id = int((await cursor.fetchone())[0])
+                        old_to_new_id_map[int(src_msg["id"])] = new_msg_id
                         rewritten = await clone_attachments_for_branch(
                             conn,
                             old_message_id=int(src_msg["id"]),

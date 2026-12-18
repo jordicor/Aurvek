@@ -26,6 +26,7 @@ ChannelName = Literal["web", "whatsapp", "telegram", "device", "phone"]
 PersistenceMode = Literal["immediate", "deferred", "ingest_only", "delegation"]
 InputOrigin = Literal[
     "web.message",
+    "web.supervisor",
     "web.live_voice",
     "whatsapp.message",
     "whatsapp.voice_note",
@@ -54,7 +55,7 @@ _DEFAULT_INPUT_ORIGIN: dict[ChannelName, InputOrigin] = {
     "phone": "phone.live_call",
 }
 _ALLOWED_INPUT_ORIGINS: dict[ChannelName, frozenset[InputOrigin]] = {
-    "web": frozenset({"web.message", "web.live_voice"}),
+    "web": frozenset({"web.message", "web.live_voice", "web.supervisor"}),
     "whatsapp": frozenset(
         {"whatsapp.message", "whatsapp.voice_note", "whatsapp.audio"}
     ),
@@ -73,7 +74,7 @@ _SPOKEN_INPUT_ORIGINS = frozenset(
     }
 )
 _TEXT_INPUT_ORIGINS = frozenset(
-    {"web.message", "whatsapp.message", "telegram.message", "device.message"}
+    {"web.message", "web.supervisor", "whatsapp.message", "telegram.message", "device.message"}
 )
 CommitGuard = Callable[..., bool | Awaitable[bool]]
 CommitObserver = Callable[["ChannelCommit"], None | Awaitable[None]]

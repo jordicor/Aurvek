@@ -95,7 +95,7 @@ const ThemeManager = {
      */
     disableAllThemeCSS(pattern) {
         document.querySelectorAll('link[rel="stylesheet"]').forEach(link => {
-            if (link.href && link.href.includes(pattern)) {
+            if (link.href && link.href.includes(pattern) && !link.href.includes('chat-common.css')) {
                 link.disabled = true;
             }
         });
@@ -134,6 +134,7 @@ const ThemeManager = {
             const existingLink = document.querySelector(`link[href*="${cssPattern}${theme}.css"]`);
             if (existingLink) {
                 existingLink.disabled = false;
+                existingLink.dataset.loadedTheme = theme;
                 resolve(existingLink);
                 return;
             }
@@ -142,6 +143,7 @@ const ThemeManager = {
             const link = document.createElement('link');
             link.rel = 'stylesheet';
             link.href = fullPath;
+            link.dataset.loadedTheme = theme;
 
             link.onload = () => {
                 resolve(link);
@@ -190,18 +192,23 @@ const ThemeManager = {
         }
 
         if (reload) {
-            // Save current conversation ID before reload (for chat page)
-            if (typeof currentConversationId !== 'undefined' && currentConversationId) {
+            // Save active chat view before reload (for chat page)
+            if (window.AurvekScratchpad?.isActive?.()) {
+                localStorage.setItem('restoreScratchpad', '1');
+                localStorage.removeItem('restoreConversationId');
+            } else if (typeof currentConversationId !== 'undefined' && currentConversationId) {
                 localStorage.setItem('restoreConversationId', currentConversationId);
+                localStorage.removeItem('restoreScratchpad');
             }
             // Reload page to cleanly apply new theme
             location.reload();
         } else {
             // Apply without reload (used during init fallback when theme-loader.js didn't run)
             this.loadCSS(theme)
-                .then(() => {
-                    this.applyThemeEffects(theme);
-                    this.updateDropdown(theme);
+                .then((loadedLink) => {
+                    const resolvedTheme = loadedLink?.dataset?.loadedTheme || theme;
+                    this.applyThemeEffects(resolvedTheme);
+                    this.updateDropdown(resolvedTheme);
                 })
                 .catch(err => console.error('ThemeManager: Error setting theme:', err));
         }
@@ -429,19 +436,24 @@ const ThemeManager = {
                 // Forced theme is different - need to switch
                 // This happens when creator sets a forced theme after page load
                 this.loadCSS(this.forcedTheme)
-                    .then(() => this.applyThemeEffects(this.forcedTheme))
+                    .then((loadedLink) => {
+                        const resolvedTheme = loadedLink?.dataset?.loadedTheme || this.forcedTheme;
+                        this.applyThemeEffects(resolvedTheme);
+                        this.updateDropdown(resolvedTheme);
+                    })
                     .catch(err => console.error('ThemeManager: Error applying forced theme:', err));
             } else {
                 // Theme already correct - just apply effects and update dropdown
                 this.applyThemeEffects(activeTheme);
+                this.updateDropdown(activeTheme);
             }
-            this.updateDropdown(activeTheme);
         } else {
             // theme-loader.js did NOT run (fallback for pages without it)
             // Load theme the old way
             if (activeTheme !== 'default') {
                 this.setTheme(activeTheme, false);
             } else {
+                this.applyThemeEffects('default');
                 this.updateDropdown('default');
             }
         }
@@ -543,6 +555,10 @@ const ThemeManager = {
      * @param {string} theme - Theme name
      */
     applyThemeEffects(theme) {
+        if (theme) {
+            document.documentElement.setAttribute('data-theme', theme);
+        }
+
         // Handle terminal theme body class
         document.body.classList.remove('terminal-theme');
         if (theme === 'terminal') {

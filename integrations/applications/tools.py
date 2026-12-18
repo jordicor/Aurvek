@@ -40,6 +40,9 @@ def needs_application_search_connector(machine: str, model: str) -> bool:
 
 async def application_search_catalog(user_id, conversation_id, machine, model,
                                      mode, context, selected, native_tools, *, service=None):
+    from .background_context import current_background
+    if current_background() is not None:
+        return None, selected
     if (context is None or mode != "native"
             or not needs_application_search_connector(machine, model)):
         return mode, selected
@@ -87,6 +90,13 @@ async def application_tool_catalog(user_id, conversation_id, native_tools, *, se
         session_tools = live_tools_for_context(turn.context, user_id=user_id, conversation_id=conversation_id)
     if not context.capabilities.get("tools"):
         return context, session_tools
+    from .background_context import current_background
+    background = current_background()
+    if background is not None:
+        from .http_tools import ApplicationHTTPToolService
+        if not background.matches(context):
+            raise EmbedError("application_scope_mismatch", 403)
+        return context, await ApplicationHTTPToolService(service).list_http_tools(context)
     async with service.store.connection(readonly=True) as connection:
         config, _, _, _ = await service._scope(connection, context.app_id, context.subject,
             context.user_id, context.context_id, context.assistant_id)
@@ -128,6 +138,14 @@ async def application_tool_catalog(user_id, conversation_id, native_tools, *, se
     return context, catalog
 
 
+class InvalidApplicationToolArguments(EmbedError):
+    """The offered tool rejected its arguments before it was dispatched."""
+
+    def __init__(self, schema_path: str):
+        super().__init__("invalid_tool_arguments", 422)
+        self.schema_path = schema_path
+
+
 async def authorize_application_tool(user_id, conversation_id, name, arguments, *,
                                      offered_tools=None, service=None):
     """Recheck the same catalog at execution, including native-URL entry."""
@@ -141,8 +159,12 @@ async def authorize_application_tool(user_id, conversation_id, name, arguments, 
     tool = next((item for item in catalog if item.get("function", {}).get("name") == name), None)
     if tool is None:
         raise EmbedError("application_tool_denied", 403)
-    if not isinstance(arguments, dict) or list(Draft202012Validator(tool["function"]["parameters"]).iter_errors(arguments)):
-        raise EmbedError("invalid_tool_arguments", 422)
+    if not isinstance(arguments, dict):
+        raise InvalidApplicationToolArguments("type")
+    violation = next(Draft202012Validator(tool["function"]["parameters"]).iter_errors(arguments), None)
+    if violation is not None:
+        # Only the declared schema path is returned, never the supplied value.
+        raise InvalidApplicationToolArguments("/".join(map(str, violation.absolute_schema_path)))
     # This legacy analysis accepts a conversation ID. Sharing a user/context
     # does not authorize it to read another assistant's private transcript.
     if name == "dream_of_consciousness" and arguments.get("conversation_id") != context.conversation_id:

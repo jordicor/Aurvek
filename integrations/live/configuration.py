@@ -109,12 +109,16 @@ async def application_history(connection, settings, conversation_id, *, previous
     prepared = (await ApplicationPreparedContextService(get_embed_store()).load(connection,
         conversation_id=conversation_id, user_id=user_id)) if stored else None
     last_id = prepared["messages"][-1]["message_id"] if prepared else 0
-    size = await (await connection.execute("SELECT COUNT(*),COALESCE(SUM(length(CAST(message AS BLOB))),0) "
+    from chat.services.annotations import has_annotations_column
+    has_ann = await has_annotations_column(connection)
+    ann_bytes_expr = "+COALESCE(length(CAST(annotations_json AS BLOB)),0)" if has_ann else ""
+    ann_select = ",annotations_json" if has_ann else ""
+    size = await (await connection.execute(f"SELECT COUNT(*),COALESCE(SUM(length(CAST(message AS BLOB)){ann_bytes_expr}),0) "
         "FROM MESSAGES WHERE conversation_id=? AND user_id=? AND id>?",
         (conversation_id, user_id, last_id))).fetchone()
     if size[0] > SNAPSHOT_MAX_MESSAGES or size[1] > SNAPSHOT_MAX_BYTES:
         raise EmbedError("live_context_preparation_required", 409)
-    cursor = await connection.execute("SELECT id,message,type,date,llm_id FROM MESSAGES "
+    cursor = await connection.execute(f"SELECT id,message,type,date,llm_id{ann_select} FROM MESSAGES "
         "WHERE conversation_id=? AND user_id=? AND id>? ORDER BY id", (conversation_id, user_id, last_id))
     sources, history, revisions, exported_bytes = ApplicationSourceService(None), [], {}, 0
     if prepared:
@@ -126,6 +130,8 @@ async def application_history(connection, settings, conversation_id, *, previous
         records = [dict(row) for row in rows]
         projected = await sources._messages(connection, scope, records)
         for original, item in zip(records, projected, strict=True):
+            if original.get("annotations_json") is None:
+                original.pop("annotations_json", None)
             revisions[original["id"]] = _revision({"stored": original, "source": item})
             exported_bytes += len(json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
             if exported_bytes > SNAPSHOT_MAX_BYTES:
@@ -249,13 +255,18 @@ async def provider_configuration(connection, settings, conversation_id, *, appli
         if application_context is not None:
             application_context.update(state)
     else:
+        from chat.services.annotations import format_message_with_annotations, has_annotations_column
+        ann_select = ",annotations_json" if await has_annotations_column(connection) else ",NULL AS annotations_json"
         rows = await (await connection.execute(
-            "SELECT type,message FROM MESSAGES WHERE conversation_id=? AND type IN ('user','bot') "
+            f"SELECT type,message{ann_select} FROM MESSAGES WHERE conversation_id=? AND type IN ('user','bot') "
             "AND CASE WHEN json_valid(message) THEN json_extract(message,'$[0].audio_file.live_capture') "
             "ELSE NULL END IS NULL ORDER BY id DESC LIMIT 40", (conversation_id,))).fetchall()
         history, remaining = [], 24000
-        for role, message in rows:
-            text = history_text(message)[-min(remaining, 6000):]
+        for role, message, annotations_json in rows:
+            raw_text = history_text(message)
+            if role == "user" and annotations_json:
+                raw_text = format_message_with_annotations(raw_text, annotations_json)
+            text = raw_text[-min(remaining, 6000):]
             if text:
                 history.append({"type": "message", "role": "assistant" if role == "bot" else "user",
                     "content": [{"type": "output_text" if role == "bot" else "input_text", "text": text}]})

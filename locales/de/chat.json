@@ -284,5 +284,25 @@
   "gransabio.failed": "Fehlgeschlagen",
   "gransabio.summary": "GranSabio: {status} (Bewertung: {score}; Durchläufe: {iterations})",
   "gransabio.summary_cost": "GranSabio: {status} (Bewertung: {score}; Durchläufe: {iterations}; Kosten: {cost})",
-  "reasoning.auto": "Automatisch"
+  "reasoning.auto": "Automatisch",
+  "annotations_add_to_chat": "Zum Chat hinzufügen",
+  "annotations_count": {
+    "one": "{count} Anmerkung",
+    "other": "{count} Anmerkungen"
+  },
+  "annotations_item_label": "Anmerkung {index}",
+  "annotations_selected_text": "Ausgewählter Text:",
+  "annotations_user_comment": "Benutzerkommentar:",
+  "annotations_comment_placeholder": "Kommentar hinzufügen...",
+  "annotations_no_comment": "Kein Kommentar",
+  "annotations_confirm": "Anmerkung bestätigen",
+  "annotations_clear_all": "Alle Anmerkungen löschen",
+  "annotations_edit": "Anmerkung bearbeiten",
+  "annotations_delete": "Anmerkung löschen",
+  "annotations_cancel": "Abbrechen",
+  "annotations_save": "Speichern",
+  "annotations_pin_aria": "Anmerkung {index} bearbeiten",
+  "annotations_limit_reached": "Maximal {max} Anmerkungen erreicht.",
+  "annotations_scratchpad_single_thread": "Senden oder löschen Sie offene Anmerkungen im aktuellen Thread, bevor Sie einen anderen Thread kommentieren.",
+  "annotations_list_aria": "Anmerkungen"
 }

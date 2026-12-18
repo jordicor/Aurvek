@@ -248,7 +248,6 @@ from wellbeing_service import (
     get_admin_overview as get_wellbeing_admin_overview,
     get_active_pause,
     get_status as get_wellbeing_status,
-    get_user_preferences as get_wellbeing_user_preferences,
     get_user_wellbeing_summary,
     get_wellbeing_config,
     record_activity as record_wellbeing_activity,
@@ -3107,7 +3106,10 @@ async def update_admin_session_health_config(
     payload = await request.json()
     if not isinstance(payload, dict):
         return JSONResponse(content={"error": translator.t('chat_errors.invalid_request')}, status_code=400)
-    config = await update_wellbeing_config(payload)
+    try:
+        config = await update_wellbeing_config(payload)
+    except ValueError:
+        return JSONResponse(content={"error": translator.t('admin_operations.threshold_order')}, status_code=400)
     return JSONResponse(content={"success": True, "config": config})
 
 
@@ -3223,10 +3225,8 @@ async def api_wellbeing_events(
 async def api_get_wellbeing_preferences(current_user: User = Depends(get_current_user)):
     if current_user is None:
         return unauthenticated_response()
-    return JSONResponse(content={
-        "preferences": await get_wellbeing_user_preferences(current_user.id),
-        "status": await get_wellbeing_status(current_user.id),
-    })
+    status = await get_wellbeing_status(current_user.id)
+    return JSONResponse(content={"preferences": status["preferences"], "status": status})
 
 
 @app.put("/api/wellbeing/preferences")
@@ -3240,7 +3240,10 @@ async def api_update_wellbeing_preferences(
     payload = await request.json()
     if not isinstance(payload, dict):
         return JSONResponse(content={"error": t("account.preferences.invalid")}, status_code=400)
-    preferences = await update_wellbeing_user_preferences(current_user.id, payload)
+    try:
+        preferences = await update_wellbeing_user_preferences(current_user.id, payload)
+    except ValueError:
+        return JSONResponse(content={"error": t("account.preferences.invalid")}, status_code=400)
     return JSONResponse(content={
         "success": True,
         "preferences": preferences,
@@ -4236,6 +4239,7 @@ async def get_alter_egos(current_user: User = Depends(get_current_user)):
 
     return JSONResponse(content={
         "success": True,
+        "userId": current_user.id,
         "alterEgos": [identity_option(*ae) for ae in alter_egos],
         "profile": identity_option(None, profile[0], profile[1]),
         "currentAlterEgoId": profile[2] or None,

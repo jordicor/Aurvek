@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisco
 from fastapi.responses import FileResponse
 
 from database import get_db_connection
-from integrations.applications.browser_voice import _http_request
+from integrations.applications.browser_voice import _http_request, admit_voice_before_start
 from integrations.embed.context import get_embed_principal, get_embed_user, is_embed_request
 from integrations.embed.models import EmbedError
 from log_config import logger
@@ -48,6 +48,7 @@ def error_message(code):
         "application_capability_denied": "Voice or camera calls aren't available here.",
         "conversation_unavailable": "You can't start a call in this conversation. Open another conversation and try again.",
         "live_session_already_active": "You already have a call open in this conversation. End that call first.",
+        "wellbeing_pause_required": "Take a break before starting another call.",
         "conversation_busy": "This conversation is busy. Wait for it to finish and try again.",
         "unauthenticated": "Sign in again to start a call.",
         "live_continuity_unconfirmed": (
@@ -156,6 +157,7 @@ async def browser_live(websocket: WebSocket, conversation_id: int):
         request = _http_request(websocket, token)
         if validate_mutation_request(request) is not None:
             raise EmbedError("unauthenticated", 401)
+        await admit_voice_before_start(request, user.id)
         await _serve(websocket, conversation_id=conversation_id, user=user, request=request,
                      check_identity=identity, model_id=hello.get("model_id"), camera=hello.get("camera", False))
     except WebSocketDisconnect:

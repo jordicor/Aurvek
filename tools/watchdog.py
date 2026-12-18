@@ -15,6 +15,11 @@ import dramatiq
 import orjson
 
 from database import get_db_connection
+from chat.services.annotations import (
+    compact_formatted_annotations_for_budget,
+    format_message_with_annotations_for_budget,
+    has_annotations_column,
+)
 from common import (
     decrypt_api_key,
     extract_post_watchdog_config,
@@ -608,11 +613,16 @@ async def _count_user_turns(conversation_id: int, up_to_message_id: int) -> int:
 async def _read_recent_messages(conversation_id: int, up_to_message_id: int, limit: int) -> list[dict]:
     """Read the last `limit` user+bot messages up to (and including) up_to_message_id, in ASC order."""
     async with get_db_connection(readonly=True) as conn:
+        annotations_select = (
+            "annotations_json"
+            if await has_annotations_column(conn)
+            else "NULL AS annotations_json"
+        )
         # Grab last N messages by DESC, then reverse in Python for ASC order
         cursor = await conn.execute(
-            """
-            SELECT message, type, date FROM (
-                SELECT message, type, date, id FROM MESSAGES
+            f"""
+            SELECT message, type, date, annotations_json FROM (
+                SELECT message, type, date, id, {annotations_select} FROM MESSAGES
                 WHERE conversation_id = ? AND type IN ('user', 'bot') AND id <= ?
                 ORDER BY id DESC
                 LIMIT ?
@@ -627,8 +637,13 @@ async def _read_recent_messages(conversation_id: int, up_to_message_id: int, lim
         raw_msg = row[0] or ""
         msg_type = row[1]
         msg_date = row[2]
+        raw_anns = row[3] if msg_type == "user" else None
 
         cleaned = _clean_message_content(raw_msg)
+        if raw_anns:
+            cleaned = format_message_with_annotations_for_budget(
+                cleaned, raw_anns, _MAX_MSG_CHARS
+            )
         if cleaned:
             result.append({"role": msg_type, "content": cleaned, "date": msg_date})
     return result
@@ -935,19 +950,29 @@ async def _judge_lock_decision(
     # Read last 6 messages for context
     try:
         async with get_db_connection(readonly=True) as conn:
+            annotations_select = (
+                "annotations_json"
+                if await has_annotations_column(conn)
+                else "NULL AS annotations_json"
+            )
             cursor = await conn.execute(
-                """SELECT id, message, type FROM (
-                       SELECT id, message, type FROM MESSAGES
+                f"""SELECT id, message, type, annotations_json FROM (
+                       SELECT id, message, type, {annotations_select} FROM MESSAGES
                        WHERE conversation_id = ? AND type IN ('user', 'bot')
                        ORDER BY id DESC LIMIT 6
                    ) sub ORDER BY id ASC""",
                 (conversation_id,),
             )
             msg_rows = await cursor.fetchall()
-        last_messages = "\n".join(
-            f"[{'USER' if r[2] == 'user' else 'BOT'}] (msg_id {r[0]}): {(r[1] or '')[:1000]}"
-            for r in msg_rows
-        ) if msg_rows else "(no messages)"
+        formatted_rows = []
+        for r in msg_rows:
+            body = _clean_message_content(r[1] or "")
+            if r[2] == "user" and r[3]:
+                body = format_message_with_annotations_for_budget(body, r[3], 1000)
+            formatted_rows.append(
+                f"[{'USER' if r[2] == 'user' else 'BOT'}] (msg_id {r[0]}): {body[:1000]}"
+            )
+        last_messages = "\n".join(formatted_rows) if formatted_rows else "(no messages)"
     except Exception:
         last_messages = "(failed to read messages)"
 
@@ -1471,8 +1496,25 @@ async def run_pre_watchdog_evaluation(
             context_lines.append(f"[{role_label}]: {content[:500]}")
     context_block = "\n".join(context_lines) if context_lines else "(no previous messages)"
 
-    # Sanitize user message for eval
-    user_msg_for_eval = str(user_message)[:2000] if isinstance(user_message, str) else str(user_message)[:2000]
+    # Sanitize user message for eval (extract text blocks from multimodal lists
+    # so base64 image data never crowds out annotations or user prose, and keep
+    # comments/instructions visible ahead of long quoted excerpts).
+    if isinstance(user_message, list):
+        user_text_parts = []
+        file_text_parts = []
+        for p in user_message:
+            if isinstance(p, dict) and p.get("type") == "text" and p.get("text"):
+                text_val = str(p.get("text", ""))
+                if text_val.startswith("[Content of uploaded file:"):
+                    file_text_parts.append(text_val)
+                else:
+                    user_text_parts.append(text_val)
+        # Prioritize user prose + annotations ahead of uploaded file bodies in the 2000-char eval budget
+        ordered_parts = user_text_parts + file_text_parts
+        raw_eval_text = "\n\n".join(ordered_parts) if ordered_parts else "[Non-text attachment]"
+    else:
+        raw_eval_text = str(user_message or "")
+    user_msg_for_eval = compact_formatted_annotations_for_budget(raw_eval_text, 2000)
 
     eval_prompt = PRE_WATCHDOG_EVALUATION_PROMPT_TEMPLATE.format(
         objectives_block=objectives_block,

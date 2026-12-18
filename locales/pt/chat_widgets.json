@@ -38,6 +38,7 @@
   "files.network_error": "Erro de rede ao enviar o anexo",
   "files.pdf_too_large": "Os ficheiros PDF devem ter menos de {size} MB",
   "files.processing": "A processar",
+  "files.remove_attachment": "Remover anexo",
   "files.text_too_large": "Os ficheiros de texto devem ter menos de {size} MB",
   "files.timed_out": "O envio excedeu o tempo limite",
   "files.too_large_title": "Ficheiro demasiado grande",
@@ -290,6 +291,10 @@
     "other": "{count} resultados{suffix}"
   },
   "wellbeing.break_suggestion": "Considere fazer uma pequena pausa antes de continuar.",
+  "wellbeing.active_duration": "{minutes} min de atividade após descontar as pausas.",
+  "wellbeing.paused_until": "Em pausa até às {time}.",
+  "wellbeing.notice_prolonged": "Já passaram várias horas de atividade. Considere fazer uma pausa mais longa.",
+  "wellbeing.title_prolonged": "Sessão prolongada",
   "wellbeing.continue": "Continuar",
   "wellbeing.notice_intense": "Esta sessão está a ficar intensa. Talvez seja uma boa altura para descansar antes de continuar.",
   "wellbeing.notice_soft": "Já utiliza o chat continuamente há algum tempo. Considere fazer uma pequena pausa.",

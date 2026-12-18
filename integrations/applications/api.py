@@ -138,6 +138,21 @@ def account_response(result):
 router = APIRouter(prefix="/api/applications/v1", route_class=ApplicationRoute)
 
 
+from .background import BackgroundRequest, BackgroundStatus, ApplicationBackgroundService
+
+
+@router.post("/background/turn")
+async def application_background_turn(body: BackgroundRequest, request: Request, app: AppConfig = Depends(backend_client)):
+    service = ApplicationBackgroundService(ApplicationService(get_embed_store()))
+    return account_response(await service.run(app.app_id, body, request))
+
+
+@router.post("/background/status")
+async def application_background_status(body: BackgroundStatus, app: AppConfig = Depends(backend_client)):
+    service = ApplicationBackgroundService(ApplicationService(get_embed_store()))
+    return account_response(await service.status(app.app_id, body))
+
+
 @router.post("/provider-keys/{action}")
 async def application_provider_keys(action: str, body: dict, app: AppConfig = Depends(backend_client)):
     """Expose organization key lifecycle only to the authenticated application backend."""
@@ -405,3 +420,5 @@ from .channel_api import router as channel_router
 router.include_router(channel_router)
 from .phone_api import router as phone_router
 router.include_router(phone_router)
+from .guest_interviews import router as guest_interviews_router
+router.include_router(guest_interviews_router)

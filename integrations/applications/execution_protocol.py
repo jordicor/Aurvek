@@ -21,6 +21,7 @@ def endpoint(url: str) -> tuple[str, str, str | None]:
         ("api.x.ai", "/v1/responses"): ("xai", "responses"),
         ("openrouter.ai", "/api/v1/chat/completions"): ("openrouter", "chat"),
         ("api.typesafe.ai", "/v1/systemone"): ("typesafe", "systemone"),
+        ("generativelanguage.googleapis.com", "/v1beta/decisions"): ("gemini", "gemini_decisions"),
     }
     route = routes.get((target.hostname, target.path))
     if route:
@@ -70,6 +71,19 @@ def describe(url: str, payload: dict) -> dict:
             raise ValueError("System One input exceeds its managed limit")
         return {"provider": provider, "model": model, "input_bound": len(encoded) + 1024,
                 "output_bound": min(65536, 1024 + len(encoded)), "fingerprint": hashlib.sha256(encoded).hexdigest()}
+    if protocol == "gemini_decisions":
+        if (set(payload) != {"model", "input", "questions"} or not isinstance(payload["input"], str)
+                or not isinstance(payload["questions"], dict) or not payload["questions"]):
+            raise ValueError("Gemini Decisions requires string input and typed questions")
+        if (len(payload["questions"]) > 32
+                or any(not isinstance(question, dict) or question.get("type") not in {"choice", "noul", "score"}
+                       for question in payload["questions"].values())):
+            raise ValueError("Unsupported Gemini Decisions question set")
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
+        if len(encoded) > 2_000_000:
+            raise ValueError("Gemini Decisions input exceeds its managed limit")
+        return {"provider": provider, "model": model, "input_bound": len(encoded) + 1024,
+                "output_bound": 0, "fingerprint": hashlib.sha256(encoded).hexdigest()}
     if protocol.startswith("gemini"):
         config = payload.get("generationConfig") or {}
         maximum = config.get("maxOutputTokens")
@@ -188,6 +202,19 @@ def usage_evidence(value: dict, protocol: str) -> dict:
     """Keep raw usage categories only; the SaaS owns interpretation and pricing."""
     if not isinstance(value, dict):
         raise ValueError("Provider response must be an object")
+    if protocol == "gemini_decisions":
+        usage = value.get("usage")
+        if not isinstance(usage, dict):
+            raise ValueError("Provider usage is missing")  # noqa: TRY004 -- incomplete provider evidence
+        fields = {"total_input_tokens", "total_output_tokens", "total_tokens", "input_tokens_by_modality"}
+        selected = {key: item for key, item in usage.items() if key in fields}
+        if "input_tokens_by_modality" in selected:
+            modalities = selected["input_tokens_by_modality"]
+            if not isinstance(modalities, list) or any(not isinstance(item, dict) for item in modalities):
+                raise ValueError("Invalid Gemini Decisions modality breakdown")
+            selected["input_tokens_by_modality"] = [
+                {key: item[key] for key in ("modality", "tokens") if key in item} for item in modalities]
+        return {"response_id": str(value.get("responseId", value.get("id")) or "")[:128], "usage": selected}
     usage = value.get("usageMetadata" if protocol.startswith("gemini") else "usage")
     if not isinstance(usage, dict):
         raise ValueError("Provider usage is missing")  # noqa: TRY004 -- incomplete provider evidence
@@ -247,7 +274,7 @@ class UsageStream:
                     self.evidence["usage"].update(usage_evidence(value, self.protocol)["usage"])
                 elif kind == "message_stop":
                     self.complete = True
-            elif self.protocol.startswith("gemini"):
+            elif self.protocol in {"gemini", "gemini_stream"}:
                 self.finish_seen |= any(item.get("finishReason") for item in value.get("candidates", []))
                 if value.get("usageMetadata") is not None:
                     self.evidence = usage_evidence(value, self.protocol)
@@ -260,7 +287,7 @@ class UsageStream:
 
     def finish(self) -> None:
         """Gemini ends at clean HTTP EOF, after a candidate finish and measured usage."""
-        if self.protocol.startswith("gemini"):
+        if self.protocol in {"gemini", "gemini_stream"}:
             self.complete = self.finish_seen and not self.buffer.strip()
 
 

@@ -6,6 +6,12 @@ from common import custom_unescape
 from database import get_db_connection
 from models import User
 
+from chat.services.annotations import (
+    deserialize_annotations,
+    has_annotations_column,
+    has_thread_id_column,
+    resolve_referenced_annotations_for_payloads,
+)
 from chat.services.message_rendering import process_message
 from chat.services.privacy import ensure_conversation_privacy_schema
 from chat.services.scratchpad import scratchpad_column_exists
@@ -66,13 +72,25 @@ async def get_bookmarked_messages(
             if await scratchpad_column_exists(conn)
             else "0 AS is_scratchpad"
         )
+        annotations_select = (
+            "m.annotations_json"
+            if await has_annotations_column(conn)
+            else "NULL AS annotations_json"
+        )
+        thread_select = (
+            "m.thread_id"
+            if await has_thread_id_column(conn)
+            else "NULL AS thread_id"
+        )
         cursor = await conn.cursor()
         await cursor.execute(
             f"""
             SELECT m.id, m.conversation_id, m.user_id, u.username, m.message, m.type,
                    strftime('%Y-%m-%d %H:%M:%S', m.date) as date_utc,
                    c.chat_name,
-                   {scratchpad_select}
+                   {scratchpad_select},
+                   {annotations_select},
+                   {thread_select}
             FROM MESSAGES m
             JOIN USERS u ON m.user_id = u.id
             JOIN CONVERSATIONS c ON m.conversation_id = c.id
@@ -86,6 +104,11 @@ async def get_bookmarked_messages(
         messages = await cursor.fetchall()
         channel_provenance = await load_message_channel_provenance(
             [int(message["id"]) for message in messages]
+        )
+        referenced_annotations = await resolve_referenced_annotations_for_payloads(
+            conn,
+            messages,
+            rows_are_contiguous=False,
         )
 
         translator = chat_translator(current_user)
@@ -115,6 +138,14 @@ async def get_bookmarked_messages(
                 "chat_name": chat_name,
                 "is_scratchpad": is_scratchpad,
             }
+            if msg["type"] == "user":
+                user_annotations = deserialize_annotations(msg["annotations_json"])
+                if user_annotations:
+                    message_data["annotations"] = user_annotations
+            elif msg["type"] == "bot":
+                ref_annotations = referenced_annotations.get(int(msg["id"]))
+                if ref_annotations:
+                    message_data["referenced_annotations"] = ref_annotations
             message_data.update(channel_provenance.get(int(msg["id"]), {}))
             messages_list.append(message_data)
 

@@ -16,15 +16,35 @@ from integrations.applications import browser_voice as voice
 from integrations.applications.runtime import admit_application_turn
 from integrations.embed.models import EmbedError
 from tests.test_application_runtime import application
+from tests.test_voice_resolution import _connect, voice_db
 
 
-def recording(frames=3200):
+@pytest.mark.asyncio
+async def test_browser_voice_resolves_exact_conversation_model_and_prompt_voice(voice_db):
+    async with _connect(voice_db) as conn:
+        await conn.executescript("""
+            CREATE TABLE LLM(id INTEGER PRIMARY KEY, machine TEXT, model TEXT, enabled INTEGER);
+            INSERT INTO LLM VALUES
+                (1, 'GPT', 'gpt-4o', 1),
+                (2, 'GPT', 'gpt-realtime-2.1-mini', 1),
+                (3, 'GPTSub', 'gpt-6-luna', 1),
+                (4, 'GPT', 'gpt-4o-mini', 0);
+        """)
+        scope = application(prompt_id=100)
+        selected = await voice.voice_configuration(conn, scope, 1)
+        assert (selected.provider, selected.voice_code) == ("elevenlabs", "el-other")
+        for model_id in (2, 3, 4, 99):
+            with pytest.raises(EmbedError, match="browser_voice_model_unavailable"):
+                await voice.voice_configuration(conn, scope, model_id)
+
+
+def recording(frames=3200, sample=b"\0\0"):
     output = io.BytesIO()
     with wave.open(output, "wb") as audio:
         audio.setnchannels(1)
         audio.setsampwidth(2)
         audio.setframerate(16000)
-        audio.writeframes(b"\0\0" * frames)
+        audio.writeframes(sample * frames)
     return output.getvalue()
 
 
@@ -35,6 +55,72 @@ def test_voice_pcm_duration_is_derived_and_incomplete_data_rejected():
         voice.decode_utterance(base64.b64encode(audio[:-2]).decode())
     with pytest.raises(ValueError):
         voice.decode_utterance(base64.b64encode(recording(16000 * 60 + 1)).decode())
+
+
+def test_continuous_speech_keeps_one_wav_and_cannot_switch_scope():
+    scope = application()
+    speech = voice.ContinuousSpeech(scope, 7)
+    try:
+        speech.append(recording(16_000 * 55), "First part.")
+        with pytest.raises(EmbedError, match="application_scope_changed"):
+            speech.check_next(application(conversation_id=99), 7, 15)
+        speech.check_next(scope, 7, 15)
+        speech.append(recording(16_000 * 15), "Final part.")
+        assert speech.text == "First part. Final part."
+        speech.file.seek(0)
+        assert speech.file.read() == recording(16_000 * 70)
+    finally:
+        speech.close()
+
+
+def test_missing_transcript_marks_audible_gap_but_not_silent_tail():
+    speech = voice.ContinuousSpeech(application(), 7)
+    try:
+        speech.append(recording(16_000), "First part.")
+        speech.append(recording(16_000), "")
+        assert speech.missing is None
+        speech.append(recording(16_000 * 55, b"\0\x20"), "")
+        speech.append(recording(16_000), "Final part.")
+        assert speech.missing == (2, 57)
+        speech.file.seek(0)
+        with wave.open(speech.file, "rb") as combined:
+            assert combined.getnframes() == 16_000 * 58
+            combined.setpos(16_000 * 2)
+            assert combined.readframes(1) == b"\0\x20"
+    finally:
+        speech.close()
+
+
+@pytest.mark.asyncio
+async def test_stop_drains_short_active_and_queued_utterances_without_new_replies():
+    started = asyncio.Event()
+    stopping = asyncio.Event()
+    events = iter([3200, 4800, None])
+    completed = []
+
+    async def receive():
+        frames = next(events)
+        if frames == 4800:
+            await started.wait()
+        if frames is None:
+            stopping.set()
+            return '{"event":"stop"}'
+        return json.dumps({"event": "utterance", "generation": 0,
+            "audio": base64.b64encode(recording(frames)).decode()})
+
+    socket = SimpleNamespace(receive_text=receive, send_json=AsyncMock())
+    active = voice.BrowserVoiceSession(socket, 1, SimpleNamespace(id=5), object())
+
+    async def capture_input(recording):
+        # Exercise only transport scheduling. No STT response or model output.
+        started.set()
+        await stopping.wait()
+        completed.append((recording[1], active.closed))
+
+    active._run_turn = capture_input
+    await asyncio.wait_for(active.run(), 2)
+    assert completed == [(.2, True), (.3, True)]
+    assert active.pending is None
 
 
 @pytest.mark.asyncio
@@ -238,6 +324,8 @@ def test_embed_voice_socket_requires_frame_and_checks_csrf_before_start(monkeypa
     scope = application(user_id=principal.user_id, conversation_id=principal.conversation_id)
     store.frames[FRAME_A] = replace(principal, capabilities={"text": True, "voice": True}, application=scope)
     monkeypatch.setattr(voice, "get_embed_user", AsyncMock(return_value=SimpleNamespace(id=1)))
+    pause = AsyncMock(return_value=None)
+    monkeypatch.setattr("wellbeing_service.get_active_pause", pause)
     monkeypatch.setattr(voice.BrowserVoiceSession, "check_access", AsyncMock(return_value=(scope, 7, principal)))
     monkeypatch.setattr(voice, "voice_configuration", AsyncMock())
     @asynccontextmanager
@@ -246,6 +334,7 @@ def test_embed_voice_socket_requires_frame_and_checks_csrf_before_start(monkeypa
     monkeypatch.setattr(voice, "get_db_connection", connection)
     entered = []
     async def run(session):
+        assert session.request.state.admitted_voice_user == session.user.id
         entered.append(session.conversation_id)
         await session.send("ready")
     monkeypatch.setattr(voice.BrowserVoiceSession, "run", run)
@@ -258,6 +347,10 @@ def test_embed_voice_socket_requires_frame_and_checks_csrf_before_start(monkeypa
         with client.websocket_connect(path, headers={"Origin": ORIGIN}) as websocket:
             websocket.send_json({"csrf_token": CSRF})
             assert websocket.receive_json()["event"] == "ready"
+        pause.return_value = {"reason": "strict_pause_required"}
+        with client.websocket_connect(path, headers={"Origin": ORIGIN}) as websocket:
+            websocket.send_json({"csrf_token": CSRF})
+            assert websocket.receive_json()["message"] == "wellbeing_pause_required"
         with client.websocket_connect(path, headers={"Origin": ORIGIN}) as websocket:
             websocket.send_json({"csrf_token": "x" * 48})
             assert websocket.receive_json()["event"] == "error"

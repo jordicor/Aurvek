@@ -47,11 +47,18 @@ if (typeof window.enqueueConversationModelMutation !== 'function') {
 }
 
 document.addEventListener('DOMContentLoaded', function() {
-    // Restore conversation ID after theme change reload
-    const restoreConvId = window.AurvekEmbed ? null : localStorage.getItem('restoreConversationId');
-    if (restoreConvId && typeof currentConversationId !== 'undefined') {
-        currentConversationId = parseInt(restoreConvId, 10);
+    // Restore scratchpad or conversation ID after theme/language change reload
+    const restoreScratchpad = !window.AurvekEmbed && !(typeof admin_view !== 'undefined' && admin_view) && localStorage.getItem('restoreScratchpad') === '1';
+    if (restoreScratchpad) {
+        localStorage.removeItem('restoreScratchpad');
         localStorage.removeItem('restoreConversationId');
+        window.__restoreScratchpadOnInit = true;
+    } else {
+        const restoreConvId = window.AurvekEmbed ? null : localStorage.getItem('restoreConversationId');
+        if (restoreConvId && typeof currentConversationId !== 'undefined') {
+            currentConversationId = parseInt(restoreConvId, 10);
+            localStorage.removeItem('restoreConversationId');
+        }
     }
 
     var fileInput = document.getElementById('chat-files');
@@ -308,9 +315,11 @@ document.addEventListener('DOMContentLoaded', function() {
             : null;
         const isPaid = typeof isPaidOverride === 'boolean'
             ? isPaidOverride
-            : (selected?._conversationData?.is_paid === true ||
-                selected?.dataset?.isPaid === '1' ||
-                embedded?.is_paid === true);
+            : (window.AurvekScratchpad?.isActive?.()
+                ? Boolean(window.AurvekScratchpad.isPaidPrompt?.())
+                : (selected?._conversationData?.is_paid === true ||
+                    selected?.dataset?.isPaid === '1' ||
+                    embedded?.is_paid === true));
         const hasByok = typeof hasOwnKeys !== 'undefined' && hasOwnKeys &&
             typeof apiKeyMode !== 'undefined' && apiKeyMode !== 'system_only';
         const usesGptSub = typeof window.currentConversationUsesChatGptSubscription === 'function' &&
@@ -396,6 +405,8 @@ document.addEventListener('DOMContentLoaded', function() {
     });
 
     function handleSwipe() {
+        const sel = window.getSelection?.();
+        if ((sel && !sel.isCollapsed) || window.AurvekAnnotations?.hasOpenPortal?.()) return;
         const swipeDistance = touchEndX - touchStartX;
         if (swipeDistance > 100 && !sidebar.classList.contains('active')) {
             toggleSidebar();
@@ -531,15 +542,20 @@ document.addEventListener('DOMContentLoaded', function() {
 
     document.getElementById('form-message').onsubmit = function(e) {
         e.preventDefault();
-        // Prevent sending while AI is streaming
+        // Prevent sending while AI is streaming or another send validation is in flight
         const sendButton = document.getElementById('send-button');
-        if (sendButton.dataset.streaming === 'true') return;
+        if (sendButton.dataset.streaming === 'true' || window._aurvekSendValidationInFlight) return;
         var messageText = document.getElementById('message-text').value;
+        const convIdAtSubmit = typeof currentConversationId !== 'undefined' ? currentConversationId : null;
+        window._aurvekSendValidationInFlight = true;
         /*messageText = encodeForHTML(messageText);*/
         
         // Check session before sending message (force check for critical action)
         SessionManager.validateSession(true).then((isValid) => {
             if (isValid) {
+                if (typeof currentConversationId !== 'undefined' && currentConversationId !== convIdAtSubmit) {
+                    return;
+                }
                 // Session is valid, send message and clear form
                 try {
                     const didSend = sendMessage(messageText);
@@ -555,23 +571,29 @@ document.addEventListener('DOMContentLoaded', function() {
                 // Session invalid, modal already shown by validateSession
                 // Don't clear the form so user can copy their message
             }
+        }).finally(() => {
+            window._aurvekSendValidationInFlight = false;
         });
     };
 
     document.addEventListener('keydown', function(event) {
-        if (event.key === 'Escape') {
+        if (event.key === 'Escape' && !event.isComposing && event.keyCode !== 229) {
             const sendButton = document.getElementById('send-button');
             if (sendButton.dataset.streaming === 'true') {
                 stopReceivingStream();
             } else {
                 const imagePreviews = document.getElementById('image-previews');
-                const previewItems = imagePreviews.querySelectorAll('img, .pdf-preview-item, .text-preview-item');
-                if (previewItems.length > 0) {
-                    const lastItem = previewItems[previewItems.length - 1];
-                    imagePreviews.removeChild(lastItem);
-                    attachedFiles.pop();
-                    if (previewItems.length === 1) {
-                        imagePreviews.classList.add('hidden');
+                const lastItem = imagePreviews ? imagePreviews.lastElementChild : null;
+                if (lastItem) {
+                    if (lastItem._aurvekAttachedFile && typeof window.removeAttachedFileBatch === 'function') {
+                        if (typeof window.isAttachmentUploading === 'function' && window.isAttachmentUploading(lastItem._aurvekAttachedFile)) {
+                            return;
+                        }
+                        window.removeAttachedFileBatch([lastItem._aurvekAttachedFile]);
+                    } else {
+                        lastItem.remove();
+                        attachedFiles.pop();
+                        imagePreviews.classList.toggle('hidden', imagePreviews.children.length === 0);
                     }
                 }
             }
@@ -633,45 +655,18 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (!isAcceptedFileType(file) || !validateFileSize(file)) continue;
 
                 if (file.type === 'application/pdf') {
-                    const pdfPreview = document.createElement('div');
-                    pdfPreview.className = 'pdf-preview-item';
-                    const iconSpan = document.createElement('span');
-                    iconSpan.className = 'pdf-icon';
-                    iconSpan.textContent = 'PDF';
-                    const nameSpan = document.createElement('span');
-                    nameSpan.className = 'pdf-name';
-                    nameSpan.textContent = file.name;
-                    pdfPreview.appendChild(iconSpan);
-                    pdfPreview.appendChild(nameSpan);
-                    trackAttachmentPreview(file, pdfPreview);
-                    imagePreviews.appendChild(pdfPreview);
                     attachedFiles.push(file);
+                    appendPdfAttachmentPreview(file, imagePreviews);
                 } else if (isTextFile(file)) {
-                    const previewItem = document.createElement('div');
-                    previewItem.className = 'text-preview-item';
-                    const icon = document.createElement('span');
-                    icon.className = 'text-icon';
-                    icon.textContent = 'TXT';
-                    const name = document.createElement('span');
-                    name.className = 'text-name';
-                    name.textContent = file.name;
-                    previewItem.appendChild(icon);
-                    previewItem.appendChild(name);
-                    trackAttachmentPreview(file, previewItem);
-                    imagePreviews.appendChild(previewItem);
                     attachedFiles.push(file);
+                    appendTextAttachmentPreview(file, imagePreviews);
                 } else if (file.type.startsWith('image/')) {
                     const processed = await maybeCompressImage(file);
                     attachedFiles.push(processed);
 
                     const reader = new FileReader();
                     reader.onload = function(e) {
-                        if (!attachmentIsStillQueued(processed)) return;
-                        const img = document.createElement('img');
-                        img.src = e.target.result;
-                        img.className = 'preview-image';
-                        trackAttachmentPreview(processed, img);
-                        imagePreviews.appendChild(img);
+                        appendImageAttachmentPreview(processed, e.target.result, imagePreviews);
                     };
                     reader.readAsDataURL(processed);
 
@@ -691,7 +686,7 @@ document.addEventListener('DOMContentLoaded', function() {
             compressionInProgress--;
         }
 
-        if (attachedFiles.length > 0) {
+        if (imagePreviews && imagePreviews.children.length > 0) {
             imagePreviews.classList.remove('hidden');
         }
         setTimeout(() => {
@@ -759,11 +754,10 @@ class TextareaImagePreviewManager {
     }
 
     setupStyles() {
-        // Styles for message container
+        // Styles for message container (flexDirection controlled by CSS so embed entry mode works)
         Object.assign(this.messageInput.style, {
             position: 'relative',
             display: 'flex',
-            flexDirection: 'column',
             justifyContent: 'flex-end'
         });
 
@@ -794,11 +788,16 @@ class TextareaImagePreviewManager {
     }
 
     setupObservers() {
-        // Observe changes in textarea size
+        // Observe changes in textarea and composer container size (e.g. annotation tray / reply bar)
         this.resizeObserver = new ResizeObserver(() => {
             this.updatePreviewsPosition();
         });
         this.resizeObserver.observe(this.textarea);
+        this.resizeObserver.observe(this.messageInput);
+        const scratchpadReplyBar = document.getElementById('scratchpad-reply-bar');
+        if (scratchpadReplyBar) {
+            this.resizeObserver.observe(scratchpadReplyBar);
+        }
 
         // Observe changes in previews container
         this.mutationObserver = new MutationObserver(() => {
@@ -832,11 +831,27 @@ class TextareaImagePreviewManager {
             return;
         }
 
-        // Position preview just above the entire message-input area.
-        // #image-previews is a sibling of .message-input inside #window-chat (position: relative),
-        // so bottom must account for the full height of .message-input, not just the textarea.
-        const messageInputHeight = this.messageInput.offsetHeight;
-        const bottomPosition = messageInputHeight + 4;
+        // Position preview just above the entire composer stack (including scratchpad reply bar
+        // when visible and any bottom margin on .message-input, e.g. nekoglass desktop).
+        const replyBar = document.getElementById('scratchpad-reply-bar');
+        const anchorEl = (replyBar && !replyBar.hidden && replyBar.offsetHeight > 0)
+            ? replyBar
+            : this.messageInput;
+        const offsetParent = this.previewsContainer.offsetParent;
+        let bottomPosition = this.messageInput.offsetHeight + 4;
+        if (
+            offsetParent &&
+            typeof offsetParent.getBoundingClientRect === 'function' &&
+            typeof anchorEl.getBoundingClientRect === 'function'
+        ) {
+            const parentRect = offsetParent.getBoundingClientRect();
+            const anchorRect = anchorEl.getBoundingClientRect();
+            if (parentRect.height > 0 && anchorRect.height > 0) {
+                const parentBorderBottom = Number.parseFloat(window.getComputedStyle(offsetParent).borderBottomWidth) || 0;
+                const parentBottom = parentRect.bottom - parentBorderBottom;
+                bottomPosition = Math.max(0, Math.round(parentBottom - anchorRect.top) + 4);
+            }
+        }
 
         this.previewsContainer.style.bottom = `${bottomPosition}px`;
     }
@@ -945,6 +960,8 @@ function initPullToRefresh() {
 
     chatWindow.addEventListener('touchstart', (e) => {
         if (isRefreshing) return;
+        const sel = window.getSelection?.();
+        if ((sel && !sel.isCollapsed) || window.AurvekAnnotations?.hasOpenPortal?.()) return;
         if (chatWindow.scrollTop <= 0) {
             touchStartY = e.touches[0].clientY;
             isPulling = true;

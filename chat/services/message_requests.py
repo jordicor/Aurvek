@@ -65,21 +65,29 @@ async def validate_message_request(
             if form.get("attachment_refs") or any(getattr(item, "filename", "") for item in form.getlist("file")):
                 return JSONResponse(content={"error": "capability_disabled"}, status_code=403)
     elif not is_whatsapp:
+        from integrations.applications.background_context import current_background
+        from integrations.applications.billing import current_application_operation
+        background = current_background()
+        operation = current_application_operation(current_user.id)
+        if background is not None and (operation is None or not background.matches(operation.scope)
+                or background.native_operation_id != operation.operation_id):
+            return JSONResponse(content={"error": "unauthenticated"}, status_code=401)
         token = request.cookies.get(SESSION_COOKIE_NAME)
-        if not token:
+        if background is None and not token:
             logger.debug("no token!")
             return JSONResponse(content={"redirect": "/login"}, status_code=401)
 
-        try:
-            payload = decode_jwt_cached(token, SECRET_KEY)
-            if not verify_token_expiration(payload):
-                logger.debug("token expired")
+        if background is None:
+            try:
+                payload = decode_jwt_cached(token, SECRET_KEY)
+                if not verify_token_expiration(payload):
+                    logger.debug("token expired")
+                    return JSONResponse(content={"redirect": "/login"}, status_code=401)
+            except (JWTError, jwt.PyJWTError):
                 return JSONResponse(content={"redirect": "/login"}, status_code=401)
 
-        except (JWTError, jwt.PyJWTError):
-            return JSONResponse(content={"redirect": "/login"}, status_code=401)
-
-    active_pause = await get_active_pause(current_user.id)
+    admitted_voice = getattr(getattr(request, "state", None), "admitted_voice_user", None)
+    active_pause = None if admitted_voice == current_user.id else await get_active_pause(current_user.id)
     if active_pause:
         pause_reason = active_pause.get("reason") or "pause_active"
         return JSONResponse(

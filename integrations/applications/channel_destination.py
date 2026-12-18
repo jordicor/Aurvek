@@ -50,7 +50,36 @@ async def select_destination(store, principal, body):
             if prior:
                 if prior["request_hash"] != digest:
                     raise EmbedError("idempotency_conflict", 409)
-                return json.loads(prior["result_json"])
+                # A lost response can be retried after another story took over.
+                # Validate the current proof and destination without rerouting it.
+                result = json.loads(prior["result_json"])
+                try:
+                    link = await service._link(connection, result["link_id"])
+                except EmbedError as error:
+                    if error.code == "channel_link_inactive":
+                        raise EmbedError("channel_destination_changed", 409) from error
+                    raise
+                if receiver["channel"] == "phone":
+                    current = await _one(
+                        connection,
+                        "SELECT conversation_id FROM APPLICATION_CHANNEL_DESTINATIONS WHERE link_id=?",
+                        (link["link_id"],),
+                    )
+                else:
+                    current = await _one(
+                        connection,
+                        """SELECT conversation_id FROM APPLICATION_CHANNEL_ROUTES
+                        WHERE link_id=? AND session_key='messaging' AND active=1""",
+                        (link["link_id"],),
+                    )
+                if (
+                    link["subject"] != principal.subject
+                    or link["receiver_id"] != body.receiver_id
+                    or not current
+                    or current["conversation_id"] != target.conversation_id
+                ):
+                    raise EmbedError("channel_destination_changed", 409)
+                return result
             contact = await contact_state(
                 connection, principal.app_id, principal.subject
             )

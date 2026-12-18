@@ -42,6 +42,11 @@ from PIL import Image as PilImage
 from dotenv import load_dotenv
 
 # Own libraries
+from chat.services.annotations import (
+    deserialize_annotations,
+    format_annotation_markers_for_plain_text,
+    has_annotations_column,
+)
 from database import get_db_connection
 from storage_quota import record_generated_file
 from common import generate_user_hash, text_file_block_to_text
@@ -519,6 +524,48 @@ def html_to_reportlab(html_text, styles, hash_prefixes, image_paths=None):
         elements.extend(process_element(element, styles, hash_prefixes, image_paths=image_paths))
     return elements
 
+
+def _escape_reportlab_text(text: str) -> str:
+    parts = []
+    for char in str(text or ""):
+        if char == "\n":
+            parts.append("<br/>")
+        elif char in emoji.EMOJI_DATA:
+            parts.append(f'<font name="{EMOJI_FONT_NAME}">{char}</font>')
+        else:
+            parts.append(xml.sax.saxutils.escape(char))
+    return "".join(parts)
+
+
+def _annotation_flowables(annotations_json, styles, t):
+    items = deserialize_annotations(annotations_json)
+    if not items:
+        return []
+    ann_label = xml.sax.saxutils.escape(t("exports.annotation_label"))
+    selected_label = xml.sax.saxutils.escape(t("exports.annotation_selected_text"))
+    comment_label = xml.sax.saxutils.escape(t("exports.annotation_user_comment"))
+    ann_style = ParagraphStyle(
+        "AnnotationBlock",
+        parent=styles["Normal"],
+        leftIndent=18,
+        rightIndent=12,
+        fontSize=10,
+        leading=13,
+        spaceAfter=4,
+    )
+    flowables = []
+    for item in items:
+        lines = [
+            f"<b>{ann_label} {item['index']}</b>",
+            f"<i>{selected_label}:</i> {_escape_reportlab_text(item['selected_text'])}",
+        ]
+        if item.get("comment"):
+            lines.append(
+                f"<i>{comment_label}:</i> {_escape_reportlab_text(item['comment'])}"
+            )
+        flowables.append(Paragraph("<br/>".join(lines), ann_style))
+    return flowables
+
 # =============================
 # Function to Generate and Save PDF
 # =============================
@@ -551,8 +598,13 @@ async def generate_and_save_pdf(conversation_id: int, user_id: int, is_admin: bo
                 return
 
         # Get messages
-        query_messages = """
-            SELECT id, date, message, type FROM messages
+        annotations_select = (
+            "annotations_json"
+            if await has_annotations_column(conn)
+            else "NULL AS annotations_json"
+        )
+        query_messages = f"""
+            SELECT id, date, message, type, {annotations_select} FROM messages
             WHERE conversation_id = ?
             ORDER BY id ASC, date ASC
         """
@@ -606,6 +658,13 @@ async def generate_and_save_pdf(conversation_id: int, user_id: int, is_admin: bo
             date_str = date
 
         text = html.unescape(custom_unescape(text))
+        raw_annotations = (
+            message["annotations_json"]
+            if sender_type == "user" and "annotations_json" in message.keys()
+            else None
+        )
+        ann_flowables = _annotation_flowables(raw_annotations, styles, t)
+        ann_label = t("exports.annotation_label")
         logger.debug("Processing PDF message_id=%s", message["id"])
 
         try:
@@ -642,7 +701,12 @@ async def generate_and_save_pdf(conversation_id: int, user_id: int, is_admin: bo
                     else:
                         cleaned_response = strip_html(response_text)
                         if cleaned_response.strip():
-                            html_text = markdown_to_html(response_text)
+                            formatted_response = format_annotation_markers_for_plain_text(
+                                response_text,
+                                label=ann_label,
+                                preserve_code_blocks=True,
+                            )
+                            html_text = markdown_to_html(formatted_response)
                             message_elements = html_to_reportlab(html_text, styles, hash_prefixes, image_paths=image_paths)
                             elements.extend(message_elements)
                     elements.append(Spacer(1, 0.04 * inch))
@@ -654,15 +718,27 @@ async def generate_and_save_pdf(conversation_id: int, user_id: int, is_admin: bo
                 elements.append(Spacer(1, 0.1 * inch))
                 elements.append(Paragraph(f"{sender_type_upper}:", styles[sender_type.lower()]))
                 elements.append(Spacer(1, 0.05 * inch))
+                rendered_any_block = False
+                if ann_flowables:
+                    elements.extend(ann_flowables)
+                    elements.append(Spacer(1, 0.04 * inch))
                 for element_json in parsed_json:
                     if not isinstance(element_json, dict):
                         continue
                     if element_json.get("type") == "text":
-                        html_text = markdown_to_html(str(element_json.get("text", "")))
+                        item_text = str(element_json.get("text", ""))
+                        if sender_type == "bot":
+                            item_text = format_annotation_markers_for_plain_text(
+                                item_text,
+                                label=ann_label,
+                                preserve_code_blocks=True,
+                            )
+                        html_text = markdown_to_html(item_text)
                         message_elements = html_to_reportlab(html_text, styles, hash_prefixes, image_paths=image_paths)
                         elements.extend(message_elements)
                         elements.append(Spacer(1, 0.05 * inch))
                         elements.append(Paragraph(date_str, styles["small_italic"]))
+                        rendered_any_block = True
                     elif element_json.get("type") == "text_file":
                         text_info = element_json.get("text_file", {})
                         attachment_ref = text_info.get("attachment_ref")
@@ -699,6 +775,7 @@ async def generate_and_save_pdf(conversation_id: int, user_id: int, is_admin: bo
                         elements.extend(message_elements)
                         elements.append(Spacer(1, 0.05 * inch))
                         elements.append(Paragraph(date_str, styles["small_italic"]))
+                        rendered_any_block = True
                     elif element_json.get("type") == "image_url":
                         image_info = element_json.get("image_url", {})
                         attachment_ref = image_info.get("attachment_ref")
@@ -715,6 +792,7 @@ async def generate_and_save_pdf(conversation_id: int, user_id: int, is_admin: bo
                                 elements.extend(image_file_to_flowables(str(attachment_path)))
                                 elements.append(Spacer(1, 0.05 * inch))
                                 elements.append(Paragraph(date_str, styles["small_italic"]))
+                                rendered_any_block = True
                                 continue
                         if image_url:
                             img_tag = f'<img src="{image_url}" alt="Image"/>'
@@ -723,6 +801,7 @@ async def generate_and_save_pdf(conversation_id: int, user_id: int, is_admin: bo
                             elements.extend(message_elements)
                             elements.append(Spacer(1, 0.05 * inch))
                             elements.append(Paragraph(date_str, styles["small_italic"]))
+                            rendered_any_block = True
                     elif element_json.get("type") == "document_url":
                         doc_info = element_json.get("document_url", {})
                         filename = str(doc_info.get("filename") or "document.pdf")
@@ -730,18 +809,30 @@ async def generate_and_save_pdf(conversation_id: int, user_id: int, is_admin: bo
                         elements.append(Paragraph(html.escape(t("exports.pdf_attached", filename=filename, pages=pages)), styles["small_italic"]))
                         elements.append(Spacer(1, 0.05 * inch))
                         elements.append(Paragraph(date_str, styles["small_italic"]))
+                        rendered_any_block = True
+                if not rendered_any_block and ann_flowables:
+                    elements.append(Paragraph(date_str, styles["small_italic"]))
 
             else:
                 # Normal text message, possibly with Markdown
+                if sender_type == "bot":
+                    text = format_annotation_markers_for_plain_text(
+                        text,
+                        label=ann_label,
+                        preserve_code_blocks=True,
+                    )
                 stripped_text = strip_html(text)
-                if stripped_text.strip() == "":
-                    # If text is empty after removing HTML, skip
+                if stripped_text.strip() == "" and not ann_flowables:
+                    # If text is empty after removing HTML and there are no annotations, skip
                     continue
-                html_text = markdown_to_html(text)
-                message_elements = html_to_reportlab(html_text, styles, hash_prefixes, image_paths=image_paths)
                 elements.append(Spacer(1, 0.1 * inch))
                 elements.append(Paragraph(f"{sender_type_upper}:", styles[sender_type.lower()]))
-                elements.extend(message_elements)
+                if ann_flowables:
+                    elements.extend(ann_flowables)
+                if stripped_text.strip() != "":
+                    html_text = markdown_to_html(text)
+                    message_elements = html_to_reportlab(html_text, styles, hash_prefixes, image_paths=image_paths)
+                    elements.extend(message_elements)
                 elements.append(Spacer(1, 0.05 * inch))
                 elements.append(Paragraph(date_str, styles["small_italic"]))
 

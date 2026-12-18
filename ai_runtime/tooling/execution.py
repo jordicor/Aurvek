@@ -115,7 +115,7 @@ class ToolLoop:
             except orjson.JSONDecodeError:
                 return chunk
             if isinstance(event, dict) and any(key in event for key in (
-                    "message_ids", "persistence_error", "delegation_complete", "terminal")):
+                    "message_ids", "persistence_error", "delegation_complete", "supervision_wait", "terminal")):
                 self.settled = True
         return chunk
 
@@ -764,6 +764,7 @@ async def handle_function_call(function_name, function_arguments, messages, mode
     followup_hold_extended = False
     followup_billing_prevalidated = False
     pending_application_handoff = None
+    closing_wait = False
     from integrations.applications.billing import (
         current_application_operation, revalidate_application_operation,
     )
@@ -845,7 +846,13 @@ async def handle_function_call(function_name, function_arguments, messages, mode
         if admission_error:
             yield admission_error
             return
-        follow_up_error = await _extend_followup_hold_once()
+        closing_candidate = False
+        if function_name.startswith("app_http_"):
+            from integrations.applications.http_tools import ApplicationHTTPToolService
+            from integrations.applications.tools import _services
+            http_tools = ApplicationHTTPToolService(await _services())
+            closing_candidate = await http_tools.ends_turn(application_context, function_name)
+        follow_up_error = None if closing_candidate else await _extend_followup_hold_once()
         if follow_up_error:
             yield f"data: {orjson.dumps({'error': follow_up_error}).decode()}\n\n"
             return
@@ -883,8 +890,22 @@ async def handle_function_call(function_name, function_arguments, messages, mode
         except EmbedError as exc:
             result = {"ok": False, "error_code": exc.code,
                       "instruction": "Explain that the operation could not be confirmed. Do not claim success or repeat it."}
-        realtime_tool_result = orjson.dumps(result).decode()
-        force_provider_tool_followup = True
+        if result.get("_end_turn") is True and not realtime_tool_continuation:
+            from integrations.applications.background_context import current_background
+            background = current_background()
+            reply = result["data"].get("reply_message")
+            if background is None and not reply:
+                raise EmbedError("wait_reply_required", 422)
+            closing_wait = True
+            if background is not None:
+                background.wait_receipt = result["data"]
+            if reply and reply.strip() != content.strip():
+                content_to_save += reply
+                message = ("\n\n" if content else "") + reply
+                yield f"data: {orjson.dumps({'content': message}).decode()}\n\n"
+        else:
+            realtime_tool_result = orjson.dumps(result).decode()
+            force_provider_tool_followup = True
         # The HTTP operation may take time: recheck live access/funding again
         # before starting the model continuation with the existing hold.
     elif application_context is not None and function_name == "transfer_to_assistant":
@@ -1984,10 +2005,10 @@ async def handle_function_call(function_name, function_arguments, messages, mode
         # The final adapter owns persistence and settlement for the whole turn.
         return
     if save_to_db:
-        if not content_to_save.strip():
+        if not content_to_save.strip() and not closing_wait:
             logger.warning(f"Empty content after function call '{function_name}' for conversation {conversation_id}. Not saving to DB.")
             return
-        user_message_id, bot_message_id = await save_content_to_db(content_to_save, input_tokens, output_tokens, total_tokens, conversation_id, user_id, model, user_message=user_message,
+        user_message_id, bot_message_id = await save_content_to_db(content_to_save if content_to_save.strip() else None, input_tokens, output_tokens, total_tokens, conversation_id, user_id, model, user_message=user_message,
                                                                     input_token_fallback=input_token_fallback,
                                                                     prompt_id=prompt_id, watchdog_config=watchdog_config, watchdog_hint_active=watchdog_hint_active, watchdog_hint_eval_id=watchdog_hint_eval_id,
                                                                     llm_id=llm_id, byok=byok, pending_attachment_refs=pending_attachment_refs,

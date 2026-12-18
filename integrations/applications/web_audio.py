@@ -101,6 +101,12 @@ class _PlaybackAccess:
 @router.post("/api/conversations/{conversation_id}/voice/tts")
 async def render_message_audio(conversation_id: int, request: Request):
     from ai_runtime.reasoning_tags import strip_tagged_thinking_prefix
+    from chat.services.annotations import (
+        format_annotation_markers_for_plain_text,
+        format_annotations_for_plain_text,
+        has_annotations_column,
+    )
+    from chat.services.localization import chat_translator
     from common import custom_unescape
     from integrations.messaging_voice_notes.service import extract_message_text
     from tools.tts import handle_tts_request
@@ -111,8 +117,13 @@ async def render_message_audio(conversation_id: int, request: Request):
     if type(message_id) is not int or message_id <= 0:
         raise HTTPException(400, "invalid_message")
     async with get_db_connection(readonly=True) as connection:
+        annotations_select = (
+            "annotations_json"
+            if await has_annotations_column(connection)
+            else "NULL AS annotations_json"
+        )
         cursor = await connection.execute(
-            "SELECT message,type FROM MESSAGES WHERE id=? AND conversation_id=? AND user_id=?",
+            f"SELECT message,type,{annotations_select} FROM MESSAGES WHERE id=? AND conversation_id=? AND user_id=?",
             (message_id, conversation_id, user.id))
         message = await cursor.fetchone()
     if message is None or message["type"] not in {"bot", "user"}:
@@ -133,8 +144,25 @@ async def render_message_audio(conversation_id: int, request: Request):
             raise HTTPException(404, "not_found")
         stored_text = selected.get("content")
     text = extract_message_text(stored_text)
+    translator = chat_translator(user)
     if message["type"] == "bot":
         text = strip_tagged_thinking_prefix(text) or ""
+        text = format_annotation_markers_for_plain_text(
+            text,
+            label=translator.t("exports.annotation_label"),
+            preserve_code_blocks=False,
+        )
+    elif message["type"] == "user":
+        raw_annotations = message["annotations_json"] if "annotations_json" in message.keys() else None
+        if raw_annotations:
+            ann_text = format_annotations_for_plain_text(
+                raw_annotations,
+                annotation_label=translator.t("exports.annotation_label"),
+                selected_label=translator.t("exports.annotation_selected_text"),
+                comment_label=translator.t("exports.annotation_user_comment"),
+            )
+            if ann_text:
+                text = f"{ann_text}\n\n{text}" if text.strip() else ann_text
     if not text.strip():
         raise HTTPException(400, "message_has_no_text")
     try:

@@ -21,10 +21,13 @@ from chat.services.scratchpad import (
     ScratchpadError,
     delete_scratchpad_thread,
     ensure_scratchpad_conversation,
+    enrich_scratchpad_conversation_payload,
     extract_scratchpad_thread,
     get_scratchpad_conversation,
     get_scratchpad_conversation_id,
+    list_scratchpad_prompts,
     load_scratchpad_thread_page,
+    set_scratchpad_prompt,
 )
 
 router = APIRouter()
@@ -33,6 +36,10 @@ router = APIRouter()
 class ExtractScratchpadThreadRequest(BaseModel):
     chat_name: Optional[str] = None
     folder_id: Optional[int] = None
+
+
+class UpdateScratchpadPromptRequest(BaseModel):
+    prompt_id: Optional[int] = None
 
 
 def _error(
@@ -98,10 +105,33 @@ async def open_scratchpad(
             user_id=current_user.id,
             default_name=SCRATCHPAD_CHAT_NAME,
         )
+        await enrich_scratchpad_conversation_payload(cursor, payload)
+        available_prompts = (
+            await list_scratchpad_prompts(conn, current_user)
+            if payload is not None
+            else []
+        )
     if payload is None:
         return _error(current_user, "conversation_not_found", 404)
     payload["created"] = created
+    payload["available_prompts"] = available_prompts
     return JSONResponse(content=payload, status_code=201 if created else 200)
+
+
+@router.patch("/api/scratchpad/prompt")
+async def update_scratchpad_prompt(
+    request: Request,
+    body: UpdateScratchpadPromptRequest,
+    current_user: User = Depends(get_current_user),
+):
+    """Switch the active prompt used by the user's scratchpad."""
+    if (denied := _guard(request, current_user)) is not None:
+        return denied
+    try:
+        payload = await set_scratchpad_prompt(current_user, prompt_id=body.prompt_id)
+    except ScratchpadError as exc:
+        return _error(current_user, exc.code, exc.status_code, extra=exc.extra)
+    return JSONResponse(content=payload, status_code=200)
 
 
 @router.get("/api/scratchpad/threads")

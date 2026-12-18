@@ -38,6 +38,7 @@
   "files.network_error": "Netzwerkfehler beim Hochladen des Anhangs",
   "files.pdf_too_large": "PDF-Dateien müssen kleiner als {size} MB sein",
   "files.processing": "Wird verarbeitet",
+  "files.remove_attachment": "Anhang entfernen",
   "files.text_too_large": "Textdateien müssen kleiner als {size} MB sein",
   "files.timed_out": "Zeitüberschreitung beim Hochladen",
   "files.too_large_title": "Datei zu groß",
@@ -290,6 +291,10 @@
     "other": "{count} Ergebnisse{suffix}"
   },
   "wellbeing.break_suggestion": "Erwägen Sie eine kurze Pause, bevor Sie fortfahren.",
+  "wellbeing.active_duration": "{minutes} Min. Aktivität nach Abzug der Pausen.",
+  "wellbeing.paused_until": "Pause bis {time} Uhr.",
+  "wellbeing.notice_prolonged": "Du bist seit mehreren Stunden aktiv. Jetzt wäre ein guter Zeitpunkt für eine längere Pause.",
+  "wellbeing.title_prolonged": "Lange Sitzung",
   "wellbeing.continue": "Fortfahren",
   "wellbeing.notice_intense": "Diese Sitzung wird intensiv. Vielleicht ist jetzt ein guter Zeitpunkt für eine Pause.",
   "wellbeing.notice_soft": "Sie nutzen den Chat schon eine Weile ohne Unterbrechung. Erwägen Sie eine kurze Pause.",

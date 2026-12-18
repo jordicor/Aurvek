@@ -62,15 +62,19 @@ class ApplicationPreparedContextService:
     async def _validate_prefix(self, connection, scope, context_ref, prepared):
         """Use the source exporter's projection and digest, not a second reader."""
         last_id = prepared.messages[-1].message_id
-        size = await _one(connection, """SELECT COUNT(*) AS message_count,
-            COALESCE(SUM(LENGTH(CAST(message AS BLOB))),0) AS content_bytes
+        from chat.services.annotations import has_annotations_column
+        has_ann = await has_annotations_column(connection)
+        ann_bytes_expr = "+COALESCE(LENGTH(CAST(annotations_json AS BLOB)),0)" if has_ann else ""
+        ann_select = ",annotations_json" if has_ann else ""
+        size = await _one(connection, f"""SELECT COUNT(*) AS message_count,
+            COALESCE(SUM(LENGTH(CAST(message AS BLOB)){ann_bytes_expr}),0) AS content_bytes
             FROM MESSAGES WHERE conversation_id=? AND user_id=? AND id<=?""",
             (scope.conversation_id, scope.user_id, last_id))
         if size["message_count"] != len(prepared.messages):
             raise EmbedError("prepared_context_source_changed", 409)
         if size["content_bytes"] > SNAPSHOT_MAX_BYTES:
             raise EmbedError("source_snapshot_too_large", 413)
-        cursor = await connection.execute("""SELECT id,message,type,date,llm_id FROM MESSAGES
+        cursor = await connection.execute(f"""SELECT id,message,type,date,llm_id{ann_select} FROM MESSAGES
             WHERE conversation_id=? AND user_id=? AND id<=? ORDER BY id""",
             (scope.conversation_id, scope.user_id, last_id))
         revisions, exported_bytes = [], 0
@@ -78,6 +82,8 @@ class ApplicationPreparedContextService:
             records = [dict(row) for row in rows]
             projected = await self.sources._messages(connection, scope, records)
             for original, item in zip(records, projected, strict=True):
+                if original.get("annotations_json") is None:
+                    original.pop("annotations_json", None)
                 revision = _revision({"stored": original, "source": item})
                 expected = prepared.messages[len(revisions)]
                 if original["id"] != expected.message_id or revision != expected.revision:

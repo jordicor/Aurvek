@@ -69,7 +69,7 @@
     }
     .severity-normal { background: rgba(108,117,125,.18); color: var(--text-secondary); }
     .severity-soft { background: rgba(52,152,219,.18); color: var(--info); }
-    .severity-intense { background: rgba(250,166,26,.18); color: var(--warning); }
+    .severity-intense, .severity-prolonged { background: rgba(250,166,26,.18); color: var(--warning); }
     .severity-strong { background: rgba(231,76,60,.18); color: var(--danger); }
     .table td {
         vertical-align: middle;
@@ -145,36 +145,16 @@
                 <input class="form-control" type="number" min="5" id="wellbeing_soft_minutes">
             </div>
             <div>
-                <label class="form-label" for="wellbeing_soft_user_messages">{{ t('admin_operations.soft_user_messages') }}</label>
-                <input class="form-control" type="number" min="1" id="wellbeing_soft_user_messages">
-            </div>
-            <div>
-                <label class="form-label" for="wellbeing_soft_user_words">{{ t('admin_operations.soft_user_words') }}</label>
-                <input class="form-control" type="number" min="1" id="wellbeing_soft_user_words">
-            </div>
-            <div>
                 <label class="form-label" for="wellbeing_intense_minutes">{{ t('admin_operations.intense_minutes') }}</label>
                 <input class="form-control" type="number" min="10" id="wellbeing_intense_minutes">
             </div>
             <div>
-                <label class="form-label" for="wellbeing_intense_user_messages">{{ t('admin_operations.intense_user_messages') }}</label>
-                <input class="form-control" type="number" min="1" id="wellbeing_intense_user_messages">
-            </div>
-            <div>
-                <label class="form-label" for="wellbeing_intense_user_words">{{ t('admin_operations.intense_user_words') }}</label>
-                <input class="form-control" type="number" min="1" id="wellbeing_intense_user_words">
+                <label class="form-label" for="wellbeing_prolonged_minutes">{{ t('admin_operations.prolonged_minutes') }}</label>
+                <input class="form-control" type="number" min="11" id="wellbeing_prolonged_minutes">
             </div>
             <div>
                 <label class="form-label" for="wellbeing_strong_minutes">{{ t('admin_operations.strong_minutes') }}</label>
                 <input class="form-control" type="number" min="15" id="wellbeing_strong_minutes">
-            </div>
-            <div>
-                <label class="form-label" for="wellbeing_strong_user_messages">{{ t('admin_operations.strong_user_messages') }}</label>
-                <input class="form-control" type="number" min="1" id="wellbeing_strong_user_messages">
-            </div>
-            <div>
-                <label class="form-label" for="wellbeing_cooldown_minutes">{{ t('admin_operations.cooldown_minutes') }}</label>
-                <input class="form-control" type="number" min="1" id="wellbeing_cooldown_minutes">
             </div>
             <div>
                 <label class="form-label" for="wellbeing_snooze_minutes">{{ t('admin_operations.snooze_minutes') }}</label>
@@ -187,6 +167,10 @@
             <div>
                 <label class="form-label" for="wellbeing_notice_text_intense">{{ t('admin_operations.intense_reminder_text') }}</label>
                 <textarea class="form-control" id="wellbeing_notice_text_intense"></textarea>
+            </div>
+            <div>
+                <label class="form-label" for="wellbeing_notice_text_prolonged">{{ t('admin_operations.prolonged_reminder_text') }}</label>
+                <textarea class="form-control" id="wellbeing_notice_text_prolonged"></textarea>
             </div>
             <div>
                 <label class="form-label" for="wellbeing_notice_text_strong">{{ t('admin_operations.strong_reminder_text') }}</label>
@@ -259,6 +243,7 @@
                 <option value="normal">{{ t('admin_operations.normal') }}</option>
                 <option value="soft">{{ t('admin_operations.soft') }}</option>
                 <option value="intense">{{ t('admin_operations.intense') }}</option>
+                <option value="prolonged">{{ t('admin_operations.prolonged') }}</option>
                 <option value="strong">{{ t('admin_operations.strong') }}</option>
             </select>
         </div>
@@ -304,17 +289,13 @@
         'wellbeing_mode',
         'wellbeing_idle_gap_minutes',
         'wellbeing_soft_minutes',
-        'wellbeing_soft_user_messages',
-        'wellbeing_soft_user_words',
         'wellbeing_intense_minutes',
-        'wellbeing_intense_user_messages',
-        'wellbeing_intense_user_words',
+        'wellbeing_prolonged_minutes',
         'wellbeing_strong_minutes',
-        'wellbeing_strong_user_messages',
-        'wellbeing_cooldown_minutes',
         'wellbeing_snooze_minutes',
         'wellbeing_notice_text_soft',
         'wellbeing_notice_text_intense',
+        'wellbeing_notice_text_prolonged',
         'wellbeing_notice_text_strong'
     ];
     let eventsPage = 1;
@@ -379,6 +360,10 @@
                 method: 'PUT',
                 body: JSON.stringify(payload)
             });
+            if (response.status === 400) {
+                NotificationModal.error(AurvekI18n.t('admin_operations.error_2'), (await response.json()).error);
+                return;
+            }
             if (!response.ok) throw new Error(AurvekI18n.t('admin_operations.failed_to_save_policy'));
             NotificationModal.success(AurvekI18n.t('admin_operations.saved'), AurvekI18n.t('admin_operations.session_health_policy_updated'));
             await loadPolicy();
@@ -505,11 +490,12 @@
 
     function thresholdLabel(code) {
         const key = String(code || '').replace(/^wellbeing_/, '');
-        return policyKeys.includes('wellbeing_' + key) ? AurvekI18n.t('admin_operations.' + key) : '-';
+        const historical = ['soft_user_messages', 'intense_user_messages', 'strong_user_messages', 'soft_user_words', 'intense_user_words'];
+        return policyKeys.includes('wellbeing_' + key) || historical.includes(key) ? AurvekI18n.t('admin_operations.' + key) : '-';
     }
 
     function severityBadge(severity) {
-        const code = ['normal', 'soft', 'intense', 'strong'].includes(severity) ? severity : 'unknown';
+        const code = ['normal', 'soft', 'intense', 'prolonged', 'strong'].includes(severity) ? severity : 'unknown';
         return `<span class="severity-badge severity-${code}">${escapeHtml(AurvekI18n.t('admin_operations.' + code))}</span>`;
     }
 

@@ -218,7 +218,7 @@ Preserve the identity and appearance of any people shown in the references."""
                     raise Exception("No candidates returned from Gemini")
 
                 for part in candidates[0].get('content', {}).get('parts', []):
-                    if 'inlineData' in part:
+                    if 'inlineData' in part and not part.get('thought'):
                         image_data = base64.b64decode(part['inlineData']['data'])
                         return image_data, prompt, ratio
 

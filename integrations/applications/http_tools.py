@@ -23,6 +23,7 @@ from pydantic import ConfigDict, Field, model_validator
 
 from integrations.embed.models import EmbedError, EmbedPrincipal, StrictModel
 from integrations.embed.store import _one
+
 from .http_tools_schema import SCHEMA
 from .models import ApplicationContext, AssistantConfig, LocalId
 
@@ -55,6 +56,8 @@ class HTTPToolConfig(StrictModel):
     arguments_schema: dict[str, Any]
     assistant_ids: list[LocalId] = Field(min_length=1, max_length=64)
     enabled: bool = False
+    background_allowed: bool = False
+    ends_turn: bool = False
     credential_env: str | None = Field(default=None, pattern=r"^[A-Z][A-Z0-9_]{0,127}$")
     credential_header: Literal["Authorization", "X-API-Key"] = "Authorization"
     credential_prefix: Literal["Bearer ", ""] = "Bearer "
@@ -84,6 +87,8 @@ class HTTPToolConfig(StrictModel):
             raise ValueError("Private endpoints require explicit operator permission")
         if self.effect == "write" and (self.method == "GET" or self.read_retries):
             raise ValueError("Writes cannot use GET or automatic retries")
+        if self.ends_turn and (self.effect != "write" or not self.background_allowed):
+            raise ValueError("A turn-ending wait must be a background-enabled write")
         if len(_encoded(self.arguments_schema)) > 32768 or self.arguments_schema.get("type") != "object":
             raise ValueError("A bounded object JSON Schema is required")
 
@@ -112,6 +117,24 @@ class ApplicationHTTPToolService:
         async with self.store.connection() as connection:
             await connection.executescript(SCHEMA)
             await connection.commit()
+
+    async def ends_turn(self, context, name):
+        """Only operator configuration may suppress a paid model continuation."""
+        async with self.store.connection(readonly=True) as connection:
+            row = await _one(connection, "SELECT config_json FROM APPLICATION_HTTP_TOOLS WHERE app_id=? AND name=?",
+                             (context.app_id, name))
+        return bool(row and HTTPToolConfig.model_validate_json(row["config_json"]).ends_turn)
+
+    @staticmethod
+    def _turn_result(config, result):
+        data = result.get("data")
+        if (config.ends_turn and result.get("ok") is True and isinstance(data, dict)
+                and data.get("ok") is True and data.get("wait_accepted") is True):
+            reply = data.get("reply_message")
+            if reply is not None and (not isinstance(reply, str) or not reply.strip() or len(reply) > 2000):
+                raise EmbedError("tool_invalid_response", 502)
+            return {**result, "_end_turn": True}
+        return result
 
     async def configure_http_tool(self, app_id: str, config: HTTPToolConfig | dict):
         config = HTTPToolConfig.model_validate(config)
@@ -142,9 +165,12 @@ class ApplicationHTTPToolService:
             rows = await (await connection.execute("SELECT config_json FROM APPLICATION_HTTP_TOOLS WHERE app_id=? ORDER BY name",
                                                    (live.app_id,))).fetchall()
         configs = [HTTPToolConfig.model_validate_json(row["config_json"]) for row in rows]
+        from .background_context import current_background
+        background = current_background()
         return [{"type": "function", "function": {"name": item.name, "description": item.description,
                  "parameters": item.arguments_schema}} for item in configs
-                if item.enabled and live.assistant_id in item.assistant_ids and item.name in assistant.tools]
+                if item.enabled and live.assistant_id in item.assistant_ids and item.name in assistant.tools
+                and (background is None or background.matches(live) and item.background_allowed)]
 
     async def _delegated_session(self, connection, context, principal):
         """Validate the exact private caller session, never another login of its user."""
@@ -176,6 +202,10 @@ class ApplicationHTTPToolService:
             if not row:
                 raise EmbedError("tool_unavailable", 403)
             config = HTTPToolConfig.model_validate_json(row["config_json"])
+            from .background_context import current_background
+            background = current_background()
+            if background is not None and (not background.matches(live) or not config.background_allowed):
+                raise EmbedError("tool_unavailable", 403)
             if not config.enabled or live.assistant_id not in config.assistant_ids or name not in assistant.tools:
                 raise EmbedError("tool_unavailable", 403)
             try:
@@ -201,6 +231,10 @@ class ApplicationHTTPToolService:
             digest = hashlib.sha256(_encoded({"config": config.model_dump(), "payload": payload})).hexdigest()
             if session_id is not None:
                 envelope["actor"]["delegated_session_id"] = session_id
+            if background is not None:
+                if session_id is not None:
+                    raise EmbedError("application_scope_mismatch", 403)
+                envelope["actor"]["background"] = background.authority()
             if config.effect == "write":
                 if not isinstance(operation_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{8,128}", operation_id):
                     raise EmbedError("operation_id_required", 400)
@@ -210,7 +244,7 @@ class ApplicationHTTPToolService:
                     if prior["request_hash"] != digest:
                         raise EmbedError("operation_conflict", 409)
                     if prior["state"] == "succeeded":
-                        return json.loads(prior["result_json"])
+                        return self._turn_result(config, json.loads(prior["result_json"]))
                     raise EmbedError("tool_operation_ambiguous", 409)
             # Only a new callback needs to fit its transport envelope. A valid
             # stored receipt can predate the session correlation field.
@@ -224,6 +258,8 @@ class ApplicationHTTPToolService:
                 await self._remember(connection, live, history_id, name, "pending")
         try:
             result = await self._request(config, payload, live, operation_id)
+            if background is not None:
+                result = _redact(result, background.token)
         except BaseException as error:
             if config.effect == "write":
                 await self._finish(live, operation_id, "ambiguous")
@@ -235,7 +271,7 @@ class ApplicationHTTPToolService:
         else:
             async with self.store.transaction() as connection:
                 await self._remember(connection, live, history_id, name, "succeeded", result)
-        return result
+        return self._turn_result(config, result)
 
     async def _remember(self, connection, context, operation_id, name, state, result=None):
         if context.conversation_id is None:

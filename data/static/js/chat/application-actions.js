@@ -146,9 +146,9 @@
         if (!input || !sendButton || String(current.id) !== String(global.currentConversationId)) throw error('chat_not_ready');
         if (exporting || sendButton.dataset.streaming === 'true' || compressionInProgress > 0 ||
             (global.getAudioActivity && global.getAudioActivity() !== 'idle')) throw error('operation_in_progress');
-        if (input.value || attachedFiles.length) throw error('draft_present');
+        if (input.value || attachedFiles.length || global.AurvekAnnotations?.hasPending?.()) throw error('draft_present');
         if (input.disabled || sendButton.disabled) throw error('message_not_admitted');
-        if (global.sendMessage(text, { filesOverride: [] }) !== true) throw error('message_not_admitted');
+        if (global.sendMessage(text, { filesOverride: [], annotationsOverride: [] }) !== true) throw error('message_not_admitted');
     }
     global.AurvekChatActions = Object.freeze({ run, fromControl, stopExport, sendMessage: sendHostMessage,
         activity: () => exporting ? 'generating' : 'idle' });

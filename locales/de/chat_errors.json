@@ -145,5 +145,9 @@
   "model_prompt_not_found": "LLM oder Prompt nicht gefunden",
   "model_required": "llm_id ist erforderlich",
   "prompt_model_forced": "Dieser Prompt „{name}“ erfordert ein bestimmtes KI-Modell und kann nicht geändert werden",
-  "prompt_models_restricted": "Dieser Prompt „{name}“ erlaubt nur bestimmte KI-Modelle"
+  "prompt_models_restricted": "Dieser Prompt „{name}“ erlaubt nur bestimmte KI-Modelle",
+  "annotations_invalid": "Ungültiges Anmerkungsformat. Prüfen Sie Ihre Anmerkungen und versuchen Sie es erneut.",
+  "annotations_too_many": "Zu viele Anmerkungen in einer einzelnen Nachricht.",
+  "annotations_too_large": "Die Anmerkungen überschreiten die maximal zulässige Größe.",
+  "prompt_not_found": "Prompt nicht gefunden"
 }

@@ -447,6 +447,15 @@ async def test_embed_message_requires_no_native_cookie_and_retains_pause_rate_ac
     message_requests.get_active_pause.assert_awaited_once_with(1)
     message_requests.check_rate_limit.assert_awaited_once_with(1, action="ai_call", limit=120, window_minutes=1)
     message_requests.increment_user_activity.assert_awaited_once_with(1)
+    # Once admitted, a browser call can finish even if another tab starts
+    # a break. New requests still respect that break.
+    message_requests.get_active_pause.return_value = {"reason": "pause_active"}
+    request.state.admitted_voice_user = 1
+    assert await message_requests.validate_message_request(request, SimpleNamespace(id=1)) is None
+    assert message_requests.check_rate_limit.await_count == 2
+    del request.state.admitted_voice_user
+    assert (await message_requests.validate_message_request(request, SimpleNamespace(id=1))).status_code == 429
+    message_requests.get_active_pause.return_value = None
     response = await message_requests.validate_message_request(request, SimpleNamespace(id=1), is_whatsapp=True)
     assert response.status_code == 403
     request._form = FormData({"multi_ai_models": "[1,2]"})

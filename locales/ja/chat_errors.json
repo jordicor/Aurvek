@@ -145,5 +145,9 @@
   "model_prompt_not_found": "AIモデルまたはプロンプトが見つかりません",
   "model_required": "AIモデルIDが必要です",
   "prompt_model_forced": "プロンプト「{name}」は特定のAIモデルを必要とするため、変更できません",
-  "prompt_models_restricted": "プロンプト「{name}」では特定のAIモデルのみ使用できます"
+  "prompt_models_restricted": "プロンプト「{name}」では特定のAIモデルのみ使用できます",
+  "annotations_invalid": "注釈の形式が無効です。注釈を確認してもう一度お試しください。",
+  "annotations_too_many": "1件のメッセージに含まれる注釈が多すぎます。",
+  "annotations_too_large": "注釈が許可されている最大サイズを超えています。",
+  "prompt_not_found": "プロンプトが見つかりません"
 }

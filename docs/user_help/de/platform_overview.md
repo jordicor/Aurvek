@@ -14,9 +14,9 @@ keywords:
 required_role: public
 tool_visible: true
 approval_status: approved
-last_reviewed: 2026-09-03
+last_reviewed: 2026-12-16
 locale: de
-base_source_hash: 0d5dc5482656504ce2fc96fe8ba2f6958be4af5f8c47f3a0af5b37399327cc87
+base_source_hash: 2c409c453e1ca47fe9f8452c0ec9c3cc0559d1ebeab91e8bf55002c04421cfaf
 ---
 
 ## Kurzantwort
@@ -34,7 +34,7 @@ Aurvek ist eine KI-Chatplattform für Desktop- und Mobilbrowser.
 7. **In Echtzeit sprechen:** **KI-Stimme** im Browser oder **Ruf mich an** für echte Telefonanrufe.
 8. **Websuche:** Aktuelle Informationen per nativer Suche oder Perplexity im Chat finden.
 9. **Exportieren:** PDF als vollständig formatiertes Dokument oder MP3 als gesprochener Chat.
-10. **Organisieren:** Ordner, Lesezeichen, Suche in allen Chats und Verzweigungen ab beliebigen Nachrichten.
+10. **Organisieren & anmerken:** Inline-Anmerkungen (**Zum Chat hinzufügen**), Ordner, Lesezeichen, Suche und Verzweigungen.
 11. **Modelle vergleichen:** Eine Nachricht an 2–4 Modelle senden und Antworten nebeneinander ansehen.
 12. **Aussehen anpassen:** 13 Designs.
 13. **Eigene API-Schlüssel** (BYOK) nutzen, sofern erlaubt.
@@ -52,5 +52,6 @@ Aurvek ist eine KI-Chatplattform für Desktop- und Mobilbrowser.
 - limitations_free_models
 - plus_menu_overview
 - phone_calls_usage
+- chat_annotations
 - chat_export_pdf
 - chat_export_mp3

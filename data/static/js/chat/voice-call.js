@@ -969,6 +969,11 @@
                 await completeSession();
                 return;
             }
+            const wellbeingStatus = window.WellbeingReminders?.latestStatus;
+            if (wellbeingStatus?.active_pause || wellbeingStatus?.reminder?.requires_pause) {
+                setLocalizedState('error', 'pause_required', {helperKey: 'use_break_reminder'});
+                return;
+            }
             if (voiceAvailability?.transport === 'aurvek') {
                 callConversationId = getSelectedConversationId();
                 setLocalizedState('connecting', 'connecting_voice', {helperKey: 'allow_microphone'});
@@ -1010,12 +1015,6 @@
             const Conversation = resolveConversation();
             if (!Conversation) {
                 setLocalizedState('error', 'sdk_unavailable', {helperKey: 'reload_page'});
-                return;
-            }
-
-            const wellbeingStatus = window.WellbeingReminders && window.WellbeingReminders.latestStatus;
-            if (wellbeingStatus && (wellbeingStatus.active_pause || wellbeingStatus.reminder?.requires_pause)) {
-                setLocalizedState('error', 'pause_required', {helperKey: 'use_break_reminder'});
                 return;
             }
 

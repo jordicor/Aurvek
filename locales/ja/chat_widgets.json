@@ -37,6 +37,7 @@
   "files.network_error": "添付ファイルのアップロード中にネットワークエラーが発生しました",
   "files.pdf_too_large": "PDFファイルは{size} MB未満にしてください",
   "files.processing": "処理中",
+  "files.remove_attachment": "添付ファイルを削除",
   "files.text_too_large": "テキストファイルは{size} MB未満にしてください",
   "files.timed_out": "アップロードがタイムアウトしました",
   "files.too_large_title": "ファイルが大きすぎます",
@@ -283,6 +284,10 @@
     "other": "{count}件の結果{suffix}"
   },
   "wellbeing.break_suggestion": "続ける前に少し休憩することをおすすめします。",
+  "wellbeing.active_duration": "休憩を差し引いた利用時間は{minutes}分です。",
+  "wellbeing.paused_until": "{time}まで休憩中です。",
+  "wellbeing.notice_prolonged": "数時間にわたって利用しています。少し長めの休憩を取りませんか。",
+  "wellbeing.title_prolonged": "長時間のご利用",
   "wellbeing.continue": "続ける",
   "wellbeing.notice_intense": "セッションが長くなっています。続ける前に休憩するのに良いタイミングかもしれません。",
   "wellbeing.notice_soft": "しばらくチャットを続けています。少し休憩することをおすすめします。",

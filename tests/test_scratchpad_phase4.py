@@ -743,3 +743,64 @@ async def test_end_to_end_tool_loop_multi_round_and_round_cap(env, monkeypatch):
     assert resp_cap.status_code == 200, resp_cap.text
     assert len(cap_log) == 4
     assert cap_log[3]["tools"] is None
+
+
+@pytest.mark.asyncio
+async def test_search_uses_per_user_thread_number_not_global_id(env):
+    """search_scratchpad_history exposes and resolves per-user thread_number without global ID collisions."""
+    alice_sp, _ = await scratchpad_service.ensure_scratchpad_conversation(FakeUser(1, "alice"))
+    bob_sp, _ = await scratchpad_service.ensure_scratchpad_conversation(FakeUser(2, "bob"))
+
+    with sqlite3.connect(env.path) as conn:
+        # Alice creates threads with global ids 1 and 2 (thread_number 1 and 2).
+        conn.execute(
+            "INSERT INTO SCRATCHPAD_THREADS (id, conversation_id, user_id, title_preview, thread_number) "
+            "VALUES (1, ?, 1, 'Alice 1', 1), (2, ?, 1, 'Alice 2', 2)",
+            (alice_sp, alice_sp),
+        )
+        # Bob's #1 has global id 3 and Bob's #2 has global id 4; Bob's #3 has global id 5.
+        # Notice Bob's #1 global id (3) collides with Bob's #3 thread_number (3)!
+        conn.execute(
+            "INSERT INTO SCRATCHPAD_THREADS (id, conversation_id, user_id, title_preview, created_at, last_activity, thread_number) "
+            "VALUES "
+            "(3, ?, 2, 'Bob alpha', '2026-03-01 08:00:00', '2026-03-01 08:05:00', 1), "
+            "(4, ?, 2, 'Bob beta',  '2026-03-01 09:00:00', '2026-03-01 09:05:00', 2), "
+            "(5, ?, 2, 'Bob gamma', '2026-03-01 10:00:00', '2026-03-01 10:05:00', 3)",
+            (bob_sp, bob_sp, bob_sp),
+        )
+        _seed_message(conn, bob_sp, 2, 3, "user", "Bob thread one phoenix_token", "2026-03-01 08:00:00")
+        _seed_message(conn, bob_sp, 2, 4, "user", "Bob thread two details", "2026-03-01 09:00:00")
+        _seed_message(conn, bob_sp, 2, 5, "user", "Bob thread three details", "2026-03-01 10:00:00")
+
+    async with env.connect(readonly=True) as conn:
+        # Recent & search expose per-user thread_number (1, 2, 3), never global ids (3, 4, 5).
+        recent = await lookup_scratchpad_history(conn, user_id=2, conversation_id=bob_sp, current_thread_id=4, limit=5)
+        assert [t["thread_id"] for t in recent["threads"]] == [3, 1]
+
+        found = await lookup_scratchpad_history(
+            conn, user_id=2, conversation_id=bob_sp, current_thread_id=4, query="phoenix_token"
+        )
+        assert [t["thread_id"] for t in found["threads"]] == [1]
+
+        # Passing thread_id=1 resolves Bob's #1 (global id 3) and loads its MESSAGES.
+        t1 = await lookup_scratchpad_history(conn, user_id=2, conversation_id=bob_sp, current_thread_id=4, thread_id=1)
+        assert t1["ok"] is True
+        assert t1["thread_id"] == 1
+        assert any("phoenix_token" in m["text"] for m in t1["messages"])
+
+        # Passing thread_id=3 resolves Bob's #3 (global id 5), NOT Bob's #1 (whose global id is 3)!
+        t3 = await lookup_scratchpad_history(conn, user_id=2, conversation_id=bob_sp, current_thread_id=4, thread_id=3)
+        assert t3["ok"] is True
+        assert t3["thread_id"] == 3
+        assert any("thread three" in m["text"] for m in t3["messages"])
+        assert not any("phoenix_token" in m["text"] for m in t3["messages"])
+
+        # Passing current thread's user-visible number (2 -> global id 4) detects already_in_context.
+        t2 = await lookup_scratchpad_history(conn, user_id=2, conversation_id=bob_sp, current_thread_id=4, thread_id=2)
+        assert t2["ok"] is True
+        assert t2["already_in_context"] is True
+        assert t2["thread_id"] == 2
+
+        # Global id 5 does not match when thread_number is 1..3.
+        t5 = await lookup_scratchpad_history(conn, user_id=2, conversation_id=bob_sp, current_thread_id=4, thread_id=5)
+        assert t5 == {"ok": False, "mode": "thread", "error": "thread_not_found"}

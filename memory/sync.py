@@ -7,6 +7,7 @@ from typing import Any, Literal
 
 import aiosqlite
 
+from chat.services.annotations import format_message_with_annotations, has_annotations_column
 from chat.services.privacy import ensure_conversation_privacy_schema
 from chat.services.scratchpad import scratchpad_column_exists
 import database
@@ -253,6 +254,10 @@ async def _sync_one_mem0_message(
     user_id = int(row["user_id"])
     role = _role_for_message_type(str(row["type"]))
     text = _message_text_for_memory_sync(row["message"]).strip()
+    if role == "user":
+        raw_annotations = row["annotations_json"] if "annotations_json" in row.keys() else None
+        if raw_annotations:
+            text = format_message_with_annotations(text, raw_annotations).strip()
     summary.processed_messages += 1
 
     from integrations.telephony.purge_state import (
@@ -525,6 +530,11 @@ async def _fetch_unlinked_message_batch(
             if await scratchpad_column_exists(conn)
             else ""
         )
+        annotations_select = (
+            "m.annotations_json"
+            if await has_annotations_column(conn)
+            else "NULL AS annotations_json"
+        )
         cursor = await conn.execute(
             f"""
             SELECT
@@ -534,7 +544,8 @@ async def _fetch_unlinked_message_batch(
                 m.message,
                 m.type,
                 m.date,
-                c.role_id AS prompt_id
+                c.role_id AS prompt_id,
+                {annotations_select}
             FROM MESSAGES m
             JOIN CONVERSATIONS c ON c.id = m.conversation_id
             LEFT JOIN MEMORY_PROVIDER_MESSAGE_LINKS l

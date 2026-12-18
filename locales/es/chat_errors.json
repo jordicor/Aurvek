@@ -145,5 +145,9 @@
   "model_prompt_not_found": "No se ha encontrado el modelo de IA o el prompt",
   "model_required": "Se necesita el identificador del modelo de IA",
   "prompt_model_forced": "El prompt «{name}» requiere un modelo de IA concreto y no permite cambiarlo",
-  "prompt_models_restricted": "El prompt «{name}» solo permite determinados modelos de IA"
+  "prompt_models_restricted": "El prompt «{name}» solo permite determinados modelos de IA",
+  "annotations_invalid": "Formato de anotaciones no válido. Revisa tus anotaciones e inténtalo de nuevo.",
+  "annotations_too_many": "Demasiadas anotaciones en un solo mensaje.",
+  "annotations_too_large": "Las anotaciones superan el tamaño máximo permitido.",
+  "prompt_not_found": "Prompt no encontrado"
 }

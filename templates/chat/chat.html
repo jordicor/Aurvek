@@ -83,6 +83,7 @@
     {% if presentation|default('native') == 'embedded' %}
     <link rel="stylesheet" href="{{ get_static_url('/static/css/chat/embed.css') }}">
     {% endif %}
+    <link rel="stylesheet" href="{{ get_static_url('/static/css/chat/annotations.css') }}">
 
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.7.0/styles/atom-one-dark.min.css">
     <script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
@@ -403,6 +404,7 @@
                       </ul>
                     </li>
                     {% if presentation|default('native') != 'embedded' %}
+                    {% if not admin_view %}
                     <li class="dropend">
                       <a class="dropdown-item dropdown-toggle alter-ego-toggle" href="#" aria-expanded="false">
                         <i class="fas fa-masks-theater"></i> {{ t('navigation.menu.alter_egos') }}
@@ -411,6 +413,7 @@
                         <li><span class="dropdown-item-text">{{ t('navigation.alter_ego.loading') }}</span></li>
                       </ul>
                     </li>
+                    {% endif %}
                     <li class="dropend">
                       <a class="dropdown-item dropdown-toggle" href="#">
                         <i class="fas fa-language"></i> {{ t('navigation.menu.language') }}
@@ -522,6 +525,25 @@
                             </div>
                         </div>
                     </div>
+                    {% if presentation|default('native') != 'embedded' %}
+                    <div class="scratchpad-prompt-selector" id="scratchpad-prompt-selector" hidden>
+                        <button type="button" class="scratchpad-prompt-trigger" id="scratchpad-prompt-trigger" aria-haspopup="listbox" aria-expanded="false" title="{{ t('chat_ui.scratchpad.select_prompt') }}">
+                            <i class="fas fa-wand-magic-sparkles" aria-hidden="true"></i>
+                            <span class="scratchpad-prompt-current" id="scratchpad-prompt-current">{{ t('chat_ui.scratchpad.no_prompt') }}</span>
+                            <i class="fas fa-chevron-down scratchpad-prompt-caret" aria-hidden="true"></i>
+                        </button>
+                        <div class="scratchpad-prompt-menu" id="scratchpad-prompt-menu" role="listbox" aria-label="{{ t('chat_ui.scratchpad.select_prompt') }}" hidden>
+                            <div class="scratchpad-prompt-menu-header">
+                                <i class="fas fa-wand-magic-sparkles" aria-hidden="true"></i>
+                                <span>{{ t('chat_ui.scratchpad.select_prompt') }}</span>
+                            </div>
+                            <div class="scratchpad-prompt-search-wrap">
+                                <input type="text" class="scratchpad-prompt-search" id="scratchpad-prompt-search" placeholder="{{ t('chat_ui.scratchpad.filter_prompts') }}" aria-label="{{ t('chat_ui.scratchpad.filter_prompts') }}" autocomplete="off">
+                            </div>
+                            <div class="scratchpad-prompt-menu-content" id="scratchpad-prompt-menu-content"></div>
+                        </div>
+                    </div>
+                    {% endif %}
                 </div>
             </div>
             {% if presentation|default('native') != 'embedded' %}
@@ -684,7 +706,9 @@
         </div>
         {% endif %}
 
+        <div id="wellbeingPauseStatus" class="small text-center py-2" role="status" hidden></div>
         <div class="message-input" id="message-input-container" {% if not can_send_messages %}data-disabled="true"{% endif %}>
+            <div id="annotation-composer-tray" class="annotation-composer-tray" hidden></div>
             <form id="form-message" class="input-group" enctype="multipart/form-data">
                 <div class="input-container">
                     <!-- Plus Menu Dropdown -->
@@ -799,6 +823,10 @@
         {% endif %}
     </div>
 
+    </div><!-- End chat-layout-wrapper -->
+    </div><!-- End page-content -->
+
+    <!-- Overlays & modals placed outside #page-content to avoid stacking context z-index issues (nekoglass theme) -->
     <div id="fullsizeContainer" class="fullsize-container">
         <img id="fullsizeImage" class="fullsize-image" src="" data-i18n-alt="chat_ui.viewer.fullsize_image" alt="{{ t('chat_ui.viewer.fullsize_image') }}">
         <div class="fullsize-controls">
@@ -806,11 +834,6 @@
             <button id="deleteButton" class="btn btn-danger" data-i18n-text="chat_ui.action.delete">{{ t('chat_ui.action.delete') }}</button>
         </div>
     </div>
-
-    </div><!-- End chat-layout-wrapper -->
-    </div><!-- End page-content -->
-
-    <!-- Modals: placed outside #page-content to avoid stacking context z-index issues (nekoglass theme) -->
 
     <div class="modal" id="promptInfoModal" tabindex="-1" aria-labelledby="prompt-info-modal-title" aria-hidden="true">
         <div class="modal-dialog modal-dialog-centered modal-dialog-scrollable">
@@ -1026,6 +1049,7 @@
     <script src="{{ get_static_url('/static/js/chat/voice-note-retranscription.js') }}"></script>
     {% endif %}
     <script src="{{ get_static_url('/static/js/chat/main.js') }}"></script>
+    <script src="{{ get_static_url('/static/js/chat/annotations.js') }}"></script>
     <script src="{{ get_static_url('/static/js/chat/chat.js') }}"></script>
     {% if presentation|default('native') != 'embedded' %}
     <script src="{{ get_static_url('/static/js/chat/scratchpad.js') }}"></script>
@@ -1055,6 +1079,7 @@
         };
 
         var admin_view = {{ admin_view|tojson }};
+        var readonly_mode = {{ readonly_mode|default(false)|tojson }};
         var startDate = {{ start_date_iso | tojson }};
         var currentConversationId = {{ conversation_id|tojson }};
         var have_vision = {{ have_vision | tojson }};

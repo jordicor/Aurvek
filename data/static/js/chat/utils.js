@@ -324,7 +324,10 @@ function serveMp3(conversationId) {
 
 function toggleSendButton(streaming = false) {
     const sendButton = document.getElementById('send-button');
+    const finished = !streaming && sendButton.dataset.streaming === 'true';
     sendButton.dataset.streaming = String(streaming);
+    if (finished) window.WellbeingReminders?.refresh();
+    if (!streaming) queueMicrotask(() => window.refreshBackgroundMessages?.());
     if (streaming) {
         sendButton.innerText = window.AurvekI18n.t('chat.stop');
         sendButton.onclick = stopReceivingStream;
@@ -334,15 +337,26 @@ function toggleSendButton(streaming = false) {
     }
     window.AurvekEmbed?.syncSendControl(streaming);
     window.updateIncognitoChatControls?.();
+    if (streaming) {
+        window.AurvekAnnotations?.dismissPopovers?.();
+    } else {
+        window.AurvekAnnotations?.syncComposerVisibility?.();
+    }
 }
 
 function handleSendButtonClick(event) {
     event.preventDefault();
+    if (window._aurvekSendValidationInFlight) return;
     const messageText = document.getElementById('message-text').value;
+    const convIdAtSubmit = typeof currentConversationId !== 'undefined' ? currentConversationId : null;
+    window._aurvekSendValidationInFlight = true;
 
     // Check session before sending message (force check for critical action)
     SessionManager.validateSession(true).then((isValid) => {
         if (isValid) {
+            if (typeof currentConversationId !== 'undefined' && currentConversationId !== convIdAtSubmit) {
+                return;
+            }
             // Session is valid, send message and clear form
             const didSend = sendMessage(messageText);
             if (didSend) {
@@ -353,6 +367,8 @@ function handleSendButtonClick(event) {
             // Session invalid, modal already shown by validateSession
             // Don't clear the form so user can copy their message
         }
+    }).finally(() => {
+        window._aurvekSendValidationInFlight = false;
     });
 }
 
@@ -449,6 +465,7 @@ function showInsufficientBalancePopup() {
 				console.error("One or more required elements not found");
 				return;
 			}
+			window.AurvekAnnotations?.dismissPopovers?.();
 
 			// Modify URL to get fullsize version
 			const fullsizeUrl = window.AurvekEmbed ? window.AurvekEmbed.resourceUrl(url)

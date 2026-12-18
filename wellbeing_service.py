@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Iterable, Optional
+from typing import Any, Iterable, Optional
 
 import aiosqlite
 
@@ -15,23 +15,19 @@ from log_config import logger
 
 UTC_FORMAT = "%Y-%m-%d %H:%M:%S.%f"
 DEFAULT_PAUSE_MINUTES = 5
-SEVERITY_ORDER = {"normal": 0, "soft": 1, "intense": 2, "strong": 3}
-PASSIVE_ACTIVITY_TYPES = {"chat_presence", "presence", "heartbeat", "status"}
-CLIENT_INACTIVE_ACTIVITY_TYPES = {"client_afk", "client_idle", "focus_lost", "visibility_hidden"}
+# The chat samples interaction and ongoing calls at most once per minute.
+ACTIVITY_SAMPLE_SECONDS = 60
+LEVELS = ("normal", "soft", "intense", "prolonged", "strong")
+CLIENT_ACTIVITY_TYPES = {"user_interaction", "voice_call_active"}
 
 
 DEFAULT_CONFIG: dict[str, tuple[str, str]] = {
     "wellbeing_enabled": ("1", "Enable break reminder nudges."),
     "wellbeing_idle_gap_minutes": ("25", "Idle minutes before a continuous session is closed."),
-    "wellbeing_soft_minutes": ("90", "Soft reminder active-session minutes."),
-    "wellbeing_soft_user_messages": ("75", "Soft reminder user message count."),
-    "wellbeing_soft_user_words": ("2500", "Soft reminder approximate user word count."),
-    "wellbeing_intense_minutes": ("180", "Intense reminder active-session minutes."),
-    "wellbeing_intense_user_messages": ("150", "Intense reminder user message count."),
-    "wellbeing_intense_user_words": ("6000", "Intense reminder approximate user word count."),
-    "wellbeing_strong_minutes": ("360", "Strong reminder active-session minutes."),
-    "wellbeing_strong_user_messages": ("300", "Strong reminder user message count."),
-    "wellbeing_cooldown_minutes": ("45", "Minimum minutes between reminders in the same session."),
+    "wellbeing_soft_minutes": ("120", "Gentle reminder after active minutes."),
+    "wellbeing_intense_minutes": ("240", "Intense session reminder after active minutes."),
+    "wellbeing_prolonged_minutes": ("360", "Prolonged session reminder after active minutes."),
+    "wellbeing_strong_minutes": ("600", "Strong reminder after active minutes."),
     "wellbeing_snooze_minutes": ("10", "Default reminder snooze minutes."),
     "wellbeing_allow_snooze": ("1", "Allow users to snooze break reminders."),
     "wellbeing_mode": ("informational", "Reminder mode: informational or strict."),
@@ -42,6 +38,10 @@ DEFAULT_CONFIG: dict[str, tuple[str, str]] = {
     "wellbeing_notice_text_intense": (
         "This session is getting intense. It may be a good moment to rest before continuing.",
         "Intense reminder copy.",
+    ),
+    "wellbeing_notice_text_prolonged": (
+        "You have been active for several hours. Consider taking a longer break.",
+        "Prolonged session reminder copy.",
     ),
     "wellbeing_notice_text_strong": (
         "You have had a lot of continuous activity. We recommend stopping for a few minutes before continuing.",
@@ -55,34 +55,19 @@ STRICT_MIN_PAUSE_MINUTES = 5
 CONFIG_TYPES: dict[str, str] = {
     "wellbeing_enabled": "bool",
     "wellbeing_idle_gap_minutes": "int",
-    "wellbeing_soft_minutes": "int",
-    "wellbeing_soft_user_messages": "int",
-    "wellbeing_soft_user_words": "int",
-    "wellbeing_intense_minutes": "int",
-    "wellbeing_intense_user_messages": "int",
-    "wellbeing_intense_user_words": "int",
-    "wellbeing_strong_minutes": "int",
-    "wellbeing_strong_user_messages": "int",
-    "wellbeing_cooldown_minutes": "int",
+    **{f"wellbeing_{level}_minutes": "int" for level in LEVELS[1:]},
     "wellbeing_snooze_minutes": "int",
     "wellbeing_allow_snooze": "bool",
     "wellbeing_mode": "choice",
-    "wellbeing_notice_text_soft": "text",
-    "wellbeing_notice_text_intense": "text",
-    "wellbeing_notice_text_strong": "text",
+    **{f"wellbeing_notice_text_{level}": "text" for level in LEVELS[1:]},
 }
 
 CONFIG_INT_BOUNDS: dict[str, tuple[int, int]] = {
     "wellbeing_idle_gap_minutes": (5, 240),
     "wellbeing_soft_minutes": (5, 1440),
-    "wellbeing_soft_user_messages": (1, 5000),
-    "wellbeing_soft_user_words": (1, 250000),
     "wellbeing_intense_minutes": (10, 2880),
-    "wellbeing_intense_user_messages": (1, 10000),
-    "wellbeing_intense_user_words": (1, 500000),
+    "wellbeing_prolonged_minutes": (11, 4320),
     "wellbeing_strong_minutes": (15, 4320),
-    "wellbeing_strong_user_messages": (1, 20000),
-    "wellbeing_cooldown_minutes": (1, 1440),
     "wellbeing_snooze_minutes": (1, 240),
 }
 
@@ -179,6 +164,8 @@ def _extract_text_parts(value: Any) -> Iterable[str]:
             yield from _extract_text_parts(parsed)
         elif isinstance(parsed, str):
             yield parsed
+        else:
+            yield stripped
         return
     if isinstance(value, list):
         for item in value:
@@ -190,16 +177,12 @@ def _extract_text_parts(value: Any) -> Iterable[str]:
                 yield from _extract_text_parts(response)
             return
 
+        if value.get("type") == "text_file":
+            return
         for key in ("text", "content", "message", "transcript", "answer"):
             if key in value and isinstance(value[key], str):
                 yield value[key]
-
-        text_file = value.get("text_file")
-        if isinstance(text_file, dict):
-            for key in ("text", "content", "extracted_text"):
-                if isinstance(text_file.get(key), str):
-                    yield text_file[key]
-                    break
+                break
         return
 
 
@@ -262,6 +245,8 @@ async def _ensure_wellbeing_schema(conn: aiosqlite.Connection) -> None:
             user_id INTEGER NOT NULL,
             started_at TEXT NOT NULL,
             last_activity_at TEXT NOT NULL,
+            active_seconds REAL NOT NULL DEFAULT 0,
+            rest_seconds REAL NOT NULL DEFAULT 0,
             ended_at TEXT,
             status TEXT NOT NULL DEFAULT 'active',
             user_messages_count INTEGER NOT NULL DEFAULT 0,
@@ -272,6 +257,7 @@ async def _ensure_wellbeing_schema(conn: aiosqlite.Connection) -> None:
             voice_call_seconds INTEGER NOT NULL DEFAULT 0,
             reminders_shown INTEGER NOT NULL DEFAULT 0,
             last_reminder_at TEXT,
+            last_reminder_severity TEXT NOT NULL DEFAULT 'normal',
             snoozed_until TEXT,
             pause_until TEXT,
             pause_reason TEXT,
@@ -282,6 +268,9 @@ async def _ensure_wellbeing_schema(conn: aiosqlite.Connection) -> None:
         """
     )
     await _ensure_column(conn, "USER_ACTIVITY_SESSIONS", "pause_reason", "TEXT")
+    await _ensure_column(conn, "USER_ACTIVITY_SESSIONS", "active_seconds", "REAL NOT NULL DEFAULT 0")
+    await _ensure_column(conn, "USER_ACTIVITY_SESSIONS", "rest_seconds", "REAL NOT NULL DEFAULT 0")
+    await _ensure_column(conn, "USER_ACTIVITY_SESSIONS", "last_reminder_severity", "TEXT NOT NULL DEFAULT 'normal'")
     await conn.execute(
         """
         CREATE TABLE IF NOT EXISTS USER_ACTIVITY_SESSION_CONVERSATIONS (
@@ -336,7 +325,31 @@ async def _ensure_wellbeing_schema(conn: aiosqlite.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_wellbeing_events_type_created ON USER_WELLBEING_EVENTS(event_type, created_at)"
     )
 
-    for key, (value, description) in DEFAULT_CONFIG.items():
+    # Upgrade legacy schedules only once. Preserve custom operator thresholds.
+    cursor = await conn.execute("SELECT key, value FROM SYSTEM_CONFIG WHERE key GLOB 'wellbeing_*_minutes'")
+    stored = dict(await cursor.fetchall())
+    defaults = DEFAULT_CONFIG.copy()
+    if "wellbeing_prolonged_minutes" not in stored:
+        old_keys = ("wellbeing_soft_minutes", "wellbeing_intense_minutes", "wellbeing_strong_minutes")
+        previous = tuple(stored.get(key) for key in old_keys)
+        if previous in {("90", "180", "360"), ("180", "360", "720")}:
+            await conn.executemany(
+                "UPDATE SYSTEM_CONFIG SET value = ?, updated_at = CURRENT_TIMESTAMP WHERE key = ?",
+                [(defaults[key][0], key) for key in old_keys],
+            )
+        elif all(previous):
+            intense, strong = int(previous[1]), int(previous[2])
+            if strong == intense + 1:
+                # Make room for one intermediate minute without advancing the strict limit.
+                strong += 1
+                await conn.execute(
+                    "UPDATE SYSTEM_CONFIG SET value = ?, updated_at = CURRENT_TIMESTAMP WHERE key = ?",
+                    (str(strong), old_keys[2]),
+                )
+            midpoint = (intense + strong) // 2
+            defaults["wellbeing_prolonged_minutes"] = (str(midpoint), defaults["wellbeing_prolonged_minutes"][1])
+
+    for key, (value, description) in defaults.items():
         await conn.execute(
             """
             INSERT OR IGNORE INTO SYSTEM_CONFIG (key, value, description, updated_at)
@@ -412,6 +425,12 @@ async def update_wellbeing_config(payload: dict[str, Any]) -> dict[str, Any]:
         return await get_wellbeing_config()
 
     async with get_db_connection() as conn:
+        await conn.execute("BEGIN IMMEDIATE")
+        values = await _config_values(conn)
+        values.update(updates)
+        limits = [int(values[f"wellbeing_{level}_minutes"]) for level in LEVELS[1:]]
+        if any(a >= b for a, b in zip(limits, limits[1:])):
+            raise ValueError("Reminder thresholds must increase with severity")
         for key, value in updates.items():
             description = DEFAULT_CONFIG[key][1]
             await conn.execute(
@@ -475,9 +494,13 @@ async def update_user_preferences(user_id: int, payload: dict[str, Any]) -> dict
     if preferred_soft_minutes in ("", None):
         preferred_soft_minutes = None
     else:
-        preferred_soft_minutes = max(5, min(1440, _int_or_default(preferred_soft_minutes, 90)))
+        preferred_soft_minutes = _int_or_default(preferred_soft_minutes, 0)
 
     async with get_db_connection() as conn:
+        if preferred_soft_minutes is not None:
+            config = await _config_values(conn)
+            if not 5 <= preferred_soft_minutes <= min(1440, config["wellbeing_intense_minutes"] - 1):
+                raise ValueError("The first reminder must precede the intense reminder")
         await conn.execute(
             """
             INSERT INTO USER_WELLBEING_PREFERENCES
@@ -595,15 +618,18 @@ async def _close_session(
     *,
     ended_at: datetime,
     reason: str,
-) -> None:
-    await conn.execute(
+) -> bool:
+    # A status read can overlap another tab's activity or another stale read.
+    cursor = await conn.execute(
         """
         UPDATE USER_ACTIVITY_SESSIONS
         SET status = 'closed', ended_at = ?, updated_at = ?
-        WHERE id = ?
+        WHERE id = ? AND status = 'active' AND last_activity_at = ?
         """,
-        (_dt_to_str(ended_at), _dt_to_str(_now()), session["id"]),
+        (_dt_to_str(ended_at), _dt_to_str(_now()), session["id"], session["last_activity_at"]),
     )
+    if not cursor.rowcount:
+        return False
     await _insert_event(
         conn,
         user_id=int(session["user_id"]),
@@ -613,23 +639,6 @@ async def _close_session(
         metadata={"reason": reason},
         created_at=ended_at,
     )
-
-
-async def _close_active_session_for_client_inactive(
-    conn: aiosqlite.Connection,
-    user_id: int,
-    *,
-    now: datetime,
-    reason: str,
-) -> bool:
-    session = await _load_active_session(conn, user_id)
-    if not session:
-        return False
-
-    ended_at = now
-    if reason in {"client_afk", "client_idle"}:
-        ended_at = _parse_dt(session.get("last_activity_at")) or now
-    await _close_session(conn, session, ended_at=ended_at, reason=reason)
     return True
 
 
@@ -638,8 +647,8 @@ async def _create_session(conn: aiosqlite.Connection, user_id: int, now: datetim
     cursor = await conn.execute(
         """
         INSERT INTO USER_ACTIVITY_SESSIONS
-            (user_id, started_at, last_activity_at, status, current_severity, created_at, updated_at)
-        VALUES (?, ?, ?, 'active', 'normal', ?, ?)
+            (user_id, started_at, last_activity_at, active_seconds, status, current_severity, created_at, updated_at)
+        VALUES (?, ?, ?, 0, 'active', 'normal', ?, ?)
         """,
         (int(user_id), timestamp, timestamp, timestamp, timestamp),
     )
@@ -671,7 +680,7 @@ async def _get_or_create_current_session(
 
     last_activity = _parse_dt(session.get("last_activity_at")) or now
     idle_gap = max(1, int(config["wellbeing_idle_gap_minutes"]))
-    if now - last_activity > timedelta(minutes=idle_gap):
+    if now - last_activity >= timedelta(minutes=idle_gap):
         await _close_session(conn, session, ended_at=last_activity, reason="idle_gap")
         return await _create_session(conn, user_id, now)
 
@@ -700,7 +709,7 @@ async def _close_stale_active_sessions(
         SELECT *
         FROM USER_ACTIVITY_SESSIONS
         WHERE status = 'active'
-          AND last_activity_at < ?
+          AND last_activity_at <= ?
           {user_clause}
         """,
         tuple(params),
@@ -711,88 +720,43 @@ async def _close_stale_active_sessions(
         session = _row_to_dict(row)
         last_activity = _parse_dt(session.get("last_activity_at")) or threshold
         if last_activity <= threshold:
-            await _close_session(
+            closed += await _close_session(
                 conn,
                 session,
                 ended_at=last_activity,
                 reason="idle_gap_read",
             )
-            closed += 1
     return closed
 
 
-def _active_minutes(session: dict[str, Any], now: Optional[datetime] = None) -> int:
-    started_at = _parse_dt(session.get("started_at")) or (now or _now())
-    ref = now or _parse_dt(session.get("last_activity_at")) or _now()
-    return max(0, int((ref - started_at).total_seconds() // 60))
+def _active_minutes(session: dict[str, Any]) -> int:
+    return int(session["active_seconds"] // 60)
 
 
-def _severity_for_session(
+def _continuous_minutes(session: dict[str, Any]) -> int:
+    return int(max(0, session["active_seconds"] - session["rest_seconds"]) // 60)
+
+
+def _session_level(
     session: dict[str, Any],
     config: dict[str, Any],
     preferences: dict[str, Any],
-    now: datetime,
-) -> str:
-    active_minutes = _active_minutes(session, now)
-    user_messages = int(session.get("user_messages_count") or 0)
-    user_words = int(session.get("user_word_count") or 0)
-    soft_minutes = preferences.get("preferred_soft_minutes") or int(config["wellbeing_soft_minutes"])
-
-    if (
-        active_minutes >= int(config["wellbeing_strong_minutes"])
-        or user_messages >= int(config["wellbeing_strong_user_messages"])
-    ):
-        return "strong"
-    if (
-        active_minutes >= int(config["wellbeing_intense_minutes"])
-        or user_messages >= int(config["wellbeing_intense_user_messages"])
-        or user_words >= int(config["wellbeing_intense_user_words"])
-    ):
-        return "intense"
-    if (
-        active_minutes >= int(soft_minutes)
-        or user_messages >= int(config["wellbeing_soft_user_messages"])
-        or user_words >= int(config["wellbeing_soft_user_words"])
-    ):
-        return "soft"
-    return "normal"
+) -> tuple[str, dict[str, Any]]:
+    """Only sampled use can advance a reminder, regardless of message or file size."""
+    minutes = _continuous_minutes(session)
+    for level in reversed(LEVELS[1:]):
+        key = f"wellbeing_{level}_minutes"
+        limit = config[key]
+        if level == "soft":
+            limit = preferences.get("preferred_soft_minutes") or limit
+        if minutes >= limit:
+            return level, {"threshold_key": key, "threshold_value": limit, "observed_value": minutes}
+    return "normal", {}
 
 
-def _trigger_for_severity(
-    session: dict[str, Any],
-    config: dict[str, Any],
-    preferences: dict[str, Any],
-    severity: str,
-    now: datetime,
-) -> dict[str, Any]:
-    active_minutes = _active_minutes(session, now)
-    user_messages = int(session.get("user_messages_count") or 0)
-    user_words = int(session.get("user_word_count") or 0)
-
-    if severity == "strong":
-        candidates = [
-            ("wellbeing_strong_minutes", int(config["wellbeing_strong_minutes"]), active_minutes),
-            ("wellbeing_strong_user_messages", int(config["wellbeing_strong_user_messages"]), user_messages),
-        ]
-    elif severity == "intense":
-        candidates = [
-            ("wellbeing_intense_minutes", int(config["wellbeing_intense_minutes"]), active_minutes),
-            ("wellbeing_intense_user_messages", int(config["wellbeing_intense_user_messages"]), user_messages),
-            ("wellbeing_intense_user_words", int(config["wellbeing_intense_user_words"]), user_words),
-        ]
-    elif severity == "soft":
-        soft_minutes = int(preferences.get("preferred_soft_minutes") or config["wellbeing_soft_minutes"])
-        candidates = [
-            ("wellbeing_soft_minutes", soft_minutes, active_minutes),
-            ("wellbeing_soft_user_messages", int(config["wellbeing_soft_user_messages"]), user_messages),
-            ("wellbeing_soft_user_words", int(config["wellbeing_soft_user_words"]), user_words),
-        ]
-    else:
-        return {}
-
-    reached = [item for item in candidates if item[2] >= item[1]]
-    key, threshold, observed = max(reached or candidates, key=lambda item: (item[2] / max(item[1], 1), item[2]))
-    return {"threshold_key": key, "threshold_value": threshold, "observed_value": observed}
+def _requires_pause(session: dict[str, Any], config: dict[str, Any]) -> bool:
+    return (config["wellbeing_enabled"] and config["wellbeing_mode"] == "strict"
+            and _continuous_minutes(session) >= config["wellbeing_strong_minutes"])
 
 
 def _reminder_copy(config: dict[str, Any], severity: str) -> dict[str, str]:
@@ -820,91 +784,70 @@ def _build_status_payload(
     allow_reminder: bool = True,
 ) -> dict[str, Any]:
     reminder = {"should_show": False}
+    # A later admin change may have lowered the second threshold. Keep the
+    # saved preference intact in case the operator raises it again.
+    max_soft = min(1440, config["wellbeing_intense_minutes"] - 1)
+    if (preferences.get("preferred_soft_minutes") or 0) > max_soft:
+        preferences = {**preferences, "preferred_soft_minutes": max_soft}
     pause_source = pause_session or session
     pause_until = _parse_dt(pause_source.get("pause_until")) if pause_source else None
     snoozed_until = _parse_dt(session.get("snoozed_until")) if session else None
     active_pause = bool(pause_until and pause_until > now)
-    strict_pause_completed = bool(
-        session
-        and pause_until
-        and pause_until <= now
-        and session.get("pause_reason") == "strict_strong"
-    )
-
     if session:
-        severity = session.get("current_severity") or "normal"
-        strict_pause_required = (
-            bool(config["wellbeing_enabled"])
-            and config["wellbeing_mode"] == "strict"
-            and severity == "strong"
-            and not strict_pause_completed
-            and not active_pause
-        )
-        if not allow_reminder and not active_pause:
+        severity, trigger = _session_level(session, config, preferences)
+        required = _requires_pause(session, config)
+        last_level = session["last_reminder_severity"]
+        # An explicit request to be reminded again survives a short rest, even
+        # if the continuity counter dropped below that level in the meantime.
+        reminder_level = severity
+        if snoozed_until and LEVELS.index(last_level) > LEVELS.index(severity):
+            reminder_level = last_level
+            key = f"wellbeing_{last_level}_minutes"
+            limit = preferences.get("preferred_soft_minutes") if last_level == "soft" else None
+            trigger = {"threshold_key": key, "threshold_value": limit or config[key],
+                       "observed_value": _continuous_minutes(session)}
+        if active_pause:
+            reminder["reason"] = "pause_active"
+        elif not allow_reminder:
             reminder["reason"] = "client_inactive"
-        elif strict_pause_required:
-            trigger = _trigger_for_severity(session, config, preferences, severity, now)
-            reminder = {
-                "should_show": True,
-                "severity": severity,
-                **_reminder_copy(config, "strong"),
-                "allow_snooze": False,
-                "snooze_minutes": int(config["wellbeing_snooze_minutes"]),
-                "mode": config["wellbeing_mode"],
-                "requires_pause": True,
-                **trigger,
-            }
-        elif (
-            bool(config["wellbeing_enabled"])
-            and config["wellbeing_mode"] == "strict"
-            and severity == "strong"
-            and pause_until
-            and pause_until <= now
-            and (session.get("pause_reason") or "") == "strict_strong"
-        ):
-            reminder["reason"] = "pause_completed"
         elif not config["wellbeing_enabled"]:
             reminder["reason"] = "disabled_by_admin"
-        elif not preferences.get("reminders_enabled", True):
+        elif not required and not preferences.get("reminders_enabled", True):
             reminder["reason"] = "disabled_by_user"
-        elif severity == "normal":
+        elif reminder_level == "normal":
             reminder["reason"] = "normal"
-        elif severity in {"intense", "strong"} and not preferences.get("intense_reminders_enabled", True):
+        elif not required and reminder_level != "soft" and not preferences.get("intense_reminders_enabled", True):
             reminder["reason"] = "intense_disabled_by_user"
-        elif active_pause:
-            reminder["reason"] = "pause_active"
-        elif snoozed_until and snoozed_until > now:
+        elif not required and snoozed_until and snoozed_until > now:
             reminder["reason"] = "snoozed"
             reminder["snoozed_until"] = snoozed_until.isoformat()
+        elif not required and not snoozed_until and LEVELS.index(severity) <= LEVELS.index(last_level):
+            reminder["reason"] = "already_shown"
         else:
-            last_reminder = _parse_dt(session.get("last_reminder_at"))
-            cooldown_minutes = int(config["wellbeing_cooldown_minutes"])
-            if last_reminder and now - last_reminder < timedelta(minutes=cooldown_minutes):
-                reminder["reason"] = "cooldown"
-                reminder["next_allowed_at"] = (last_reminder + timedelta(minutes=cooldown_minutes)).isoformat()
-            else:
-                trigger = _trigger_for_severity(session, config, preferences, severity, now)
-                reminder = {
-                    "should_show": True,
-                    "severity": severity,
-                    **_reminder_copy(config, severity),
-                    "allow_snooze": bool(config["wellbeing_allow_snooze"]),
-                    "snooze_minutes": int(config["wellbeing_snooze_minutes"]),
-                    "mode": config["wellbeing_mode"],
-                    "requires_pause": config["wellbeing_mode"] == "strict" and severity == "strong",
-                    **trigger,
-                }
+            reminder = {
+                "should_show": True,
+                "severity": reminder_level,
+                **_reminder_copy(config, reminder_level),
+                "allow_snooze": not required and bool(config["wellbeing_allow_snooze"]),
+                "snooze_minutes": int(config["wellbeing_snooze_minutes"]),
+                "mode": config["wellbeing_mode"],
+                "requires_pause": required,
+                **trigger,
+            }
 
     payload = {
+        "server_time": now.isoformat(timespec="microseconds"),
         "enabled": bool(config["wellbeing_enabled"]),
         "preferences": preferences,
         "session": None,
         "reminder": reminder,
         "active_pause": active_pause,
-        "pause_until": pause_until.isoformat() if pause_until and (active_pause or session) else None,
+        "pause_until": pause_until.isoformat() if active_pause else None,
+        "pause_session_id": pause_source["id"] if active_pause else None,
         "snoozed_until": snoozed_until.isoformat() if snoozed_until else None,
         "mode": config["wellbeing_mode"],
         "idle_gap_minutes": int(config["wellbeing_idle_gap_minutes"]),
+        "max_preferred_soft_minutes": max_soft,
     }
 
     if session:
@@ -912,7 +855,8 @@ def _build_status_payload(
             "id": session["id"],
             "started_at": session.get("started_at"),
             "last_activity_at": session.get("last_activity_at"),
-            "active_minutes": _active_minutes(session, now),
+            "active_minutes": _active_minutes(session),
+            "continuous_minutes": _continuous_minutes(session),
             "user_messages_count": int(session.get("user_messages_count") or 0),
             "assistant_messages_count": int(session.get("assistant_messages_count") or 0),
             "user_word_count": int(session.get("user_word_count") or 0),
@@ -921,7 +865,7 @@ def _build_status_payload(
             "voice_call_seconds": int(session.get("voice_call_seconds") or 0),
             "reminders_shown": int(session.get("reminders_shown") or 0),
             "last_reminder_at": session.get("last_reminder_at"),
-            "current_severity": session.get("current_severity") or "normal",
+            "current_severity": severity,
         }
     return payload
 
@@ -963,7 +907,6 @@ async def record_activity(
     voice_seconds: int = 0,
     metadata: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
-    now = _now()
     activity_type = str(activity_type or "chat_presence").strip().lower()
     user_id = int(user_id)
     if conversation_id is not None:
@@ -976,54 +919,15 @@ async def record_activity(
     if assistant_text is not None and assistant_messages_delta == 0:
         assistant_messages_delta = 1
     voice_seconds = max(0, _int_or_default(voice_seconds, 0))
-    has_activity_delta = any(
-        (
-            user_text is not None,
-            assistant_text is not None,
-            int(user_messages_delta) != 0,
-            int(assistant_messages_delta) != 0,
-            int(voice_seconds) != 0,
-        )
-    )
+    if not user_messages_delta and not voice_seconds and activity_type not in CLIENT_ACTIVITY_TYPES:
+        # A background response, hidden tab or idle timer is not an interaction.
+        return await get_status(user_id, allow_reminder=False)
 
     async with get_db_connection() as conn:
-        conn.row_factory = aiosqlite.Row
+        await conn.execute("BEGIN IMMEDIATE")
+        now = _now()
         config = await _config_values(conn)
         preferences = await _get_preferences(conn, user_id)
-
-        if activity_type in CLIENT_INACTIVE_ACTIVITY_TYPES:
-            await _close_active_session_for_client_inactive(
-                conn,
-                user_id,
-                now=now,
-                reason=activity_type,
-            )
-            session = await _load_active_session(conn, user_id)
-            pause_session = await _load_latest_pause_session(conn, user_id)
-            await conn.commit()
-            return _build_status_payload(
-                session,
-                config,
-                preferences,
-                now,
-                pause_session=pause_session,
-                allow_reminder=False,
-            )
-
-        if activity_type in PASSIVE_ACTIVITY_TYPES and not has_activity_delta:
-            await _close_stale_active_sessions(conn, config, user_id=user_id, now=now)
-            session = await _load_active_session(conn, user_id)
-            pause_session = await _load_latest_pause_session(conn, user_id)
-            await conn.commit()
-            return _build_status_payload(
-                session,
-                config,
-                preferences,
-                now,
-                pause_session=pause_session,
-                allow_reminder=False,
-            )
-
         active_pause_session = await _load_active_pause_session(conn, user_id, now)
         if active_pause_session:
             session = await _load_active_session(conn, user_id)
@@ -1039,9 +943,22 @@ async def record_activity(
 
         session = await _get_or_create_current_session(conn, user_id, config, now)
 
+        last = _parse_dt(session["last_activity_at"]) or now
+        pause_end = _parse_dt(session["pause_until"])
+        # One interval per account, even for simultaneous tabs and chat turns.
+        # Idle gaps and time spent on a voluntary break must not accrue as use.
+        elapsed = (now - last).total_seconds()
+        active_seconds = session["active_seconds"]
+        rest_seconds = session["rest_seconds"]
+        if elapsed >= DEFAULT_PAUSE_MINUTES * 60 and not _requires_pause(session, config):
+            # Credit a real break once, on return. Do not erase the usage statistics.
+            rest_seconds = min(active_seconds, rest_seconds + elapsed)
+        elif 0 < elapsed < 2 * ACTIVITY_SAMPLE_SECONDS and (not pause_end or pause_end <= last):
+            active_seconds += min(ACTIVITY_SAMPLE_SECONDS, elapsed)
+        timestamp = _dt_to_str(now)
+        conversation_count = session["conversation_count"]
         if conversation_id is not None:
-            timestamp = _dt_to_str(now)
-            await conn.execute(
+            cursor = await conn.execute(
                 """
                 INSERT OR IGNORE INTO USER_ACTIVITY_SESSION_CONVERSATIONS
                     (session_id, user_id, conversation_id, first_seen_at, last_seen_at)
@@ -1049,29 +966,23 @@ async def record_activity(
                 """,
                 (session["id"], user_id, conversation_id, timestamp, timestamp),
             )
-            await conn.execute(
-                """
-                UPDATE USER_ACTIVITY_SESSION_CONVERSATIONS
-                SET last_seen_at = ?
-                WHERE session_id = ? AND conversation_id = ?
-                """,
-                (timestamp, session["id"], conversation_id),
-            )
-
-        cursor = await conn.execute(
-            """
-            SELECT COUNT(*)
-            FROM USER_ACTIVITY_SESSION_CONVERSATIONS
-            WHERE session_id = ?
-            """,
-            (session["id"],),
-        )
-        conversation_count = (await cursor.fetchone())[0]
+            if cursor.rowcount:
+                conversation_count += 1
+            else:
+                await conn.execute(
+                    """
+                    UPDATE USER_ACTIVITY_SESSION_CONVERSATIONS SET last_seen_at = ?
+                    WHERE session_id = ? AND conversation_id = ?
+                    """,
+                    (timestamp, session["id"], conversation_id),
+                )
 
         await conn.execute(
             """
             UPDATE USER_ACTIVITY_SESSIONS
             SET last_activity_at = ?,
+                active_seconds = ?,
+                rest_seconds = ?,
                 user_messages_count = user_messages_count + ?,
                 assistant_messages_count = assistant_messages_count + ?,
                 user_word_count = user_word_count + ?,
@@ -1082,21 +993,24 @@ async def record_activity(
             WHERE id = ?
             """,
             (
-                _dt_to_str(now),
+                timestamp,
+                active_seconds,
+                rest_seconds,
                 int(user_messages_delta),
                 int(assistant_messages_delta),
                 int(user_word_delta),
                 int(assistant_word_delta),
                 int(voice_seconds),
                 int(conversation_count),
-                _dt_to_str(now),
+                timestamp,
                 session["id"],
             ),
         )
 
         cursor = await conn.execute("SELECT * FROM USER_ACTIVITY_SESSIONS WHERE id = ?", (session["id"],))
         updated_session = _row_to_dict(await cursor.fetchone())
-        severity = _severity_for_session(updated_session, config, preferences, now)
+        status = _build_status_payload(updated_session, config, preferences, now)
+        severity = status["session"]["current_severity"]
         if severity != updated_session.get("current_severity"):
             await conn.execute(
                 "UPDATE USER_ACTIVITY_SESSIONS SET current_severity = ?, updated_at = ? WHERE id = ?",
@@ -1112,11 +1026,10 @@ async def record_activity(
                 metadata={"previous": updated_session.get("current_severity"), "activity_type": activity_type},
                 created_at=now,
             )
-            updated_session["current_severity"] = severity
 
         await conn.commit()
 
-    return await get_status(user_id, conversation_id)
+    return status
 
 
 async def record_chat_turn(
@@ -1151,6 +1064,9 @@ def _transcript_seconds(transcript: list[dict[str, Any]]) -> int:
                 break
     if starts and ends:
         return max(0, int(max(ends) - min(starts)))
+    offsets = [t["time_in_call_secs"] for t in transcript if isinstance(t.get("time_in_call_secs"), (int, float))]
+    if offsets:
+        return max(0, int(max(offsets)))
     return max(0, len(transcript) * 8)
 
 
@@ -1214,101 +1130,90 @@ async def record_user_action(
     if action not in valid_actions:
         raise ValueError(f"Unsupported wellbeing action: {action}")
 
-    now = _now()
     user_id = int(user_id)
     if conversation_id is not None:
         conversation_id = int(conversation_id)
+    if action == "session_reset":
+        return await reset_user_session(user_id, conversation_id)
 
     async with get_db_connection() as conn:
-        conn.row_factory = aiosqlite.Row
+        await conn.execute("BEGIN IMMEDIATE")
+        now = _now()
         config = await _config_values(conn)
-        session = None
-        if session_id:
-            cursor = await conn.execute(
-                "SELECT * FROM USER_ACTIVITY_SESSIONS WHERE id = ? AND user_id = ?",
-                (int(session_id), user_id),
-            )
-            session = _row_to_dict(await cursor.fetchone())
-        if not session:
-            session = await _load_active_session(conn, user_id)
-        if not session and action == "pause_completed":
-            session = await _load_latest_pause_session(conn, user_id)
-        if not session:
-            if action == "pause_completed":
-                await conn.commit()
-                return await get_status(user_id, conversation_id)
-            session = await _create_session(conn, user_id, now)
+        await _close_stale_active_sessions(conn, config, user_id=user_id, now=now)
+        preferences = await _get_preferences(conn, user_id)
+        active = await _load_active_session(conn, user_id)
+        pause = await _load_latest_pause_session(conn, user_id)
+        status = _build_status_payload(active, config, preferences, now, pause_session=pause)
+        session = pause if action == "pause_completed" else active
+        # A delayed dialog or timer must never create a session or affect its successor.
+        if (not session or (session_id is not None and int(session_id) != session["id"])
+                or (action != "pause_completed" and status["active_pause"])
+                or (metadata and "reminder_at" in metadata
+                    and metadata["reminder_at"] != session["last_reminder_at"])):
+            await conn.commit()
+            return status
 
-        pause_until = _parse_dt(session.get("pause_until"))
-        strict_pause_required = (
-            bool(config["wellbeing_enabled"])
-            and config["wellbeing_mode"] == "strict"
-            and (session.get("current_severity") or "normal") == "strong"
-            and not (
-                pause_until
-                and pause_until <= now
-                and (session.get("pause_reason") or "") == "strict_strong"
-            )
-        )
-        if strict_pause_required and action == "reminder_snoozed":
-            raise ValueError("Strong strict break reminders cannot be snoozed")
-        if action == "pause_completed" and pause_until and pause_until > now:
-            raise ValueError("Pause cannot be completed before pause_until")
-
-        updates = []
-        params: list[Any] = []
+        required = _requires_pause(session, config)
+        timestamp = _dt_to_str(now)
         if action == "reminder_shown":
-            updates.extend(["reminders_shown = reminders_shown + 1", "last_reminder_at = ?"])
-            params.append(_dt_to_str(now))
-        elif action == "reminder_snoozed":
-            minutes = int(snooze_minutes or config["wellbeing_snooze_minutes"])
-            updates.append("snoozed_until = ?")
-            params.append(_dt_to_str(now + timedelta(minutes=max(1, minutes))))
-        elif action == "pause_started":
-            minutes = int(pause_minutes or DEFAULT_PAUSE_MINUTES)
-            if strict_pause_required:
-                minutes = max(minutes, STRICT_MIN_PAUSE_MINUTES)
-            updates.extend(["pause_until = ?", "pause_reason = ?"])
-            params.extend([
-                _dt_to_str(now + timedelta(minutes=max(1, minutes))),
-                "strict_strong" if strict_pause_required else "voluntary",
-            ])
-        elif action == "pause_completed":
-            updates.append("snoozed_until = NULL")
-
-        if updates:
-            updates.append("updated_at = ?")
-            params.append(_dt_to_str(now))
-            params.append(session["id"])
+            # Claim once across tabs, using the current policy and server counters.
+            reminder = status["reminder"]
+            if not reminder["should_show"]:
+                await conn.commit()
+                return status
+            severity = reminder["severity"]
+            if required and session["last_reminder_severity"] == severity:
+                await conn.commit()
+                return {**status, "shown_reminder": reminder}
+            threshold_key = reminder["threshold_key"]
+            threshold_value = reminder["threshold_value"]
+            observed_value = reminder["observed_value"]
             await conn.execute(
-                f"UPDATE USER_ACTIVITY_SESSIONS SET {', '.join(updates)} WHERE id = ?",
-                tuple(params),
+                """UPDATE USER_ACTIVITY_SESSIONS SET reminders_shown = reminders_shown + 1,
+                   last_reminder_at = ?, last_reminder_severity = ?, snoozed_until = NULL,
+                   updated_at = ? WHERE id = ?""",
+                (timestamp, severity, timestamp, session["id"]),
             )
-            if action in {"pause_started", "pause_completed"}:
-                cursor = await conn.execute(
-                    "SELECT * FROM USER_ACTIVITY_SESSIONS WHERE id = ?",
-                    (session["id"],),
-                )
-                refreshed_session = _row_to_dict(await cursor.fetchone())
-                if (
-                    refreshed_session
-                    and refreshed_session.get("status") == "active"
-                    and (refreshed_session.get("pause_reason") or "") == "strict_strong"
-                ):
-                    await _close_session(
-                        conn,
-                        refreshed_session,
-                        ended_at=now,
-                        reason=action,
-                    )
+        elif action == "reminder_snoozed":
+            if required or not config["wellbeing_allow_snooze"]:
+                raise ValueError("This reminder cannot be snoozed")
+            minutes = max(1, min(240, int(snooze_minutes or config["wellbeing_snooze_minutes"])))
+            await conn.execute(
+                "UPDATE USER_ACTIVITY_SESSIONS SET snoozed_until = ?, updated_at = ? WHERE id = ?",
+                (_dt_to_str(now + timedelta(minutes=minutes)), timestamp, session["id"]),
+            )
+        elif action == "pause_started":
+            minutes = max(1, min(240, int(pause_minutes or DEFAULT_PAUSE_MINUTES)))
+            if required:
+                minutes = max(minutes, STRICT_MIN_PAUSE_MINUTES)
+            await conn.execute(
+                """UPDATE USER_ACTIVITY_SESSIONS SET pause_until = ?, pause_reason = ?,
+                   snoozed_until = NULL, updated_at = ? WHERE id = ?""",
+                (_dt_to_str(now + timedelta(minutes=minutes)), "strict_strong" if required else "voluntary",
+                 timestamp, session["id"]),
+            )
+            if required:
+                await _close_session(conn, session, ended_at=now, reason=action)
+        elif action == "pause_completed":
+            if status["active_pause"]:
+                raise ValueError("Pause cannot be completed before pause_until")
+            completed = await conn.execute(
+                """SELECT 1 FROM USER_WELLBEING_EVENTS WHERE user_id = ? AND session_id = ?
+                   AND event_type = 'pause_completed' AND created_at >= ? LIMIT 1""",
+                (user_id, session["id"], session["pause_until"]),
+            )
+            if await completed.fetchone():
+                await conn.commit()
+                return status
 
         await _insert_event(
             conn,
             user_id=user_id,
-            session_id=int(session["id"]) if session else None,
+            session_id=session["id"],
             conversation_id=conversation_id,
             event_type=action,
-            severity=severity or (session.get("current_severity") if session else None),
+            severity=severity or session["current_severity"],
             threshold_key=threshold_key,
             threshold_value=threshold_value,
             observed_value=observed_value,
@@ -1316,29 +1221,26 @@ async def record_user_action(
             metadata=metadata,
             created_at=now,
         )
+        if action in {"reminder_shown", "reminder_snoozed", "pause_started"}:
+            active = await _load_active_session(conn, user_id)
+            if action == "pause_started":
+                pause = await _load_latest_pause_session(conn, user_id)
+            status = _build_status_payload(active, config, preferences, now, pause_session=pause)
         await conn.commit()
-
-    return await get_status(user_id, conversation_id)
+        if action == "reminder_shown":
+            status["shown_reminder"] = reminder
+        return status
 
 
 async def reset_user_session(user_id: int, conversation_id: Optional[int] = None) -> dict[str, Any]:
-    now = _now()
     user_id = int(user_id)
     async with get_db_connection() as conn:
-        conn.row_factory = aiosqlite.Row
+        await conn.execute("BEGIN IMMEDIATE")
+        now = _now()
         config = await _config_values(conn)
+        await _close_stale_active_sessions(conn, config, user_id=user_id, now=now)
         session = await _load_active_session(conn, user_id)
-        if (
-            session
-            and bool(config["wellbeing_enabled"])
-            and config["wellbeing_mode"] == "strict"
-            and (session.get("current_severity") or "normal") == "strong"
-            and not (
-                _parse_dt(session.get("pause_until"))
-                and _parse_dt(session.get("pause_until")) <= now
-                and (session.get("pause_reason") or "") == "strict_strong"
-            )
-        ):
+        if session and _requires_pause(session, config):
             raise ValueError("Current strict break session cannot be reset before a completed pause")
         if session:
             await _close_session(conn, session, ended_at=now, reason="user_reset")
@@ -1378,17 +1280,7 @@ async def get_active_pause(user_id: int) -> Optional[dict[str, Any]]:
 
     if not session:
         return None
-    session_pause_until = _parse_dt(session.get("pause_until"))
-    if (
-        bool(config["wellbeing_enabled"])
-        and config["wellbeing_mode"] == "strict"
-        and (session.get("current_severity") or "normal") == "strong"
-        and not (
-            session_pause_until
-            and session_pause_until <= now
-            and (session.get("pause_reason") or "") == "strict_strong"
-        )
-    ):
+    if _requires_pause(session, config):
         return {
             "active": True,
             "reason": "strict_pause_required",
@@ -1409,7 +1301,7 @@ async def get_admin_overview() -> dict[str, Any]:
             """
             SELECT
                 SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active_sessions,
-                SUM(CASE WHEN status = 'active' AND current_severity IN ('intense', 'strong') THEN 1 ELSE 0 END) AS intense_sessions,
+                SUM(CASE WHEN status = 'active' AND current_severity IN ('intense', 'prolonged', 'strong') THEN 1 ELSE 0 END) AS intense_sessions,
                 COALESCE(SUM(reminders_shown), 0) AS reminders_shown,
                 COALESCE(SUM(voice_call_seconds), 0) AS voice_call_seconds
             FROM USER_ACTIVITY_SESSIONS
@@ -1463,11 +1355,10 @@ async def get_admin_live_sessions(limit: int = 50, search: Optional[str] = None)
         rows = await cursor.fetchall()
         await conn.commit()
 
-    now = _now()
     result = []
     for row in rows:
         item = _row_to_dict(row)
-        item["active_minutes"] = _active_minutes(item, now)
+        item["active_minutes"] = _active_minutes(item)
         result.append(item)
     return result
 
@@ -1548,14 +1439,14 @@ async def get_user_wellbeing_summary(user_id: int, days: int = 30) -> dict[str, 
                 COALESCE(SUM(voice_call_seconds), 0) AS voice_call_seconds,
                 COALESCE(SUM(reminders_shown), 0) AS reminders_shown,
                 SUM(CASE
-                    WHEN current_severity IN ('intense', 'strong')
-                      OR (julianday(COALESCE(ended_at, last_activity_at)) - julianday(started_at)) * 24 * 60 >= 180
+                    WHEN current_severity IN ('intense', 'prolonged', 'strong')
+                      OR active_seconds >= ?
                     THEN 1 ELSE 0 END
                 ) AS long_sessions
             FROM USER_ACTIVITY_SESSIONS
             WHERE user_id = ? AND started_at >= datetime('now', ?)
             """,
-            (int(user_id), f"-{days} days"),
+            (config["wellbeing_intense_minutes"] * 60, int(user_id), f"-{days} days"),
         )
         totals = _row_to_dict(await cursor.fetchone())
         preferences = await _get_preferences(conn, int(user_id))

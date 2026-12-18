@@ -11,10 +11,13 @@ import contextlib
 import io
 import json
 import math
+import mmap
 from pathlib import Path
 import secrets
+import tempfile
 import wave
 from contextlib import asynccontextmanager
+from dataclasses import replace
 
 from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
@@ -29,6 +32,8 @@ router = APIRouter()
 MAX_UTTERANCE_SECONDS = 60
 MAX_AUDIO_BYTES = 16_000 * 2 * MAX_UTTERANCE_SECONDS + 256
 MAX_IDLE_SECONDS = 600
+# Limit temporary disk usage per uninterrupted speaker to 230.4 MB of PCM.
+MAX_CONTINUOUS_SECONDS = 2 * 60 * 60
 
 
 def decode_utterance(encoded: str) -> tuple[bytes, float]:
@@ -51,6 +56,75 @@ def decode_utterance(encoded: str) -> tuple[bytes, float]:
     return audio, frames / 16_000
 
 
+class ContinuousSpeech:
+    """One utterance spanning multiple independently billed STT requests."""
+
+    def __init__(self, scope, model_id):
+        self.scope = scope
+        self.model_id = model_id
+        self.text = ""
+        self.missing = None
+        self.frames = 0
+        self.first = None
+        self.file = self.wav = None
+
+    def check_next(self, scope, model_id, duration):
+        if scope != self.scope or model_id != self.model_id:
+            raise EmbedError("application_scope_changed", 409)
+        if self.frames + round(duration * 16_000) > MAX_CONTINUOUS_SECONDS * 16_000:
+            raise EmbedError("voice_recording_too_long", 413)
+
+    def append(self, audio, text):
+        from integrations.telephony.transport import MAX_PHONE_TRANSCRIPT_CHARS
+        with wave.open(io.BytesIO(audio), "rb") as part:
+            frames = part.getnframes()
+            if not text and self.missing is None:
+                # Match VoiceRecording.retain_pcm's 20 ms silence measurement.
+                # A quiet tail can legitimately have no words. A gap with
+                # signal anywhere blocks inference on the entire utterance.
+                import audioop
+                while samples := part.readframes(320):
+                    if audioop.rms(samples, 2) > 64:
+                        self.missing = (self.frames / 16_000, (self.frames + frames) / 16_000)
+                        break
+                part.rewind()
+            if not self.frames:
+                # Keep the common single-WAV path free of temporary files.
+                self.first = audio
+            else:
+                if self.file is None:
+                    self.file = tempfile.TemporaryFile()
+                    self.wav = wave.open(self.file, "wb")
+                    self.wav.setparams((1, 2, 16_000, 0, "NONE", "not compressed"))
+                    with wave.open(io.BytesIO(self.first), "rb") as first:
+                        self.wav.writeframes(first.readframes(first.getnframes()))
+                    self.first = None
+                self.wav.writeframes(part.readframes(frames))
+        self.frames += frames
+        # Do not splice the words on either side of a gap into one sentence.
+        separator = "\n\n" if self.missing is not None else " "
+        self.text = separator.join(filter(None, (self.text, text)))
+        if len(self.text) > MAX_PHONE_TRANSCRIPT_CHARS:
+            raise EmbedError("voice_transcript_too_long", 413)
+
+    async def retain(self, recording):
+        if self.first is not None:
+            await recording.retain_input(self.first)
+            return
+        # The private attachment store consumes a buffer. Avoid copying a
+        # whole long recording into RAM for hashing and atomic file storage.
+        self.file.flush()
+        with mmap.mmap(self.file.fileno(), 0, access=mmap.ACCESS_READ) as audio:
+            await recording.retain_input(audio)
+
+    def close(self):
+        if self.file is not None:
+            try:
+                self.wav.close()
+            finally:
+                self.file.close()
+
+
 async def voice_scope(connection, conversation_id, user_id):
     scope = await authorize_application_read(connection, conversation_id, user_id)
     if scope is None:
@@ -67,12 +141,14 @@ async def voice_scope(connection, conversation_id, user_id):
 
 
 async def voice_configuration(connection, scope, model_id):
-    from ai_runtime.messages import _load_phone_runtime_llm
     from ai_runtime.voice_resolution import resolve_prompt_voice
-    model = await _load_phone_runtime_llm(connection, model_id)
-    if (model is None or not model["enabled"] or model["machine"] in {"GPTSub", "GranSabio"}
-            or (model["capabilities"].get("runtime") or {}).get("kind") != "standard"):
-        raise EmbedError("browser_voice_model_unavailable", 409)
+    from integrations.realtime.configuration import RealtimeConfigurationError, load_model
+
+    try:
+        # Classical voice uses the conversation's web model, never a phone override.
+        await load_model(connection, model_id, backend=True)
+    except RealtimeConfigurationError as exc:
+        raise EmbedError("browser_voice_model_unavailable", 409) from exc
     return await resolve_prompt_voice(scope.prompt_id, conn=connection)
 
 
@@ -145,6 +221,16 @@ def _http_request(websocket: WebSocket, csrf_token: str) -> Request:
     async def empty_body():
         return {"type": "http.request", "body": b"", "more_body": False}
     return Request(scope, receive=empty_body)
+
+
+async def admit_voice_before_start(request: Request, user_id: int) -> None:
+    """Apply the break policy at browser call admission, never between utterances."""
+    from wellbeing_service import get_active_pause
+
+    if await get_active_pause(user_id):
+        raise EmbedError("wellbeing_pause_required", 429)
+    # This request exists only inside this authenticated WebSocket session.
+    request.state.admitted_voice_user = user_id
 
 
 @asynccontextmanager
@@ -220,10 +306,12 @@ class BrowserVoiceSession:
         self.segment_id = None
         self.closed = False
         self.recording = None
+        self.speech = None
+        self.input_in_progress = False
         self.idle_timeout = None
 
     def _record_activity(self):
-        if self.idle_timeout is not None and not self.idle_timeout.expired():
+        if not self.closed and self.idle_timeout is not None and not self.idle_timeout.expired():
             self.idle_timeout.reschedule(asyncio.get_running_loop().time() + MAX_IDLE_SECONDS)
 
     async def send(self, event, **data):
@@ -278,12 +366,23 @@ class BrowserVoiceSession:
                                 and math.isfinite(played_ms) and 0 < played_ms <= 60_000):
                             self.ack.set_result(int(played_ms))
                             self._record_activity()
-                    elif event == "utterance":
+                    elif event in ("utterance", "utterance_part"):
                         if message.get("generation") != self.generation:
                             await self.send("ready", message="The assistant changed. Please repeat your message.")
                             continue
                         recording = decode_utterance(message.get("audio"))
-                        if self.turn_task is not None and not self.turn_task.done():
+                        if event == "utterance_part":
+                            # Serialize STT before reading the next piece, including a
+                            # final tail already queued on the socket. There is no
+                            # reply to play or interrupt until the utterance ends.
+                            while self.turn_task is not None and not self.turn_task.done():
+                                self._interrupt()
+                                with contextlib.suppress(asyncio.CancelledError):
+                                    await self.turn_task
+                            if message.get("generation") != self.generation:
+                                raise EmbedError("handoff_source_interrupted", 409)
+                            await self._run_turn(recording, partial=True)
+                        elif self.turn_task is not None and not self.turn_task.done():
                             if self.pending is not None:
                                 raise ValueError("A voice message is already waiting")
                             self.pending = (self.generation, recording)
@@ -292,14 +391,24 @@ class BrowserVoiceSession:
                             self._start(recording)
         finally:
             self.closed = True
-            self.pending = None
+            # Detach the accepted next utterance before the active task clears
+            # its queue. Each gets its own user-only turn and bounded STT time.
+            waiting, self.pending = self.pending, None
             if self.turn_task is not None:
-                self.turn_task.cancel()
+                if self.input_in_progress:
+                    self._interrupt()
+                else:
+                    self.turn_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await self.turn_task
+                    await asyncio.wait_for(self.turn_task, timeout=MAX_UTTERANCE_SECONDS)
+            if self.speech is not None:
+                await self._save_partial()
+            if waiting is not None and waiting[0] == self.generation:
+                await asyncio.wait_for(self._run_turn(waiting[1]), timeout=MAX_UTTERANCE_SECONDS)
 
     def _start(self, recording):
         self.interrupted = asyncio.Event()
+        self.input_in_progress = True
         self.turn_task = asyncio.create_task(self._run_turn(recording))
 
     def _interrupt(self):
@@ -322,7 +431,55 @@ class BrowserVoiceSession:
             prepare_in_transaction=self._prepare_destination)
         return PreparedBrowserHandoff(self, resolved, configuration)
 
-    async def _run_turn(self, recording):
+    def _input_context(self, scope, recording):
+        self.turn_number += 1
+
+        async def commit_guard(_context, connection):
+            current, _ = await voice_scope(connection, scope.conversation_id, scope.user_id)
+            return replace(current, payer_user_id=scope.payer_user_id) == scope
+
+        async def commit_recording(commit, connection):
+            await save_input_provenance(commit, connection)
+            await recording.commit(commit, connection)
+
+        return ChannelContext(channel="web", persistence="deferred",
+            turn_key=TurnKey(self.session_id, str(self.turn_number)),
+            application=scope, input_origin="web.live_voice",
+            input_perception="transcript_only", commit_guard=commit_guard,
+            on_commit_in_transaction=commit_recording,
+            provenance={"prepare_voice_handoff": self.prepare_handoff})
+
+    async def _save_partial(self):
+        """Save the original and available words, with no assistant or new inference."""
+        from ai_runtime.channel_turns import AudibleConfirmation
+        from ai_runtime.persistence.messages import save_interrupted_channel_turn
+        from .web_audio import VoiceRecording
+
+        speech, self.speech = self.speech, None
+        recording = VoiceRecording(self.conversation_id, self.user.id)
+        try:
+            if speech.text or speech.missing is not None:
+                await self.check_access()
+                async with get_db_connection(readonly=True) as connection:
+                    row = await (await connection.execute(
+                        "SELECT model FROM LLM WHERE id=?", (speech.model_id,))).fetchone()
+                await speech.retain(recording)
+                await save_interrupted_channel_turn(AudibleConfirmation("", 0),
+                    context=self._input_context(speech.scope, recording),
+                    conversation_id=self.conversation_id, user_id=self.user.id,
+                    model=row["model"], llm_id=speech.model_id, prompt_id=speech.scope.prompt_id,
+                    user_message=speech.text, persistence_only=True)
+                if recording.retention_failed:
+                    await self.send("notice", message="voice_recording_unavailable")
+        except Exception as exc:
+            from log_config import logger
+            logger.warning("Interrupted browser voice could not be saved (%s)", type(exc).__name__)
+            await self.send("error", message=getattr(exc, "code", "voice_recording_unavailable"))
+        finally:
+            speech.close()
+            await recording.discard_pending()
+
+    async def _run_turn(self, recording, *, partial=False):
         from integrations.media import transcribe_external_audio_detailed
         from integrations.telephony.speech import PhoneTextFragmenter
         from integrations.telephony.transport import start_canonical_voice_turn
@@ -350,35 +507,45 @@ class BrowserVoiceSession:
                 # Cleanup precedes releasing the source's admission and billing
                 # context, including when the microphone socket disappears.
                 stack.push_async_callback(finish_runtime)
-                await self.send("state", state="thinking")
                 audio, duration = recording
-                transcription = await transcribe_external_audio_detailed(
-                    user_id=self.user.id, audio_content=audio, duration_seconds=duration,
-                    user_agent=self.websocket.headers.get("user-agent"))
-                text = str(transcription.text or "").strip()
+                if self.speech is None:
+                    self.speech = ContinuousSpeech(operation.scope, model_id)
+                self.speech.check_next(operation.scope, model_id, duration)
+                previous_gap = self.speech.missing
+                text = ""
+                try:
+                    async with asyncio.timeout(MAX_UTTERANCE_SECONDS):
+                        transcription = await transcribe_external_audio_detailed(
+                            user_id=self.user.id, audio_content=audio, duration_seconds=duration,
+                            user_agent=self.websocket.headers.get("user-agent"))
+                    text = str(transcription.text or "").strip()
+                finally:
+                    # Keep the original even when STT times out or returns no text.
+                    self.speech.append(audio, text)
+                if self.speech.missing is not None:
+                    if previous_gap is None:
+                        await self.send("notice", message="voice_transcript_incomplete", interval=self.speech.missing)
+                    return
+                if partial or self.closed or self.interrupted.is_set():
+                    return
+                text = self.speech.text
                 if not text:
                     await self.send("ready", message="I could not hear speech. Please try again.")
                     return
                 await self.check_access()
-                await recording_state.retain_input(audio)
-                self.turn_number += 1
-                async def commit_guard(_context, connection):
-                    await voice_scope(connection, scope.conversation_id, scope.user_id)
-                    return True
-                async def commit_recording(commit, connection):
-                    await save_input_provenance(commit, connection)
-                    await recording_state.commit(commit, connection)
-                context = ChannelContext(channel="web", persistence="deferred",
-                    turn_key=TurnKey(self.session_id, str(self.turn_number)),
-                    application=operation.scope, input_origin="web.live_voice",
-                    input_perception="transcript_only", commit_guard=commit_guard,
-                    on_commit_in_transaction=commit_recording,
-                    provenance={"prepare_voice_handoff": self.prepare_handoff})
+                await self.send("state", state="thinking")
+                await self.speech.retain(recording_state)
+                context = self._input_context(operation.scope, recording_state)
                 await self.send("transcript", text=text)
+                if self.closed or self.interrupted.is_set():
+                    return
+                self.input_in_progress = False
                 runtime = await start_canonical_voice_turn(conversation_id=self.conversation_id,
                     current_user=self.user, user_text=text, channel_context=context,
                     request=self.request, expected_llm_id=model_id)
                 self.current_runtime = runtime
+                self.speech.close()
+                self.speech = None
                 fragmenter = PhoneTextFragmenter(min_chars=24, max_chars=120)
                 async for event in runtime.events_until_draft():
                     if self.interrupted.is_set():
@@ -424,6 +591,9 @@ class BrowserVoiceSession:
         except Exception as exc:
             from log_config import logger
             logger.warning("Browser voice failed (%s)", type(exc).__name__)
+            if partial:
+                # A missing middle piece must never turn a suffix into a new request.
+                raise EmbedError(getattr(exc, "code", "request_failed"), 409) from exc
             await self.send("error", message=getattr(exc, "code", "request_failed"))
         finally:
             await recording_state.discard_pending()
@@ -433,8 +603,12 @@ class BrowserVoiceSession:
             self.current_runtime = None
             self.segment_id = None
             self.ack = None
+            if not partial and self.speech is not None:
+                self.input_in_progress = True
+                await self._save_partial()
+            self.input_in_progress = False
             waiting, self.pending = self.pending, None
-            if not self.closed:
+            if not partial and not self.closed:
                 if waiting is not None and waiting[0] == self.generation:
                     self._start(waiting[1])
                 else:
@@ -497,6 +671,7 @@ async def voice_stream(websocket: WebSocket, conversation_id: int):
             raise EmbedError("unauthenticated", 401)
         session = BrowserVoiceSession(websocket, conversation_id, user, request)
         scope, model_id, _ = await session.check_access()
+        await admit_voice_before_start(request, user.id)
         async with get_db_connection(readonly=True) as connection:
             await voice_configuration(connection, scope, model_id)
         await session.run()

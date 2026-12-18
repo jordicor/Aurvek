@@ -43,9 +43,9 @@ def tools_for_openai_responses(tools: list, web_search_mode: str = None) -> list
             "description": fn.get('description', ''),
             "parameters": fn.get('parameters', {}),
         }
-        # Don't propagate strict: true — Responses API enforces that ALL properties
-        # must be in 'required' when strict is enabled, which many of our tool schemas
-        # don't comply with. Not needed for our use case (no structured outputs).
+        # Responses may otherwise make optional application-tool fields required.
+        if fn.get("name", "").startswith("app_http_"):
+            flat["strict"] = False
         result.append(flat)
 
     return result

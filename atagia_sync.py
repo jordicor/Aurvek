@@ -11,8 +11,10 @@ from typing import Any, Literal
 import aiosqlite
 
 import database
+from chat.services.annotations import format_message_with_annotations, has_annotations_column
 from chat.services.privacy import ensure_conversation_privacy_schema
 from chat.services.scratchpad import scratchpad_column_exists
+from memory.config import ensure_memory_preference_schema, get_user_memory_preferences
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +51,7 @@ class AtagiaSyncSummary:
 
 async def ensure_atagia_sync_schema() -> None:
     """Create Atagia sync tables idempotently."""
+    await ensure_memory_preference_schema()
     async with database.get_db_connection() as conn:
         await ensure_conversation_privacy_schema(conn)
         await _ensure_schema(conn)
@@ -212,16 +215,19 @@ async def get_atagia_sync_status() -> dict[str, Any]:
             JOIN CONVERSATIONS c ON c.id = m.conversation_id
             LEFT JOIN MEMORY_PROVIDER_MESSAGE_LINKS l
                 ON l.message_id = m.id AND l.provider = ?
+            LEFT JOIN MEMORY_USER_PREFERENCES p
+                ON p.user_id = COALESCE(m.user_id, c.user_id) AND p.provider = ?
             WHERE l.message_id IS NULL
               AND m.type IN ('user', 'bot')
               AND COALESCE(c.hidden_from_history, 0) = 0
               {scratchpad_filter}
+              AND COALESCE(p.remember_across_chats, 1) = 1
               AND EXISTS (
                   SELECT 1 FROM USERS u
                   WHERE u.id = COALESCE(m.user_id, c.user_id)
               )
             """,
-            (ATAGIA_PROVIDER,),
+            (ATAGIA_PROVIDER, ATAGIA_PROVIDER),
         )
         pending_row = await pending_cursor.fetchone()
 
@@ -250,6 +256,10 @@ async def _sync_one_message(
     role = _role_for_message_type(str(row["type"]))
     prompt_id = row["prompt_id"]
     text = _message_text_for_atagia_sync(row["message"]).strip()
+    if role == "user":
+        raw_annotations = row["annotations_json"] if "annotations_json" in row.keys() else None
+        if raw_annotations:
+            text = format_message_with_annotations(text, raw_annotations).strip()
 
     summary.processed_messages += 1
 
@@ -290,6 +300,11 @@ async def _sync_one_message(
             operation="history_sync",
         ) as provider_lease:
             if not text:
+                summary.skipped_messages += 1
+                await _update_sync_state(conversation_id, message_id)
+                return
+            preferences = await get_user_memory_preferences(user_id, ATAGIA_PROVIDER)
+            if preferences.get("remember_across_chats") is False:
                 summary.skipped_messages += 1
                 await _update_sync_state(conversation_id, message_id)
                 return
@@ -503,16 +518,19 @@ async def _count_unlinked_messages() -> int:
             JOIN CONVERSATIONS c ON c.id = m.conversation_id
             LEFT JOIN MEMORY_PROVIDER_MESSAGE_LINKS l
                 ON l.message_id = m.id AND l.provider = ?
+            LEFT JOIN MEMORY_USER_PREFERENCES p
+                ON p.user_id = COALESCE(m.user_id, c.user_id) AND p.provider = ?
             WHERE l.message_id IS NULL
               AND m.type IN ('user', 'bot')
               AND COALESCE(c.hidden_from_history, 0) = 0
               {scratchpad_filter}
+              AND COALESCE(p.remember_across_chats, 1) = 1
               AND EXISTS (
                   SELECT 1 FROM USERS u
                   WHERE u.id = COALESCE(m.user_id, c.user_id)
               )
             """,
-            (ATAGIA_PROVIDER,),
+            (ATAGIA_PROVIDER, ATAGIA_PROVIDER),
         )
         row = await cursor.fetchone()
     return int(row[0] if row else 0)
@@ -530,6 +548,11 @@ async def _fetch_unlinked_message_batch(
             if await scratchpad_column_exists(conn)
             else ""
         )
+        annotations_select = (
+            "m.annotations_json"
+            if await has_annotations_column(conn)
+            else "NULL AS annotations_json"
+        )
         cursor = await conn.execute(
             f"""
             SELECT
@@ -539,16 +562,20 @@ async def _fetch_unlinked_message_batch(
                 m.message,
                 m.type,
                 m.date,
-                c.role_id AS prompt_id
+                c.role_id AS prompt_id,
+                {annotations_select}
             FROM MESSAGES m
             JOIN CONVERSATIONS c ON c.id = m.conversation_id
             LEFT JOIN MEMORY_PROVIDER_MESSAGE_LINKS l
                 ON l.message_id = m.id AND l.provider = ?
+            LEFT JOIN MEMORY_USER_PREFERENCES p
+                ON p.user_id = COALESCE(m.user_id, c.user_id) AND p.provider = ?
             WHERE m.id > ?
               AND l.message_id IS NULL
               AND m.type IN ('user', 'bot')
               AND COALESCE(c.hidden_from_history, 0) = 0
               {scratchpad_filter}
+              AND COALESCE(p.remember_across_chats, 1) = 1
               AND EXISTS (
                   SELECT 1 FROM USERS u
                   WHERE u.id = COALESCE(m.user_id, c.user_id)
@@ -556,7 +583,7 @@ async def _fetch_unlinked_message_batch(
             ORDER BY m.id ASC
             LIMIT ?
             """,
-            (ATAGIA_PROVIDER, after_message_id, max(1, int(batch_size))),
+            (ATAGIA_PROVIDER, ATAGIA_PROVIDER, after_message_id, max(1, int(batch_size))),
         )
         rows = await cursor.fetchall()
     return list(rows)

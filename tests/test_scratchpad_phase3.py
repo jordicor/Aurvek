@@ -810,3 +810,44 @@ async def test_companion_media(env, monkeypatch):
             f"{user_prefix}/{old_seg}/{subpaths['shared_full']}",
             f"{user_prefix}/{old_seg}/{subpaths['shared_256']}",
         }
+
+
+@pytest.mark.asyncio
+async def test_extract_thread_inherits_thread_prompt_and_forced_llm(env):
+    scratchpad_id, _ = await scratchpad_service.ensure_scratchpad_conversation(FakeUser(1, "alice"))
+    with sqlite3.connect(env.path) as conn:
+        conn.executescript(
+            """
+            INSERT INTO LLM(id, machine, model, enabled) VALUES (9, 'GPT', 'gpt-4.1-mini', 1);
+            INSERT INTO PROMPTS(id, name, prompt, created_by_user_id, forced_llm_id)
+            VALUES (31, 'ForcedPrompt', 'Use mini', 1, 9),
+                   (32, 'OtherPrompt', 'Other', 1, NULL);
+            INSERT INTO PROMPT_PERMISSIONS(prompt_id, user_id, permission_level)
+            VALUES (31, 1, 'owner'), (32, 1, 'owner');
+            """
+        )
+        # Scratchpad active header prompt is currently 32, using LLM 8.
+        conn.execute(
+            "UPDATE CONVERSATIONS SET role_id = 32, llm_id = 8 WHERE id = ?",
+            (scratchpad_id,),
+        )
+        t_forced = _seed_thread(conn, scratchpad_id, 1, "2026-03-02 10:00:00", "2026-03-02 10:00:00", "Forced thread")
+        t_plain = _seed_thread(conn, scratchpad_id, 1, "2026-03-02 11:00:00", "2026-03-02 11:00:00", "Plain thread")
+        conn.execute("UPDATE SCRATCHPAD_THREADS SET prompt_id = 31 WHERE id = ?", (t_forced,))
+        conn.execute("UPDATE SCRATCHPAD_THREADS SET prompt_id = NULL WHERE id = ?", (t_plain,))
+        _seed_message(conn, scratchpad_id, 1, t_forced, "user", "hi forced", "2026-03-02 10:00:00")
+        _seed_message(conn, scratchpad_id, 1, t_forced, "bot", "hello forced", "2026-03-02 10:00:05")
+        _seed_message(conn, scratchpad_id, 1, t_plain, "user", "hi plain", "2026-03-02 11:00:00")
+        _seed_message(conn, scratchpad_id, 1, t_plain, "bot", "hello plain", "2026-03-02 11:00:05")
+
+    ext_forced = await env.client.post(f"/api/scratchpad/threads/{t_forced}/extract")
+    assert ext_forced.status_code == 201, ext_forced.text
+    forced_conv = ext_forced.json()["conversation"]
+    assert forced_conv["prompt_id"] == 31
+    assert forced_conv["llm_id"] == 9
+
+    ext_plain = await env.client.post(f"/api/scratchpad/threads/{t_plain}/extract")
+    assert ext_plain.status_code == 201, ext_plain.text
+    plain_conv = ext_plain.json()["conversation"]
+    assert plain_conv["prompt_id"] is None
+    assert plain_conv["llm_id"] == 8

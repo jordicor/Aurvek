@@ -26,7 +26,7 @@
 
 ## What is AURVEK?
 
-AURVEK is an open-source AI platform that combines **multi-provider chat**, a **prompt marketplace**, **real-time voice calls**, **WhatsApp integration**, **AI video/image generation**, and a **complete white-label infrastructure** into a single deployable application.
+AURVEK is a self-hosted, open-source AI platform that combines **multi-provider chat**, **inline message annotations**, a **Scratchpad quick-chat workspace**, a **prompt marketplace**, **real-time voice and phone calls**, **WhatsApp and Telegram integration**, **AI video/image generation**, and a **complete white-label infrastructure** into a single deployable application.
 
 Think of it as **Poe + Shopify for AI prompts + white-label** -- all in one codebase.
 
@@ -54,16 +54,17 @@ Each mode has its own billing logic, user relationships, and access controls -- 
 
 ### AI Providers & Models
 
-AURVEK integrates 6 providers through a unified streaming interface with native tool calling:
+AURVEK integrates 8 provider families through a unified streaming interface with native tool calling:
 
 | Provider | Models | Capabilities |
 |----------|--------|-------------|
-| **OpenAI** | GPT-4o, GPT-5, O1 | Chat, images (DALL-E 3, gpt-image), TTS, web search |
-| **Anthropic** | Claude 3.5/4 Sonnet, Haiku | Chat, thinking tokens, prompt caching, web search |
-| **Google** | Gemini 2.5 | Chat, images, video (VEO-3), web search |
-| **xAI** | Grok-2, Grok-4 | Chat, web search |
+| **OpenAI** | GPT-4o, GPT-5, GPT-6, O1/O3 | Chat, images (DALL-E 3, gpt-image), TTS, web search |
+| **Anthropic** | Claude Sonnet, Opus, Haiku | Chat, thinking tokens, prompt caching, web search |
+| **Google** | Gemini (including Nano Banana 3) | Chat, images with resolution controls, video (VEO-3), live voice, web search |
+| **xAI** | Grok | Chat, web search |
+| **MiniMax & Moonshot/Kimi** | MiniMax, Kimi | Chat and reasoning models |
 | **OpenRouter** | 300+ models | Multi-provider gateway |
-| **ElevenLabs** | ConvAI, TTS, Scribe | Real-time voice, speech synthesis & recognition |
+| **ElevenLabs** | ConvAI, TTS, Scribe v2 | Real-time voice, speech synthesis & recognition |
 
 **Native Tool Calling** across all providers: 8+ built-in tools including web search, image generation, video generation, maps, consciousness analysis, and self-protection mechanisms.
 
@@ -78,6 +79,26 @@ Send the same message to **2-4 AI models simultaneously** and compare their resp
 - **Independent billing**: Each model's token usage is tracked and billed separately
 - **Per-message model tracking**: Every message records which LLM generated it (`llm_id` in database)
 - **Context-aware**: Respects prompt-level LLM restrictions (allowed models, forced model)
+
+---
+
+### Inline Message Annotations
+
+Highlight one or more passages from any completed message, attach optional comments, and send them straight to the AI without copy-pasting:
+
+- **Multi-passage quoting**: Add up to 20 numbered pins per message, edit or remove pins from the composer pill, and send standalone or combined with a follow-up prompt and file attachments
+- **Clickable AI citations**: When the model references your notes, replies render interactive **Annotation N** badges showing the quoted passage and comment
+- **Consistent everywhere**: Works in standard chats, Multi-AI, Scratchpad, and embedded webchat across all 13 themes, indexed in FTS5 message search and included in PDF/MP3 exports
+
+---
+
+### Scratchpad Chat
+
+A persistent quick-question workspace pinned to the top of the sidebar that keeps one-off questions out of your main chat history:
+
+- **Isolated 1-level threads**: Every new message starts with zero prior history; follow-ups stay grouped under a numbered thread with per-thread prompt selection and attachment previews
+- **Extract to chat**: Promote any thread—along with its files and generated media—into a regular conversation whenever it grows
+- **Scoped search**: Tool-capable models can search prior Scratchpad threads on demand without reading your normal conversations or polluting cross-chat memory
 
 ---
 
@@ -195,10 +216,10 @@ Creators get their own public storefront page within AURVEK:
 
 ### Multimedia Generation
 
-**Image Generation** -- 5 engines:
+**Image Generation** -- multiple engines:
 - DALL-E 3 and OpenAI gpt-image
 - Ideogram V2
-- Google Gemini
+- Google Gemini (including Nano Banana 3 with configurable resolution controls and contextual prompts)
 - POE API (access to multiple image models)
 - Up to 16 reference images per request, automatic aspect ratio detection
 
@@ -230,11 +251,12 @@ Creators get their own public storefront page within AURVEK:
 
 ---
 
-### Real-Time Voice Calls
+### Real-Time Voice & Phone Calls
 
-Live voice conversations with AI through ElevenLabs ConvAI:
+Live voice conversations directly in the browser (**AI Voice**) or over actual telephone calls (**Call me**), supporting native live voice sessions and ElevenLabs ConvAI:
 
-- Auto-cached SDK proxy (resilient to CDN outages)
+- Browser microphone turns with pause-aware splitting and live session transcripts
+- Auto-cached ElevenLabs ConvAI SDK proxy (resilient to CDN outages)
 - Multi-key load balancer with performance scoring
 - Watchdog integration (voice calls are supervised too)
 - Automatic transcript synchronization to chat history
@@ -243,21 +265,12 @@ Live voice conversations with AI through ElevenLabs ConvAI:
 
 ---
 
-### WhatsApp Integration
+### External Channels: WhatsApp & Telegram
 
-Webhook protection and operational limits are documented in
-[WhatsApp ingress protection](docs/whatsapp_ingress_protection_2026-09-10.md),
-including per-sender/receiver limits, duplicate suppression, reply budgets and
-the limits of preventing inbound charges at Twilio.
+Continue conversations outside the browser by binding a conversation to **WhatsApp** (via Twilio) or **Telegram**:
 
-AI chat via WhatsApp through Twilio:
-
-- Twilio webhook signature verification
-- SSRF prevention on incoming media URLs
-- Text and voice mode switching per user
-- Automatic voice note transcription (dual-engine with fallback)
-- Configurable response format (text or audio)
-- Async httpx-based Twilio client (lightweight, no SDK dependency)
+- **WhatsApp (Twilio)**: webhook signature verification, per-sender/receiver ingress limits, duplicate suppression, reply budgets, SSRF prevention on incoming media URLs, text/voice mode switching, automatic voice note transcription, and an async httpx Twilio client (no SDK dependency)
+- **Telegram**: bot webhook integration with shared external-channel delivery, voice/media handling, and dedicated admin controls (`/admin/whatsapp`, Telegram admin routes)
 
 ---
 
@@ -278,8 +291,10 @@ Full white-label infrastructure for Curator Mode:
 
 - **Alter Egos**: Multiple personas per user with custom avatar, name, and description -- injected into system prompts automatically
 - **BYOK (Bring Your Own Keys)**: Users supply their own API keys with 3 modes (own only, system only, prefer own). Keys encrypted with AES-128 Fernet (PBKDF2, 100K iterations) and masked in UI
-- **Chat Folders**: Nested folder organization with drag-and-drop, color coding, and custom sort order
-- **Message Search**: FTS5 full-text search across all conversations with WhatsApp-style sidebar UI, result highlighting, and per-conversation scoping
+- **Chat Folders, Branching & Bookmarks**: Nested folder organization with drag-and-drop and color coding, conversation branching/rollback, and message bookmarks
+- **Message Search**: FTS5 full-text search across all conversations and annotations with WhatsApp-style sidebar UI, result highlighting, and per-conversation scoping
+- **7-Language Interface & Help**: Localized UI and built-in help articles in English, Spanish, German, French, Italian, Japanese, and Portuguese
+- **Session Health & Break Reminders**: Optional wellbeing reminders based on sustained active chat time across sessions, with an admin overview
 - **Unified Settings**: Single `/settings` page combining profile, usage & billing, and API key management
 - **13 UI Themes**: All WCAG AA compliant for contrast. Includes Default, Light, Coder (VS Code), Terminal, Writer, Neko Glass, Frutiger Aero, Memphis, E-ink, Katari Shoji, Halloween, Christmas, Valentine's. Template included for creating new themes
 - **Usage Dashboard**: Personal usage stats at `/my-usage` with daily aggregation charts
@@ -413,11 +428,14 @@ AURVEK/
 ├── auth.py                 # Authentication (JWT, magic links, OAuth, rate limiting)
 ├── database.py             # Async SQLite with connection pooling
 ├── ai_runtime/             # Unified AI provider interface, message runtime & streaming
+├── chat/                   # Chat routes & services (annotations, scratchpad, branching, bookmarks)
 ├── common.py               # Configuration, constants, cost calculations
 ├── prompts.py              # Prompt CRUD, publishing policy & file management
 ├── clients.py              # Shared API clients (Stripe, Twilio, Deepgram)
 ├── ranking.py              # Explore ranking algorithm & scheduling
 ├── message_search.py       # FTS5 full-text message search
+├── wellbeing_service.py    # Session health & sustained-activity break reminders
+├── locales/                # 7-language UI catalogs (en, es, de, fr, it, ja, pt)
 ├── marketplace/            # Optional marketplace package boundary
 │   ├── config.py           # Marketplace flags and kill-switch config
 │   ├── runtime.py          # Marketplace startup/runtime config refresh

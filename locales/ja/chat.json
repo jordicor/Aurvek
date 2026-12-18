@@ -284,5 +284,25 @@
   "gransabio.failed": "失敗",
   "gransabio.summary": "GranSabio：{status}（スコア：{score}、反復回数：{iterations}）",
   "gransabio.summary_cost": "GranSabio：{status}（スコア：{score}、反復回数：{iterations}、費用：{cost}）",
-  "reasoning.auto": "自動"
+  "reasoning.auto": "自動",
+  "annotations_add_to_chat": "チャットに追加",
+  "annotations_count": {
+    "one": "{count}件の注釈",
+    "other": "{count}件の注釈"
+  },
+  "annotations_item_label": "注釈 {index}",
+  "annotations_selected_text": "選択したテキスト:",
+  "annotations_user_comment": "ユーザーのコメント:",
+  "annotations_comment_placeholder": "コメントを追加...",
+  "annotations_no_comment": "コメントなし",
+  "annotations_confirm": "注釈を確定",
+  "annotations_clear_all": "すべての注釈を削除",
+  "annotations_edit": "注釈を編集",
+  "annotations_delete": "注釈を削除",
+  "annotations_cancel": "キャンセル",
+  "annotations_save": "保存",
+  "annotations_pin_aria": "注釈 {index} を編集",
+  "annotations_limit_reached": "注釈の上限（{max}件）に達しました。",
+  "annotations_scratchpad_single_thread": "別のスレッドに注釈を付ける前に、現在のスレッドの未送信の注釈を送信または削除してください。",
+  "annotations_list_aria": "注釈"
 }

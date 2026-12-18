@@ -107,8 +107,12 @@
                 showMessage('warning', 'language.finish_activity');
                 return;
             }
-            if (root.currentConversationId !== null && root.currentConversationId !== undefined) {
+            if (root.AurvekScratchpad?.isActive?.()) {
+                localStorage.setItem('restoreScratchpad', '1');
+                localStorage.removeItem('restoreConversationId');
+            } else if (root.currentConversationId !== null && root.currentConversationId !== undefined) {
                 localStorage.setItem('restoreConversationId', String(root.currentConversationId));
+                localStorage.removeItem('restoreScratchpad');
             }
             if (root.FormGuard?.reloadIfClean) root.FormGuard.reloadIfClean();
             else root.location.reload();

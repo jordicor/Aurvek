@@ -23,6 +23,7 @@ if (typeof registerProcessor === 'function') {
     const scriptUrl = new URL('/static/js/chat/browser-voice.js', location.origin);
     scriptUrl.search = new URL(document.currentScript.src).search;
     const SAMPLE_RATE = 16000;
+    const MAX_PART_FRAMES = 460; // 58.88 s of 2048-sample frames.
 
     function wavAudio(chunks) {
         const samples = chunks.reduce((total, chunk) => total + chunk.length, 0);
@@ -156,6 +157,15 @@ if (typeof registerProcessor === 'function') {
             } else if (message.event === 'error') {
                 this.options.onError?.(new Error(message.message));
             } else if (message.event === 'notice') {
+                if (message.message === 'voice_transcript_incomplete') {
+                    const stamp = seconds => new Date(seconds * 1000).toISOString().slice(11, 19);
+                    const interval = stamp(Math.floor(message.interval[0])) + ' - ' + stamp(Math.ceil(message.interval[1]));
+                    NotificationModal.error(
+                        AurvekI18n.t('chat_widgets.phone_history.no_transcript') + ' (' + interval + ')',
+                        AurvekI18n.t('chat_widgets.voice_call.request_failed') + ' ' +
+                            AurvekI18n.t('chat_widgets.audio.processing_failed')
+                    );
+                }
                 this.options.onState?.('listening', message.message);
             }
         }
@@ -171,6 +181,7 @@ if (typeof registerProcessor === 'function') {
                 this.speechMs = speaking ? this.speechMs + milliseconds : 0;
                 if (this.speechMs < 180) return;
                 this.recording = this.preRoll;
+                this.splitAt = MAX_PART_FRAMES;
                 this.preRoll = [];
                 this.silenceMs = 0;
                 if (this.busy && !this.interruptRequested) {
@@ -180,13 +191,31 @@ if (typeof registerProcessor === 'function') {
                 }
             } else this.recording.push(samples);
             this.silenceMs = speaking ? 0 : this.silenceMs + milliseconds;
-            // Keep 256 ms below the backend's one-minute recording bound.
-            if (this.silenceMs >= 650 || this.recording.length >= 466) {
+            // Prefer a boundary between two quiet frames in the last four
+            // seconds. Cutting through a word can transcribe it twice.
+            const boundary = this.recording.length - 1;
+            if (this.silenceMs >= 2 * milliseconds &&
+                boundary >= MAX_PART_FRAMES - 31 && boundary <= MAX_PART_FRAMES) {
+                this.splitAt = boundary;
+            }
+            if (this.silenceMs >= 650) {
+                this.finishUtterance();
+            } else if (this.recording.length >= MAX_PART_FRAMES + 6) {
+                // Transport limit, not a turn boundary. Keep at least 768 ms so VAD
+                // stays active and even an immediate stop has a valid tail.
+                this.send({event: 'utterance_part', generation: this.generation,
+                    audio: wavAudio(this.recording.splice(0, this.splitAt))});
+                this.splitAt = MAX_PART_FRAMES;
+            }
+        }
+
+        finishUtterance() {
+            if (this.recording.length) {
                 this.send({event: 'utterance', generation: this.generation, audio: wavAudio(this.recording)});
                 this.busy = true;
-                this.recording = []; this.preRoll = []; this.speechMs = 0; this.silenceMs = 0;
                 this.options.onState?.('thinking');
             }
+            this.recording = []; this.preRoll = []; this.speechMs = 0; this.silenceMs = 0;
         }
 
         stopPlayback() {
@@ -197,7 +226,7 @@ if (typeof registerProcessor === 'function') {
 
         setMicMuted(muted) {
             this.muted = Boolean(muted);
-            this.recording = []; this.preRoll = []; this.speechMs = 0;
+            if (this.muted) this.finishUtterance();
         }
 
         async cleanup() {
@@ -209,6 +238,11 @@ if (typeof registerProcessor === 'function') {
         }
 
         async endSession() {
+            if (!this.ending && this.recording.length) {
+                // Save the last spoken samples without requesting an answer.
+                this.send({event: 'utterance_part', generation: this.generation, audio: wavAudio(this.recording)});
+                this.recording = [];
+            }
             this.send({event: 'stop'});
             await this.cleanup();
             if (this.socket && this.socket.readyState < WebSocket.CLOSING) this.socket.close();

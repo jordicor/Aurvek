@@ -145,5 +145,9 @@
   "model_prompt_not_found": "LLM ou prompt não encontrado",
   "model_required": "llm_id é obrigatório",
   "prompt_model_forced": "Este prompt «{name}» requer um modelo de IA específico e não pode ser alterado",
-  "prompt_models_restricted": "Este prompt «{name}» apenas permite modelos de IA específicos"
+  "prompt_models_restricted": "Este prompt «{name}» apenas permite modelos de IA específicos",
+  "annotations_invalid": "Formato de anotações inválido. Reveja as suas anotações e tente novamente.",
+  "annotations_too_many": "Demasiadas anotações numa única mensagem.",
+  "annotations_too_large": "As anotações excedem o tamanho máximo permitido.",
+  "prompt_not_found": "Prompt não encontrado"
 }

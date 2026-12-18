@@ -232,7 +232,7 @@ tools_in_app.append({
                 },
                 "thread_id": {
                     "type": "integer",
-                    "description": "Specific earlier scratchpad thread ID to read in full."
+                    "description": "Specific earlier scratchpad thread number (#N shown in the scratchpad, or thread_id from a prior search/recent result) to read in full."
                 },
                 "limit": {
                     "type": "integer",

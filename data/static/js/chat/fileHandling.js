@@ -39,12 +39,120 @@ const COMPRESSIBLE_TYPES = new Set([
 
 // Tracks in-flight compression operations. Exported for chat.js send guard.
 let compressionInProgress = 0;
+const uploadingAttachmentFiles = new Set();
+
+function isAttachmentUploading(file) {
+    return uploadingAttachmentFiles.has(file);
+}
+
+function setAttachmentBatchUploading(files, uploading) {
+    const batch = new Set(Array.from(files || []));
+    batch.forEach(file => {
+        if (uploading) uploadingAttachmentFiles.add(file);
+        else uploadingAttachmentFiles.delete(file);
+    });
+    const imagePreviews = document.getElementById('image-previews');
+    if (!imagePreviews) return;
+    Array.from(imagePreviews.children).forEach(preview => {
+        if (batch.has(preview._aurvekAttachedFile)) {
+            const btn = typeof preview.querySelector === 'function'
+                ? preview.querySelector('.attachment-preview-remove')
+                : null;
+            if (btn) btn.disabled = uploading;
+        }
+    });
+}
+
+function getRemoveAttachmentLabel() {
+    if (typeof AurvekI18n !== 'undefined' && typeof AurvekI18n.t === 'function') {
+        return AurvekI18n.t('chat_widgets.files.remove_attachment');
+    }
+    return 'Remove attachment';
+}
+
+function createAttachmentRemoveButton(file) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'attachment-preview-remove';
+    const label = getRemoveAttachmentLabel();
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+    if (typeof AurvekI18n !== 'undefined' && typeof AurvekI18n.bindAttribute === 'function') {
+        AurvekI18n.bindAttribute(btn, 'title', 'chat_widgets.files.remove_attachment');
+        AurvekI18n.bindAttribute(btn, 'aria-label', 'chat_widgets.files.remove_attachment');
+    }
+    const icon = document.createElement('i');
+    icon.className = 'fas fa-times';
+    icon.setAttribute('aria-hidden', 'true');
+    btn.appendChild(icon);
+    btn.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (isAttachmentUploading(file)) return;
+        removeAttachedFileBatch([file]);
+    });
+    return btn;
+}
 
 function trackAttachmentPreview(file, element) {
     if (file && element) {
         element._aurvekAttachedFile = file;
     }
     return element;
+}
+
+function appendImageAttachmentPreview(file, dataUrl, imagePreviews = document.getElementById('image-previews')) {
+    if (!imagePreviews || !attachmentIsStillQueued(file)) return null;
+    const wrapper = document.createElement('div');
+    wrapper.className = 'attachment-preview-item attachment-preview-image';
+    const img = document.createElement('img');
+    img.src = dataUrl;
+    img.className = 'preview-image';
+    img.alt = file?.name || '';
+    wrapper.appendChild(img);
+    wrapper.appendChild(createAttachmentRemoveButton(file));
+    trackAttachmentPreview(file, wrapper);
+    imagePreviews.appendChild(wrapper);
+    imagePreviews.classList.remove('hidden');
+    return wrapper;
+}
+
+function appendPdfAttachmentPreview(file, imagePreviews = document.getElementById('image-previews')) {
+    if (!imagePreviews) return null;
+    const pdfPreview = document.createElement('div');
+    pdfPreview.className = 'pdf-preview-item attachment-preview-item';
+    const iconSpan = document.createElement('span');
+    iconSpan.className = 'pdf-icon';
+    iconSpan.textContent = 'PDF';
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'pdf-name';
+    nameSpan.textContent = file.name;
+    pdfPreview.appendChild(iconSpan);
+    pdfPreview.appendChild(nameSpan);
+    pdfPreview.appendChild(createAttachmentRemoveButton(file));
+    trackAttachmentPreview(file, pdfPreview);
+    imagePreviews.appendChild(pdfPreview);
+    imagePreviews.classList.remove('hidden');
+    return pdfPreview;
+}
+
+function appendTextAttachmentPreview(file, imagePreviews = document.getElementById('image-previews')) {
+    if (!imagePreviews) return null;
+    const previewItem = document.createElement('div');
+    previewItem.className = 'text-preview-item attachment-preview-item';
+    const icon = document.createElement('span');
+    icon.className = 'text-icon';
+    icon.textContent = 'TXT';
+    const name = document.createElement('span');
+    name.className = 'text-name';
+    name.textContent = file.name;
+    previewItem.appendChild(icon);
+    previewItem.appendChild(name);
+    previewItem.appendChild(createAttachmentRemoveButton(file));
+    trackAttachmentPreview(file, previewItem);
+    imagePreviews.appendChild(previewItem);
+    imagePreviews.classList.remove('hidden');
+    return previewItem;
 }
 
 function removeAttachedFileBatch(files) {
@@ -72,6 +180,10 @@ function attachmentIsStillQueued(file) {
 window.trackAttachmentPreview = trackAttachmentPreview;
 window.removeAttachedFileBatch = removeAttachedFileBatch;
 window.attachmentIsStillQueued = attachmentIsStillQueued;
+window.isAttachmentUploading = isAttachmentUploading;
+window.appendImageAttachmentPreview = appendImageAttachmentPreview;
+window.appendPdfAttachmentPreview = appendPdfAttachmentPreview;
+window.appendTextAttachmentPreview = appendTextAttachmentPreview;
 
 function getCompressionTargetBytes() {
     const sizeMb = Number(Config.max_api_image_size_mb);
@@ -252,13 +364,7 @@ async function handlePasteEvent(event) {
             attachedFiles.push(processed);
             const reader = new FileReader();
             reader.onload = function(event){
-                if (!attachmentIsStillQueued(processed)) return;
-                const img = document.createElement('img');
-                img.src = event.target.result;
-                img.className = 'preview-image';
-                trackAttachmentPreview(processed, img);
-                document.getElementById('image-previews').appendChild(img);
-                document.getElementById('image-previews').classList.remove('hidden');
+                appendImageAttachmentPreview(processed, event.target.result);
             };
             reader.readAsDataURL(processed);
 
@@ -922,38 +1028,43 @@ async function uploadAttachmentsForMessage(files, conversationId, displayOptions
         }
     }
 
-    for (const file of uploadBatch) {
-        if (!isAcceptedFileType(file) || !validateFileSize(file)) {
-            if (!isAcceptedFileType(file)) {
-                NotificationModal.warning(() => AurvekI18n.t('chat_widgets.files.invalid_title'), () => AurvekI18n.t('chat_widgets.files.invalid_type'));
-            }
-            const error = new Error(AurvekI18n.t('chat_widgets.files.invalid_attachment'));
-            error.uploadFailed = true;
-            throw error;
-        }
-
-        const rendered = createAttachmentUploadEcho(file, conversationId, displayOptions);
-        renderedAttachmentElements.push(rendered.element);
-        try {
-            const uploaded = await uploadSingleAttachment(file, conversationId, rendered, displayOptions);
-            if (!uploaded || !uploaded.attachment_ref) {
-                const error = new Error(AurvekI18n.t('chat_widgets.files.missing_reference'));
+    setAttachmentBatchUploading(uploadBatch, true);
+    try {
+        for (const file of uploadBatch) {
+            if (!isAcceptedFileType(file) || !validateFileSize(file)) {
+                if (!isAcceptedFileType(file)) {
+                    NotificationModal.warning(() => AurvekI18n.t('chat_widgets.files.invalid_title'), () => AurvekI18n.t('chat_widgets.files.invalid_type'));
+                }
+                const error = new Error(AurvekI18n.t('chat_widgets.files.invalid_attachment'));
                 error.uploadFailed = true;
                 throw error;
             }
-            renderedAttachmentElements.attachmentRefs.push(uploaded);
-        } catch (error) {
-            // A user cancel (AbortError) is not a failure: do not paint the echo
-            // red or mark uploadFailed, so chat.js handles it via its quiet
-            // AbortError branch. Still expose the echoes so that branch can
-            // remove them and revoke their blob URLs.
-            if (error.name !== 'AbortError') {
-                markAttachmentUploadFailed(rendered, error.message || AurvekI18n.t('chat_widgets.files.failed'));
-                error.uploadFailed = true;
+
+            const rendered = createAttachmentUploadEcho(file, conversationId, displayOptions);
+            renderedAttachmentElements.push(rendered.element);
+            try {
+                const uploaded = await uploadSingleAttachment(file, conversationId, rendered, displayOptions);
+                if (!uploaded || !uploaded.attachment_ref) {
+                    const error = new Error(AurvekI18n.t('chat_widgets.files.missing_reference'));
+                    error.uploadFailed = true;
+                    throw error;
+                }
+                renderedAttachmentElements.attachmentRefs.push(uploaded);
+            } catch (error) {
+                // A user cancel (AbortError) is not a failure: do not paint the echo
+                // red or mark uploadFailed, so chat.js handles it via its quiet
+                // AbortError branch. Still expose the echoes so that branch can
+                // remove them and revoke their blob URLs.
+                if (error.name !== 'AbortError') {
+                    markAttachmentUploadFailed(rendered, error.message || AurvekI18n.t('chat_widgets.files.failed'));
+                    error.uploadFailed = true;
+                }
+                error.renderedAttachmentElements = renderedAttachmentElements;
+                throw error;
             }
-            error.renderedAttachmentElements = renderedAttachmentElements;
-            throw error;
         }
+    } finally {
+        setAttachmentBatchUploading(uploadBatch, false);
     }
 
     return renderedAttachmentElements;
@@ -989,35 +1100,11 @@ async function handleFileSelect(event) {
             }
 
             if (file.type === 'application/pdf') {
-                // PDF preview (unchanged)
-                const pdfPreview = document.createElement('div');
-                pdfPreview.className = 'pdf-preview-item';
-                const iconSpan = document.createElement('span');
-                iconSpan.className = 'pdf-icon';
-                iconSpan.textContent = 'PDF';
-                const nameSpan = document.createElement('span');
-                nameSpan.className = 'pdf-name';
-                nameSpan.textContent = file.name;
-                pdfPreview.appendChild(iconSpan);
-                pdfPreview.appendChild(nameSpan);
-                trackAttachmentPreview(file, pdfPreview);
-                imagePreviews.appendChild(pdfPreview);
                 attachedFiles.push(file);
+                appendPdfAttachmentPreview(file, imagePreviews);
             } else if (isTextFile(file)) {
-                // Text preview (unchanged)
-                const previewItem = document.createElement('div');
-                previewItem.className = 'text-preview-item';
-                const icon = document.createElement('span');
-                icon.className = 'text-icon';
-                icon.textContent = 'TXT';
-                const name = document.createElement('span');
-                name.className = 'text-name';
-                name.textContent = file.name;
-                previewItem.appendChild(icon);
-                previewItem.appendChild(name);
-                trackAttachmentPreview(file, previewItem);
-                imagePreviews.appendChild(previewItem);
                 attachedFiles.push(file);
+                appendTextAttachmentPreview(file, imagePreviews);
             } else {
                 // Image: compress before preview
                 const processed = await maybeCompressImage(file);
@@ -1025,12 +1112,7 @@ async function handleFileSelect(event) {
 
                 const reader = new FileReader();
                 reader.onload = function (e) {
-                    if (!attachmentIsStillQueued(processed)) return;
-                    const img = document.createElement('img');
-                    img.src = e.target.result;
-                    img.className = 'preview-image';
-                    trackAttachmentPreview(processed, img);
-                    imagePreviews.appendChild(img);
+                    appendImageAttachmentPreview(processed, e.target.result, imagePreviews);
                 };
                 reader.onerror = function (e) {
                     console.error('Error reading file:', e);
@@ -1053,7 +1135,7 @@ async function handleFileSelect(event) {
         compressionInProgress--;
     }
 
-    if (attachedFiles.length > 0) {
+    if (imagePreviews && imagePreviews.children.length > 0) {
         imagePreviews.classList.remove('hidden');
     }
     document.getElementById('message-text').focus();

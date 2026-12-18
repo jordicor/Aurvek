@@ -52,7 +52,7 @@ from tools.tts import (
 from tools.tts_config import get_tts_profile
 from user_languages import load_user_preferred_languages
 
-from chat.services.localization import chat_text, chat_error
+from chat.services.localization import chat_text, chat_error, chat_translator
 
 router = APIRouter()
 manager = ConnectionManager()
@@ -212,7 +212,10 @@ async def get_tts_audio_endpoint(request: Request, current_user: User = Depends(
         else:
             voice = await resolve_playback_voice(None)
 
-        text_processed = await asyncio.to_thread(process_text_for_tts, text)
+        ann_label = chat_translator(current_user).t("exports.annotation_label")
+        text_processed = await asyncio.to_thread(
+            process_text_for_tts, text, annotation_label=ann_label
+        )
         profile = await get_tts_profile("webchat")
         hash_digest = get_tts_cache_digest(text_processed, voice, profile, cache_scope=f"user:{current_user.id}")
         _, full_path_opus = get_file_path(hash_digest)

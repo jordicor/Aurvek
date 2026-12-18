@@ -15,9 +15,14 @@ from audio_decode import decode_bounded_audio
 from pydub import AudioSegment
 
 # Import necessary functions from tts.py
+from chat.services.annotations import (
+    format_annotations_for_plain_text,
+    has_annotations_column,
+)
 from tools.tts import (
     get_tts_generator_for_voice,
     insert_tts_break,
+    process_plain_text,
     process_text_for_tts,
 )
 from tools.tts_config import get_tts_profile, format_to_pydub
@@ -362,7 +367,12 @@ async def _prepare_message_audio(
         [], Awaitable[tuple[CanonicalVoice, CanonicalVoice]]
     ] | None = None,
     phone_recordings: dict[int, _OriginalAudioSource] | None = None,
+    ui_language: str = "en",
 ) -> tuple[list[_PreparedMessageAudio], dict[str, int]]:
+    translator = Translator(ui_language)
+    ann_label = translator.t("exports.annotation_label")
+    selected_label = translator.t("exports.annotation_selected_text")
+    comment_label = translator.t("exports.annotation_user_comment")
     prepared: list[_PreparedMessageAudio] = []
     characters_by_provider: dict[str, int] = {}
     reused_original_seconds = 0.0
@@ -432,7 +442,24 @@ async def _prepare_message_audio(
                 message_id,
             )
 
-        text = process_text_for_tts(message["message"])
+        text = process_text_for_tts(message["message"], annotation_label=ann_label)
+        if message["type"] == "user":
+            raw_annotations = (
+                message["annotations_json"]
+                if "annotations_json" in message.keys()
+                else None
+            )
+            if raw_annotations:
+                ann_text = format_annotations_for_plain_text(
+                    raw_annotations,
+                    annotation_label=ann_label,
+                    selected_label=selected_label,
+                    comment_label=comment_label,
+                )
+                if ann_text:
+                    ann_text = process_plain_text(ann_text, annotation_label=ann_label)
+                if ann_text:
+                    text = f"{ann_text}. {text}" if text.strip() else ann_text
         if not text:
             continue
         if bot_voice is None or user_voice is None:
@@ -576,8 +603,13 @@ async def generate_and_save_mp3(conversation_id: int, user_id: int, is_admin: bo
                 return
 
         # Get messages
-        query_messages = """
-            SELECT id, date, message, type FROM messages
+        annotations_select = (
+            "annotations_json"
+            if await has_annotations_column(conn)
+            else "NULL AS annotations_json"
+        )
+        query_messages = f"""
+            SELECT id, date, message, type, {annotations_select} FROM messages
             WHERE conversation_id = ?
             ORDER BY id ASC, date ASC
         """
@@ -613,6 +645,7 @@ async def generate_and_save_mp3(conversation_id: int, user_id: int, is_admin: bo
         user_voice=None,
         voice_resolver=resolve_export_voices,
         phone_recordings=phone_recordings,
+        ui_language=ui_language,
     )
 
     if not prepared_messages:

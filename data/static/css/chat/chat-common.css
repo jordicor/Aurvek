@@ -2065,6 +2065,96 @@ pre.code-block-collapsed {
     text-overflow: ellipsis;
     white-space: nowrap;
 }
+
+/* Staged attachment previews with individual remove ("X") button */
+#image-previews .attachment-preview-item {
+    position: relative;
+    flex-shrink: 0;
+    overflow: visible;
+}
+
+#image-previews .attachment-preview-item:last-child {
+    margin-right: 4px;
+}
+
+#image-previews .attachment-preview-image {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 36px;
+    border-radius: 8px;
+}
+
+#image-previews .attachment-preview-image img.preview-image {
+    display: block;
+    width: auto;
+    height: auto;
+    max-width: 96px;
+    max-height: 62px;
+    object-fit: cover;
+    margin: 0;
+}
+
+@media (max-width: 768px) {
+    #image-previews .attachment-preview-image img.preview-image {
+        max-width: 76px;
+        max-height: 52px;
+    }
+}
+
+#image-previews .attachment-preview-remove {
+    position: absolute;
+    top: -7px;
+    right: -7px;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: 1.5px solid rgba(255, 255, 255, 0.88);
+    border-radius: 50%;
+    background: rgba(24, 26, 36, 0.92);
+    color: #ffffff;
+    font-size: 11px;
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    z-index: 2;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+    transition: background-color 0.15s ease, transform 0.12s ease, border-color 0.15s ease;
+}
+
+#image-previews .attachment-preview-remove i {
+    color: #ffffff !important;
+}
+
+#image-previews .attachment-preview-remove::after {
+    content: '';
+    position: absolute;
+    inset: -5px;
+}
+
+#image-previews .attachment-preview-remove:hover:not(:disabled) {
+    background: #dc3545;
+    border-color: #ffffff;
+    transform: scale(1.08);
+}
+
+#image-previews .attachment-preview-remove:focus-visible {
+    background: #dc3545;
+    border-color: #ffffff;
+    outline: 2px solid var(--accent, #8ea1e1);
+    outline-offset: 2px;
+}
+
+#image-previews .attachment-preview-remove:active:not(:disabled) {
+    transform: scale(0.95);
+}
+
+#image-previews .attachment-preview-remove:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
 .conversation-channel-badges {
     display: inline-flex;
     align-items: center;

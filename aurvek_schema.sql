@@ -25,6 +25,13 @@ INSERT INTO SERVICES (id, name, unit, cost_per_unit, type) VALUES
     (15, 'VIDEO-VEO-3.1-STANDARD-8S-720P', 'video', 3.20, 'Video'),
     (16, 'VIDEO-VEO-3.1-LITE-8S-720P', 'video', 0.40, 'Video');
 
+-- Nano Banana 3 keeps the previous fixed user tariff; provider tokens are separate.
+INSERT INTO SERVICES (name, unit, cost_per_unit, type) VALUES
+    ('IMAGE-GEMINI-NANO-BANANA-3-1K', 'image', 0.039, 'Images'),
+    ('IMAGE-GEMINI-NANO-BANANA-3-2K', 'image', 0.0585, 'Images'),
+    ('IMAGE-GEMINI-NANO-BANANA-3-4K', 'image', 0.131625, 'Images'),
+    ('IMAGE-GEMINI-NANO-BANANA-3-8K', 'image', 0.394875, 'Images');
+
 CREATE TABLE VOICES (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
@@ -264,6 +271,7 @@ CREATE TABLE MESSAGES (
     output_tokens_used INTEGER DEFAULT 0, is_bookmarked INTEGER DEFAULT (0),
     llm_id INTEGER DEFAULT NULL REFERENCES LLM(id),
     citations_json TEXT,
+    annotations_json TEXT DEFAULT NULL,
     thread_id INTEGER DEFAULT NULL REFERENCES SCRATCHPAD_THREADS(id) ON DELETE SET NULL,
     FOREIGN KEY (conversation_id) REFERENCES CONVERSATIONS(id),
     FOREIGN KEY (user_id) REFERENCES USERS(id)
@@ -282,7 +290,10 @@ CREATE TABLE SCRATCHPAD_THREADS (
     extracted_to_conversation_id INTEGER DEFAULT NULL
         REFERENCES CONVERSATIONS(id) ON DELETE SET NULL,
     extracted_at TIMESTAMP DEFAULT NULL,
-    extracted_chat_name TEXT DEFAULT NULL
+    extracted_chat_name TEXT DEFAULT NULL,
+    thread_number INTEGER DEFAULT NULL,
+    prompt_id INTEGER DEFAULT NULL
+        REFERENCES PROMPTS(id) ON DELETE SET NULL
 );
 
 CREATE INDEX idx_scratchpad_threads_activity
@@ -292,6 +303,12 @@ CREATE INDEX idx_scratchpad_threads_created
 CREATE INDEX idx_scratchpad_threads_extracted_to
     ON SCRATCHPAD_THREADS(extracted_to_conversation_id)
     WHERE extracted_to_conversation_id IS NOT NULL;
+CREATE UNIQUE INDEX idx_scratchpad_threads_number
+    ON SCRATCHPAD_THREADS(conversation_id, thread_number)
+    WHERE thread_number IS NOT NULL;
+CREATE INDEX idx_scratchpad_threads_prompt
+    ON SCRATCHPAD_THREADS(prompt_id)
+    WHERE prompt_id IS NOT NULL;
 CREATE INDEX idx_messages_thread
     ON MESSAGES(thread_id, id) WHERE thread_id IS NOT NULL;
 

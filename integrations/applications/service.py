@@ -39,6 +39,8 @@ class ApplicationService:
             await connection.executescript(HANDOFF_SCHEMA)
             from .http_tools_schema import SCHEMA as HTTP_TOOLS_SCHEMA
             await connection.executescript(HTTP_TOOLS_SCHEMA)
+            from .background import SCHEMA as BACKGROUND_SCHEMA
+            await connection.executescript(BACKGROUND_SCHEMA)
             from .memory_schema import SCHEMA as MEMORY_SCHEMA
             await connection.executescript(MEMORY_SCHEMA)
             from .channel_schema import initialize_channel_schema

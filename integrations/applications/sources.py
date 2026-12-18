@@ -125,13 +125,17 @@ class ApplicationSourceService:
         async with self.store.connection(readonly=True) as connection:
             await connection.execute("BEGIN")
             scope = await self._scope(connection, identity, conversation_id, context_ref)
-            size = await _one(connection, """SELECT COUNT(*) AS message_count,
-                COALESCE(SUM(LENGTH(CAST(message AS BLOB))),0) AS content_bytes
+            from chat.services.annotations import has_annotations_column
+            has_ann = await has_annotations_column(connection)
+            ann_bytes_expr = "+COALESCE(LENGTH(CAST(annotations_json AS BLOB)),0)" if has_ann else ""
+            ann_select = ",annotations_json" if has_ann else ""
+            size = await _one(connection, f"""SELECT COUNT(*) AS message_count,
+                COALESCE(SUM(LENGTH(CAST(message AS BLOB)){ann_bytes_expr}),0) AS content_bytes
                 FROM MESSAGES WHERE conversation_id=? AND user_id=?""",
                 (conversation_id, scope.user_id))
             if size["message_count"] > SNAPSHOT_MAX_MESSAGES or size["content_bytes"] > SNAPSHOT_MAX_BYTES:
                 raise EmbedError("source_snapshot_too_large", 413)
-            cursor = await connection.execute("""SELECT id,message,type,date,llm_id
+            cursor = await connection.execute(f"""SELECT id,message,type,date,llm_id{ann_select}
                 FROM MESSAGES WHERE conversation_id=? AND user_id=? ORDER BY id""",
                 (conversation_id, scope.user_id))
             items, revisions = [], []
@@ -140,6 +144,8 @@ class ApplicationSourceService:
                 records = [dict(row) for row in rows]
                 projected = await self._messages(connection, scope, records)
                 for original, item in zip(records, projected, strict=True):
+                    if original.get("annotations_json") is None:
+                        original.pop("annotations_json", None)
                     # Include the stored row as well as its authorized projection:
                     # changes to unavailable media syntax must also invalidate it.
                     item["revision"] = _revision({"stored": original, "source": item})
@@ -173,7 +179,9 @@ class ApplicationSourceService:
             after = _after(cursor, scope, kind)
             args = (conversation_id, scope.user_id)
             if kind == "messages":
-                rows = await (await connection.execute("""SELECT id,message,type,date,llm_id
+                from chat.services.annotations import has_annotations_column
+                ann_select = ",annotations_json" if await has_annotations_column(connection) else ""
+                rows = await (await connection.execute(f"""SELECT id,message,type,date,llm_id{ann_select}
                     FROM MESSAGES WHERE conversation_id=? AND user_id=? AND id>?
                     ORDER BY id LIMIT ?""", (*args, after, limit + 1))).fetchall()
                 items = await self._messages(connection, scope, [dict(row) for row in rows[:limit]])
@@ -327,14 +335,54 @@ class ApplicationSourceService:
             history = await load_phone_history_page(current_connection, conversation_id=scope.conversation_id,
                 owner_user_id=scope.user_id, message_ids=ids, newest_page=False)
             phone = history.message_metadata
+        from chat.services.annotations import deserialize_annotations, format_message_with_annotations
         result = []
         for row in rows:
             mid = row["id"]
             provenance = metadata.get(mid)
+            sanitized_content = sanitize(contents[mid], mid)
+            raw_annotations_json = row.get("annotations_json")
+            sanitized_annotations = None
+            if row["type"] == "user" and raw_annotations_json:
+                parsed_ann = deserialize_annotations(raw_annotations_json)
+                if parsed_ann:
+                    sanitized_annotations = [
+                        {
+                            **entry,
+                            "selected_text": sanitize(entry.get("selected_text", ""), mid),
+                            "comment": sanitize(entry.get("comment", ""), mid),
+                        }
+                        for entry in parsed_ann
+                    ]
+                    if isinstance(sanitized_content, str):
+                        sanitized_content = format_message_with_annotations(
+                            sanitized_content, sanitized_annotations
+                        )
+                    elif isinstance(sanitized_content, list):
+                        text_idx = next(
+                            (i for i, p in enumerate(sanitized_content) if isinstance(p, dict) and p.get("type") == "text"),
+                            None,
+                        )
+                        if text_idx is not None:
+                            sanitized_content = list(sanitized_content)
+                            sanitized_content[text_idx] = {
+                                **sanitized_content[text_idx],
+                                "text": format_message_with_annotations(
+                                    str(sanitized_content[text_idx].get("text", "")),
+                                    sanitized_annotations,
+                                ),
+                            }
+                        else:
+                            sanitized_content = list(sanitized_content) + [{
+                                "type": "text",
+                                "text": format_message_with_annotations("", sanitized_annotations),
+                            }]
             item = {"source_ref": f"message:{mid}", "message_id": mid, "role": row["type"],
-                    "content": sanitize(contents[mid], mid), "created_at": row["date"], "llm_id": row["llm_id"],
+                    "content": sanitized_content, "created_at": row["date"], "llm_id": row["llm_id"],
                     "provenance": {"origin": provenance.origin, "perception": provenance.perception} if provenance else None,
                     "files": [_attachment_item(value) for value in attachments.values() if value["message_id"] == mid]}
+            if sanitized_annotations:
+                item["annotations"] = sanitized_annotations
             if mid in voices:
                 item["transcription"] = voices[mid]
             info = phone.get(mid, {})

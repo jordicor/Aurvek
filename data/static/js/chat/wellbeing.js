@@ -1,213 +1,150 @@
 (function() {
     'use strict';
 
-    const STATUS_INTERVAL_MS = 60000;
-    const ACTIVITY_POST_MIN_INTERVAL_MS = 60000;
-    const DEFAULT_IDLE_GAP_MINUTES = 25;
+    const SAMPLE_MS = 60000;
     const PAUSE_MINUTES = 5;
-    const REAL_ACTIVITY_EVENTS = [
-        'mousemove',
-        'mousedown',
-        'keydown',
-        'input',
-        'click',
-        'scroll',
-        'touchstart',
-        'wheel'
-    ];
+    // A scroll event can also come from the chat rendering the assistant's reply.
+    const INPUTS = ['mousedown', 'keydown', 'input', 'click', 'touchstart', 'wheel'];
 
-    let statusTimer = null;
-    let idleTimer = null;
-    let pauseTimer = null;
-    let modalInstance = null;
-    let modalShowing = false;
-    let lastShownKey = null;
     let latestStatus = null;
     let lastInteractionAt = 0;
     let lastActivitySentAt = 0;
-    let afkReported = false;
+    let wakeTimer;
+    let modalInstance = null;
+    let dialogStatus = null;
+    let claiming = false;
 
     function isEligible() {
         return !window.admin_view && window.user_id && typeof window.currentConversationId !== 'undefined';
-    }
-
-    function request(url, options) {
-        const fetcher = typeof window.secureFetch === 'function' ? window.secureFetch : window.fetch;
-        return fetcher(url, {
-            credentials: 'include',
-            ...options,
-            headers: {
-                'Content-Type': 'application/json',
-                ...(options && options.headers ? options.headers : {})
-            }
-        });
-    }
-
-    function currentConversation() {
-        const id = window.currentConversationId;
-        return id === null || id === undefined || id === '' ? null : Number(id);
     }
 
     function hasWindowFocus() {
         return document.visibilityState === 'visible' && (!document.hasFocus || document.hasFocus());
     }
 
-    function idleTimeoutMs() {
-        const configured = latestStatus && Number(latestStatus.idle_gap_minutes);
-        const minutes = Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_IDLE_GAP_MINUTES;
-        return minutes * 60 * 1000;
-    }
-
-    function hasRecentInteraction(now) {
-        const ref = now || Date.now();
-        return lastInteractionAt > 0 && ref - lastInteractionAt < idleTimeoutMs();
-    }
-
-    function hasExternalActiveUse() {
-        return Boolean(window.WellbeingVoiceActive);
+    function inCall() {
+        return window.WellbeingVoiceActive === true
+            || document.getElementById('native-live-start')?.dataset.active === 'true';
     }
 
     function isClientActive() {
-        return hasWindowFocus() && (hasExternalActiveUse() || hasRecentInteraction());
+        return hasWindowFocus() && (inCall() || (lastInteractionAt > 0 && Date.now() - lastInteractionAt < SAMPLE_MS));
     }
 
-    function scheduleIdleCheck() {
-        if (idleTimer) {
-            clearTimeout(idleTimer);
-            idleTimer = null;
-        }
-        if (!hasWindowFocus() || hasExternalActiveUse() || lastInteractionAt <= 0) {
-            return;
-        }
-
-        const remaining = idleTimeoutMs() - (Date.now() - lastInteractionAt);
-        idleTimer = setTimeout(function() {
-            if (!hasWindowFocus() || hasExternalActiveUse()) {
-                return;
-            }
-            if (!hasRecentInteraction()) {
-                reportInactive('client_idle');
-                return;
-            }
-            scheduleIdleCheck();
-        }, Math.max(1000, remaining + 250));
+    function canShow() {
+        return isClientActive() && !inCall()
+            && document.getElementById('send-button')?.dataset.streaming !== 'true'
+            && !document.querySelector('dialog[open], .modal.show, #voice-overlay:not(.hidden)');
     }
 
-    function buildClientMetadata(extra) {
-        return {
-            client_active: isClientActive(),
-            visibility_state: document.visibilityState,
-            window_focused: hasWindowFocus(),
-            last_interaction_at: lastInteractionAt ? new Date(lastInteractionAt).toISOString() : null,
-            ...(extra || {})
-        };
+    function closeDialog() {
+        dialogStatus = null;
+        modalInstance?.hide();
+    }
+
+    function applyStatus(status) {
+        if (latestStatus && status.server_time < latestStatus.server_time) return;
+        latestStatus = status;
+        if (dialogStatus && (status.active_pause || status.snoozed_until
+                || status.session?.id !== dialogStatus.session.id
+                || status.session.last_reminder_at !== dialogStatus.session.last_reminder_at
+                || status.session.current_severity !== dialogStatus.session.current_severity
+                || ['disabled_by_admin', 'disabled_by_user', 'intense_disabled_by_user'].includes(status.reminder.reason))) {
+            closeDialog();
+        }
+
+        // Do not overwrite disabled states owned by streaming, permissions or locks.
+        const form = document.getElementById('form-message');
+        if (form) form.inert = status.active_pause && document.getElementById('send-button')?.dataset.streaming !== 'true';
+        const notice = document.getElementById('wellbeingPauseStatus');
+        if (notice) {
+            notice.hidden = !status.active_pause;
+            if (status.active_pause) {
+                notice.textContent = AurvekI18n.t('chat_widgets.wellbeing.paused_until', {
+                    time: new Date(status.pause_until).toLocaleTimeString(AurvekI18n.locale)
+                });
+            }
+        }
+
+        clearTimeout(wakeTimer);
+        const until = status.active_pause ? status.pause_until : status.reminder.snoozed_until;
+        if (until) {
+            // Both timestamps come from the server, independent of the device clock.
+            const delay = Math.max(1000, Date.parse(until) - Date.parse(status.server_time) + 250);
+            wakeTimer = setTimeout(async () => {
+                if (status.active_pause) {
+                    if (!await recordAction('pause_completed', status)) await fetchStatus();
+                } else if (isClientActive()) {
+                    await fetchStatus();
+                }
+            }, delay);
+        }
+    }
+
+    async function request(path, body) {
+        if (!isEligible()) return null;
+        const fetcher = window.secureFetch || window.fetch;
+        try {
+            const response = await fetcher('/api/wellbeing/' + path, {
+                credentials: 'include',
+                cache: 'no-store',
+                ...(body && {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({conversation_id: Number(window.currentConversationId) || null, ...body})
+                })
+            });
+            if (!response?.ok) return null;
+            const status = await response.json();
+            applyStatus(status);
+            return status;
+        } catch (error) {
+            console.debug('Wellbeing request failed:', error);
+            return null;
+        }
     }
 
     async function fetchStatus() {
-        if (!isEligible()) return;
-        const params = new URLSearchParams();
-        const conversationId = currentConversation();
-        if (conversationId) params.set('conversation_id', conversationId);
-        params.set('client_active', isClientActive() ? '1' : '0');
-
-        try {
-            const response = await request('/api/wellbeing/status?' + params.toString(), { method: 'GET' });
-            if (!response || !response.ok) return;
-            latestStatus = await response.json();
-            applyPauseState(latestStatus);
-            maybeShowReminder(latestStatus);
-            scheduleIdleCheck();
-        } catch (error) {
-            console.debug('Wellbeing status check failed:', error);
-        }
+        const status = await request('status?client_active=' + (isClientActive() ? '1' : '0'));
+        if (status) await maybeShowReminder();
     }
 
-    async function recordClientActivity(activityType, metadata) {
-        if (!isEligible()) return false;
-        const conversationId = currentConversation();
-        const payload = {
-            activity_type: activityType || 'user_interaction',
-            metadata: buildClientMetadata(metadata)
-        };
-        if (conversationId) {
-            payload.conversation_id = conversationId;
-        }
-
-        try {
-            const response = await request('/api/wellbeing/activity', {
-                method: 'POST',
-                body: JSON.stringify(payload)
-            });
-            if (!response || !response.ok) return false;
-            latestStatus = await response.json();
-            applyPauseState(latestStatus);
-            maybeShowReminder(latestStatus);
-            scheduleIdleCheck();
-            return true;
-        } catch (error) {
-            console.debug('Wellbeing activity update failed:', error);
-            return false;
-        }
+    async function recordClientActivity(activityType = 'user_interaction') {
+        const status = await request('activity', {activity_type: activityType});
+        if (status) await maybeShowReminder();
+        return Boolean(status);
     }
 
-    async function reportInactive(reason) {
-        if (!isEligible() || afkReported) return;
-        afkReported = true;
-        if (idleTimer) {
-            clearTimeout(idleTimer);
-            idleTimer = null;
-        }
-        const recorded = await recordClientActivity(reason || 'client_afk', {
-            reason: reason || 'client_afk'
-        });
-        if (!recorded) {
-            afkReported = false;
-        }
-    }
-
-    function markInteraction(eventType, shouldPost) {
-        if (!isEligible() || !hasWindowFocus()) return;
-        const now = Date.now();
-        lastInteractionAt = now;
-        afkReported = false;
-        scheduleIdleCheck();
-
-        if (!shouldPost || now - lastActivitySentAt < ACTIVITY_POST_MIN_INTERVAL_MS) {
-            return;
-        }
-        lastActivitySentAt = now;
-        recordClientActivity('user_interaction', { event_type: eventType || 'interaction' });
+    function reportInactive() {
+        lastInteractionAt = 0;
+        lastActivitySentAt = 0;
     }
 
     function handleActivityEvent(event) {
-        markInteraction(event && event.type, true);
+        if (!event.isTrusted || !hasWindowFocus() || event.target.closest?.('#wellbeingReminderModal')) return;
+        const now = Date.now();
+        lastInteractionAt = now;
+        if (now - lastActivitySentAt >= SAMPLE_MS) {
+            lastActivitySentAt = now;
+            recordClientActivity().then(ok => { if (!ok) lastActivitySentAt = 0; });
+        }
     }
 
-    async function recordAction(action, extra) {
-        const status = latestStatus || {};
-        const session = status.session || {};
-        const reminder = status.reminder || {};
-        try {
-            const response = await request('/api/wellbeing/events', {
-                method: 'POST',
-                body: JSON.stringify({
-                    action,
-                    session_id: session.id,
-                    conversation_id: currentConversation(),
-                    severity: reminder.severity || session.current_severity,
-                    threshold_key: reminder.threshold_key,
-                    threshold_value: reminder.threshold_value,
-                    observed_value: reminder.observed_value,
-                    ...(extra || {})
-                })
-            });
-            if (response && response.ok) {
-                latestStatus = await response.json();
-                applyPauseState(latestStatus);
-            }
-        } catch (error) {
-            console.debug('Wellbeing action failed:', error);
+    function recordAction(action, status, extra = {}) {
+        if (action === 'pause_completed') {
+            return request('events', {action, session_id: status.pause_session_id});
         }
+        const reminder = status.shown_reminder || status.reminder;
+        return request('events', {
+            action,
+            session_id: status.session.id,
+            metadata: {reminder_at: status.session.last_reminder_at},
+            severity: reminder.severity,
+            threshold_key: reminder.threshold_key,
+            threshold_value: reminder.threshold_value,
+            observed_value: reminder.observed_value,
+            ...extra
+        });
     }
 
     function ensureModal() {
@@ -215,9 +152,10 @@
         if (modal) return modal;
 
         modal = document.createElement('div');
-        modal.className = 'modal fade';
+        modal.className = 'modal';
         modal.id = 'wellbeingReminderModal';
         modal.tabIndex = -1;
+        modal.setAttribute('aria-labelledby', 'wellbeingReminderTitle');
         modal.setAttribute('aria-hidden', 'true');
         modal.innerHTML = `
             <div class="modal-dialog modal-dialog-centered">
@@ -227,11 +165,13 @@
                         <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
                     </div>
                     <div class="modal-body">
-                        <p class="mb-0" id="wellbeingReminderText"></p>
+                        <p class="mb-2" id="wellbeingReminderText"></p>
+                        <p class="small text-muted mb-0" id="wellbeingReminderReason"></p>
+                        <p class="text-danger mb-0" role="alert" id="wellbeingReminderError" hidden></p>
                     </div>
                     <div class="modal-footer">
-                        <button type="button" class="btn btn-outline-secondary" id="wellbeingContinueBtn"></button>
-                        <button type="button" class="btn btn-outline-primary" id="wellbeingSnoozeBtn">Remind me later</button>
+                        <button type="button" class="btn btn-outline-secondary" id="wellbeingContinueBtn" data-bs-dismiss="modal"></button>
+                        <button type="button" class="btn btn-outline-primary" id="wellbeingSnoozeBtn"></button>
                         <button type="button" class="btn btn-primary" id="wellbeingPauseBtn"></button>
                     </div>
                 </div>
@@ -246,13 +186,18 @@
         );
         modal.querySelector('.btn-close').setAttribute('aria-label', AurvekI18n.t('common.action.close'));
         modal.addEventListener('hidden.bs.modal', function() {
-            modalShowing = false;
+            const dismissed = dialogStatus;
+            dialogStatus = null;
+            modalInstance.dispose();
+            modalInstance = null;
+            if (dismissed) recordAction('reminder_dismissed', dismissed);
         });
         return modal;
     }
 
     function reminderTitle(severity) {
         if (severity === 'strong') return AurvekI18n.t('chat_widgets.wellbeing.title_strong');
+        if (severity === 'prolonged') return AurvekI18n.t('chat_widgets.wellbeing.title_prolonged');
         if (severity === 'intense') return AurvekI18n.t('chat_widgets.wellbeing.title_intense');
         return AurvekI18n.t('chat_widgets.wellbeing.title');
     }
@@ -261,6 +206,7 @@
         const defaultKeys = {
             notice_soft: 'chat_widgets.wellbeing.notice_soft',
             notice_intense: 'chat_widgets.wellbeing.notice_intense',
+            notice_prolonged: 'chat_widgets.wellbeing.notice_prolonged',
             notice_strong: 'chat_widgets.wellbeing.notice_strong'
         };
         const key = reminder && defaultKeys[reminder.text_key];
@@ -268,143 +214,77 @@
         return reminder?.text || AurvekI18n.t('chat_widgets.wellbeing.break_suggestion');
     }
 
-    async function maybeShowReminder(status) {
-        const reminder = status && status.reminder;
-        const session = status && status.session;
-        if (!isClientActive() || !reminder || !reminder.should_show || !session || modalShowing) return;
+    async function maybeShowReminder() {
+        if (claiming || modalInstance || !canShow()) return;
+        if (!dialogStatus) {
+            if (!latestStatus?.reminder.should_show) return;
+            claiming = true;
+            const claim = await recordAction('reminder_shown', latestStatus);
+            claiming = false;
+            if (!claim?.shown_reminder || claim.session.id !== latestStatus.session?.id
+                    || claim.session.last_reminder_at !== latestStatus.session.last_reminder_at) return;
+            dialogStatus = claim;
+            if (!canShow()) return;
+        }
 
-        const reminderKey = [
-            session.id,
-            reminder.severity,
-            reminder.mode || '',
-            reminder.requires_pause ? 'requires_pause' : 'optional',
-            reminder.threshold_key || '',
-            reminder.observed_value || ''
-        ].join(':');
-        if (reminderKey === lastShownKey) return;
-        lastShownKey = reminderKey;
-
+        const status = dialogStatus;
+        const reminder = status.shown_reminder;
         const modal = ensureModal();
         modal.querySelector('#wellbeingReminderTitle').textContent = reminderTitle(reminder.severity);
         modal.querySelector('#wellbeingReminderText').textContent = reminderText(reminder);
+        modal.querySelector('#wellbeingReminderReason').textContent = AurvekI18n.t(
+            'chat_widgets.wellbeing.active_duration', {minutes: AurvekI18n.formatNumber(reminder.observed_value)}
+        );
+        const error = modal.querySelector('#wellbeingReminderError');
+        error.hidden = true;
+        const snooze = modal.querySelector('#wellbeingSnoozeBtn');
+        const pause = modal.querySelector('#wellbeingPauseBtn');
+        const close = modal.querySelector('.btn-close');
+        const proceed = modal.querySelector('#wellbeingContinueBtn');
+        close.hidden = proceed.hidden = reminder.requires_pause;
+        snooze.hidden = !reminder.allow_snooze;
+        snooze.textContent = AurvekI18n.t('chat_widgets.wellbeing.remind_in_minutes', {count: reminder.snooze_minutes});
 
-        const continueBtn = modal.querySelector('#wellbeingContinueBtn');
-        const snoozeBtn = modal.querySelector('#wellbeingSnoozeBtn');
-        const pauseBtn = modal.querySelector('#wellbeingPauseBtn');
-        const closeBtn = modal.querySelector('.btn-close');
-
-        continueBtn.style.display = reminder.requires_pause ? 'none' : '';
-        closeBtn.style.display = reminder.requires_pause ? 'none' : '';
-        snoozeBtn.style.display = reminder.allow_snooze && !reminder.requires_pause ? '' : 'none';
-        snoozeBtn.textContent = AurvekI18n.t('chat_widgets.wellbeing.remind_in_minutes', {count: reminder.snooze_minutes || 10});
-
-        continueBtn.onclick = async function() {
-            markInteraction('wellbeing_continue', false);
-            await recordAction('reminder_dismissed');
-            modalInstance.hide();
-        };
-        closeBtn.onclick = async function() {
-            markInteraction('wellbeing_close', false);
-            await recordAction('reminder_dismissed');
-        };
-        snoozeBtn.onclick = async function() {
-            markInteraction('wellbeing_snooze', false);
-            await recordAction('reminder_snoozed', { snooze_minutes: reminder.snooze_minutes || 10 });
-            modalInstance.hide();
-        };
-        pauseBtn.onclick = async function() {
-            markInteraction('wellbeing_pause', false);
-            await recordAction('pause_started', { pause_minutes: PAUSE_MINUTES });
-            modalInstance.hide();
-        };
-
-        if (!isClientActive()) return;
-        await recordAction('reminder_shown');
-        modalShowing = true;
-        modalInstance = bootstrap.Modal.getOrCreateInstance(modal, {
+        async function respond(action, extra) {
+            snooze.disabled = pause.disabled = close.disabled = proceed.disabled = true;
+            const result = await recordAction(action, status, extra);
+            snooze.disabled = pause.disabled = close.disabled = proceed.disabled = false;
+            if (result) {
+                if (dialogStatus === status) closeDialog();
+            } else {
+                error.textContent = AurvekI18n.t('common.error.generic');
+                error.hidden = false;
+            }
+        }
+        snooze.onclick = () => respond('reminder_snoozed', {snooze_minutes: reminder.snooze_minutes});
+        pause.onclick = () => respond('pause_started', {pause_minutes: PAUSE_MINUTES});
+        modalInstance = new bootstrap.Modal(modal, {
             backdrop: reminder.requires_pause ? 'static' : true,
             keyboard: !reminder.requires_pause
         });
         modalInstance.show();
     }
 
-    function applyPauseState(status) {
-        const activePause = Boolean(status && status.active_pause);
-        const pauseUntil = status && status.pause_until ? new Date(status.pause_until).getTime() : null;
-        const controls = [
-            document.getElementById('message-text'),
-            document.getElementById('send-button'),
-            document.getElementById('chat-files'),
-            document.getElementById('plus-voice-call')
-        ].filter(Boolean);
-
-        controls.forEach(function(control) {
-            if (activePause) {
-                if (!control.dataset.wellbeingOriginalDisabled) {
-                    control.dataset.wellbeingOriginalDisabled = control.disabled ? '1' : '0';
-                }
-                control.disabled = true;
-            } else if (control.dataset.wellbeingOriginalDisabled) {
-                control.disabled = control.dataset.wellbeingOriginalDisabled === '1';
-                delete control.dataset.wellbeingOriginalDisabled;
-            }
-        });
-
-        if (pauseTimer) {
-            clearTimeout(pauseTimer);
-            pauseTimer = null;
-        }
-        if (activePause && pauseUntil) {
-            const delay = Math.max(1000, pauseUntil - Date.now() + 500);
-            pauseTimer = setTimeout(async function() {
-                await recordAction('pause_completed');
-                await fetchStatus();
-            }, delay);
-        }
-    }
-
-    function scheduleAfterSendCheck() {
-        markInteraction('message_submit', false);
-        setTimeout(fetchStatus, 2500);
-        setTimeout(fetchStatus, 8000);
-    }
-
-    function statusTick() {
-        if (hasExternalActiveUse()) {
-            recordClientActivity('voice_call_active', { source: 'voice_call' });
-            return;
-        }
-        fetchStatus();
-    }
-
     function init() {
         if (!isEligible()) return;
         fetchStatus();
-        statusTimer = setInterval(statusTick, STATUS_INTERVAL_MS);
-
-        REAL_ACTIVITY_EVENTS.forEach(function(eventName) {
-            document.addEventListener(eventName, handleActivityEvent, { passive: true, capture: true });
-        });
-
-        const form = document.getElementById('form-message');
-        if (form) {
-            form.addEventListener('submit', scheduleAfterSendCheck);
-        }
-        document.addEventListener('visibilitychange', function() {
-            if (document.visibilityState === 'visible') {
+        setInterval(() => {
+            if (document.getElementById('voice-status-icon')?.classList.contains('active')
+                    || document.getElementById('native-live-start')?.dataset.active === 'true') {
+                recordClientActivity('voice_call_active');
+            } else if (hasWindowFocus() && (dialogStatus || latestStatus?.active_pause || isClientActive())) {
                 fetchStatus();
-                scheduleIdleCheck();
-            } else {
-                reportInactive('visibility_hidden');
             }
+        }, SAMPLE_MS);
+
+        for (const name of INPUTS) {
+            document.addEventListener(name, handleActivityEvent, {passive: true, capture: true});
+        }
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState !== 'visible') reportInactive();
         });
-        window.addEventListener('blur', function() {
-            reportInactive('focus_lost');
-        });
-        window.addEventListener('focus', function() {
-            fetchStatus();
-            scheduleIdleCheck();
-        });
+        window.addEventListener('blur', reportInactive);
+        window.addEventListener('focus', fetchStatus);
     }
 
     window.WellbeingReminders = {
