@@ -41,7 +41,7 @@ async def live_recording(mock_db, monkeypatch, tmp_path):
         user=SimpleNamespace(id=1), request=None, check_identity=AsyncMock())
     session.model_id = 1
     session.settings = {"kind": "gemini_live", "model": {"model": "synthetic-live"},
-                        "conversation": {"prompt_id": 1}}
+                        "conversation": {"prompt_id": 1}, "scope": None}
     session.foreground = SimpleNamespace(context=ChannelContext())
     session.client = SimpleNamespace(_aurvek_internal_realtime_bridge=True, send_audio=AsyncMock())
     session.check_access = AsyncMock()

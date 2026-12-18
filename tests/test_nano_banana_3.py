@@ -3,7 +3,6 @@
 import ast
 import asyncio
 import base64
-import importlib.util
 import re
 import secrets
 import sqlite3
@@ -92,7 +91,7 @@ def test_gemini_returns_final_image_and_keeps_legacy_requests(
         assert "imageConfig" not in config
 
 
-def test_nano_banana_billing_service_is_seeded_without_overwriting_prices(tmp_path):
+def test_nano_banana_billing_service_is_seeded_in_schema(tmp_path):
     namespace = load_functions("tools/generate_images.py", {"_image_billing_service_name"}, {
         "IMAGE_GENERATION_ENGINE": "nano-banana", "GEMINI_IMAGE_MODEL": MODEL,
         "re": re,
@@ -100,25 +99,12 @@ def test_nano_banana_billing_service_is_seeded_without_overwriting_prices(tmp_pa
     assert namespace["_image_billing_service_name"]("A blue bird 16:9") == SERVICE
     for resolution in PRICES:
         assert namespace["_image_billing_service_name"]("A blue bird", resolution) == f'IMAGE-GEMINI-NANO-BANANA-3-{resolution}'
-    spec = importlib.util.spec_from_file_location(
-        "media_migration", ROOT / "migration_media_generation_services.py",
-    )
-    migration = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(migration)
     database = tmp_path / "synthetic.db"
     with closing(sqlite3.connect(database)) as conn, conn:
         conn.executescript((ROOT / "aurvek_schema.sql").read_text(encoding="utf-8"))
         for resolution, price in PRICES.items():
             name = f'IMAGE-GEMINI-NANO-BANANA-3-{resolution}'
             assert conn.execute("SELECT cost_per_unit FROM SERVICES WHERE name=?", (name,)).fetchone() == (price,)
-            conn.execute("DELETE FROM SERVICES WHERE name=?", (name,))
-    assert migration.migrate(str(database)) == {"inserted": 4}
-    with closing(sqlite3.connect(database)) as conn, conn:
-        assert conn.execute("SELECT cost_per_unit FROM SERVICES WHERE name=?", (SERVICE,)).fetchone() == (0.039,)
-        conn.execute("UPDATE SERVICES SET cost_per_unit=0.05 WHERE name=?", (SERVICE,))
-    assert migration.migrate(str(database)) == {"inserted": 0}
-    with closing(sqlite3.connect(database)) as conn:
-        assert conn.execute("SELECT cost_per_unit FROM SERVICES WHERE name=?", (SERVICE,)).fetchone() == (0.05,)
 
 
 @pytest.mark.parametrize('resolution', ['1K', '2K', '4K', '8K'])

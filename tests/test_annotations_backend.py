@@ -137,7 +137,6 @@ async def env(tmp_path, monkeypatch):
 
     from billing.earnings_ledger import credit_funding
     from file_storage import ensure_file_storage_schema
-    import migration_message_annotations
 
     async with connect() as conn:
         await ensure_file_storage_schema(conn)
@@ -145,13 +144,79 @@ async def env(tmp_path, monkeypatch):
         await credit_funding(conn, 1, 100.0, "test:opening:1")
         await conn.commit()
 
-    # Ensure FTS triggers include annotations_json for search tests.
+    # Ensure FTS triggers include annotations_json for search tests without importing private migrations.
+    fts_expr = """
+    trim(
+        CASE
+            WHEN json_valid(NEW.message)
+                 AND json_type(NEW.message) = 'array'
+                 AND EXISTS (
+                     SELECT 1
+                     FROM json_each(NEW.message)
+                     WHERE CASE WHEN type = 'object' THEN json_extract(value, '$.type') END
+                           IN ('text', 'image_url', 'video_url', 'document_url', 'text_file', 'image', 'audio_file')
+                 ) THEN
+                COALESCE(
+                    (SELECT group_concat(
+                        CASE WHEN type = 'object' THEN json_extract(value, '$.text') END,
+                        ' '
+                     )
+                     FROM json_each(NEW.message)
+                     WHERE CASE WHEN type = 'object' THEN json_extract(value, '$.type') END = 'text'),
+                    ''
+                )
+            ELSE COALESCE(NEW.message, '')
+        END
+        || CASE
+            WHEN NEW.annotations_json IS NOT NULL
+                 AND json_valid(NEW.annotations_json)
+                 AND json_type(NEW.annotations_json) = 'array' THEN
+                ' ' || COALESCE(
+                    (SELECT group_concat(
+                        CASE
+                            WHEN type = 'object' THEN
+                                trim(
+                                    COALESCE(json_extract(value, '$.selected_text'), '')
+                                    || ' '
+                                    || COALESCE(json_extract(value, '$.comment'), '')
+                                )
+                        END,
+                        ' '
+                     )
+                     FROM json_each(NEW.annotations_json)
+                     WHERE type = 'object'),
+                    ''
+                )
+            ELSE ''
+        END
+    )
+    """.strip()
     with sqlite3.connect(path) as conn:
         conn.execute(
             "CREATE VIRTUAL TABLE IF NOT EXISTS MESSAGES_FTS USING fts5(search_text, tokenize='unicode61')"
         )
+        conn.execute(
+            f"""
+            CREATE TRIGGER IF NOT EXISTS trg_messages_fts_insert
+            AFTER INSERT ON MESSAGES
+            BEGIN
+                INSERT INTO MESSAGES_FTS(rowid, search_text)
+                VALUES (NEW.id, {fts_expr});
+            END
+            """
+        )
+        conn.execute(
+            f"""
+            CREATE TRIGGER IF NOT EXISTS trg_messages_fts_update
+            AFTER UPDATE ON MESSAGES
+            BEGIN
+                DELETE FROM MESSAGES_FTS WHERE rowid = OLD.id;
+                INSERT INTO MESSAGES_FTS(rowid, search_text)
+                VALUES (NEW.id, {fts_expr});
+            END
+            """
+        )
         conn.commit()
-    migration_message_annotations.migrate(str(path))
 
     async def _allow_rate_limit(*_args, **_kwargs):
         return True

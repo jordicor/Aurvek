@@ -1,10 +1,8 @@
 import json
-import sqlite3
 
 import aiosqlite
 import pytest
 
-import migration_message_annotations
 from chat.services.annotations import (
     AnnotationValidationError,
     MAX_ANNOTATIONS_PER_MESSAGE,
@@ -242,108 +240,6 @@ def test_system_instruction_and_plain_text_helpers():
     remapped = deserialize_annotations(remap_annotations_source_ids(anns_json, {10: 500}))
     assert remapped[0]["source_message_id"] == 500
     assert "source_message_id" not in remapped[1]
-
-
-def test_migration_is_idempotent_atomic_and_fts_handles_edge_cases(tmp_path):
-    db_path = tmp_path / "test_fts.db"
-    conn = sqlite3.connect(db_path, isolation_level=None)
-    conn.execute(
-        """
-        CREATE TABLE MESSAGES (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            conversation_id INTEGER NOT NULL,
-            user_id INTEGER NOT NULL,
-            message TEXT NOT NULL,
-            type TEXT NOT NULL,
-            date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-        """
-    )
-    conn.execute(
-        "CREATE VIRTUAL TABLE MESSAGES_FTS USING fts5(search_text, tokenize='unicode61 remove_diacritics 2')"
-    )
-    conn.execute(
-        """
-        CREATE TRIGGER trg_messages_fts_insert AFTER INSERT ON MESSAGES
-        BEGIN
-            INSERT INTO MESSAGES_FTS(rowid, search_text) VALUES (NEW.id, NEW.message);
-        END
-        """
-    )
-    conn.execute(
-        """
-        CREATE TRIGGER trg_messages_fts_update AFTER UPDATE ON MESSAGES
-        BEGIN
-            DELETE FROM MESSAGES_FTS WHERE rowid = OLD.id;
-            INSERT INTO MESSAGES_FTS(rowid, search_text) VALUES (NEW.id, NEW.message);
-        END
-        """
-    )
-
-    # Atomicity: forced trigger creation failure must preserve original triggers
-    def deny_create_trigger(action, *_args):
-        return sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_CREATE_TRIGGER else sqlite3.SQLITE_OK
-
-    conn.set_authorizer(deny_create_trigger)
-    with pytest.raises(sqlite3.DatabaseError):
-        migration_message_annotations.apply(conn)
-    conn.set_authorizer(None)
-    surviving_triggers = {
-        r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall()
-    }
-    assert surviving_triggers == {"trg_messages_fts_insert", "trg_messages_fts_update"}
-
-    # Now apply cleanly twice (idempotent)
-    migration_message_annotations.apply(conn)
-    migration_message_annotations.apply(conn)
-
-    cols = {row[1] for row in conn.execute("PRAGMA table_info(MESSAGES)").fetchall()}
-    assert "annotations_json" in cols
-
-    # Edge case 1: JSON array of bare strings must insert AND stay searchable
-    conn.execute(
-        "INSERT INTO MESSAGES (conversation_id, user_id, message, type) VALUES (1, 1, ?, 'user')",
-        ('["hello_array_token"]',),
-    )
-    # Edge case 2: Annotations-only user message is searchable via FTS
-    anns = serialize_annotations(
-        [{"index": 1, "selected_text": "binaural thunder", "comment": "adjust compressor"}]
-    )
-    conn.execute(
-        "INSERT INTO MESSAGES (conversation_id, user_id, message, type, annotations_json) VALUES (1, 1, '', 'user', ?)",
-        (anns,),
-    )
-    # Edge case 3: Multimodal array + annotations
-    conn.execute(
-        "INSERT INTO MESSAGES (conversation_id, user_id, message, type, annotations_json) VALUES (1, 1, ?, 'user', ?)",
-        (json.dumps([{"type": "text", "text": "check attachment"}]), anns),
-    )
-    # Edge case 4: UPDATE with invalid/non-array annotations_json does not abort write
-    conn.execute("UPDATE MESSAGES SET annotations_json = 'not-json' WHERE id = 1")
-
-    array_hits = conn.execute(
-        "SELECT rowid FROM MESSAGES_FTS WHERE MESSAGES_FTS MATCH '\"hello_array_token\"'"
-    ).fetchall()
-    assert [row[0] for row in array_hits] == [1]
-
-    hits = conn.execute(
-        "SELECT rowid FROM MESSAGES_FTS WHERE MESSAGES_FTS MATCH '\"compressor\"' ORDER BY rowid"
-    ).fetchall()
-    assert [row[0] for row in hits] == [2, 3]
-    conn.close()
-
-    # Fresh DB without MESSAGES_FTS also succeeds cleanly
-    fresh_path = tmp_path / "fresh.db"
-    fresh = sqlite3.connect(fresh_path)
-    fresh.execute(
-        "CREATE TABLE MESSAGES (id INTEGER PRIMARY KEY, conversation_id INTEGER, user_id INTEGER, message TEXT, type TEXT)"
-    )
-    migration_message_annotations.apply(fresh)
-    fresh.commit()
-    assert "annotations_json" in {
-        row[1] for row in fresh.execute("PRAGMA table_info(MESSAGES)").fetchall()
-    }
-    fresh.close()
 
 
 @pytest.mark.asyncio

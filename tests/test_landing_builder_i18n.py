@@ -268,10 +268,14 @@ async def test_wizard_routes_run_stored_job_with_fake_runner_and_language(
 
     def runner(command, **kwargs):
         calls.append(kwargs)
-        assert Path(kwargs['workspace']) == destination
+        workspace = Path(kwargs['workspace'])
+        assert workspace != destination
+        assert workspace.parent == (jobs.JOBS_DIR.resolve() / 'drafts')
         if target == 'welcome' or job_type == 'generate':
             assert 'English (US)' in kwargs['prompt']
-        page.write_text('<main>Generated page in English</main>', encoding='utf-8')
+        draft_page = workspace / page.relative_to(destination)
+        draft_page.parent.mkdir(parents=True, exist_ok=True)
+        draft_page.write_text('<main>Generated page in English</main>', encoding='utf-8')
         return subprocess.CompletedProcess(command, 0, stdout='', stderr='')
 
     monkeypatch.setattr(wizard, 'run_claude_in_sandbox', runner)
@@ -288,6 +292,7 @@ async def test_wizard_routes_run_stored_job_with_fake_runner_and_language(
     assert job['target'] == target
     assert job['pack_id'] == (20 if kind == 'pack' else None)
     assert job['files_created'] == [page.relative_to(destination).as_posix()]
+    assert page.read_text(encoding='utf-8') == '<main>Generated page in English</main>'
     assert len(calls) == 1
     async with connect() as conn:
         row = await (await conn.execute(

@@ -181,14 +181,14 @@ async def test_transcribe_preserves_bad_request_http_exception():
 @pytest.mark.asyncio
 async def test_transcribe_preserves_insufficient_balance(monkeypatch):
     class AudioUpload:
-        async def read(self):
-            return b"audio"
+        async def read(self, size=-1):
+            return b"audio" if size < 0 else b"audio"[:size]
 
     monkeypatch.setattr(voice_io, "get_browser", lambda user_agent: "chrome")
     monkeypatch.setattr(
-        voice_io.AudioSegment,
-        "from_file",
-        lambda *args, **kwargs: SimpleNamespace(duration_seconds=60),
+        voice_io,
+        "_decode_audio_duration",
+        lambda *args, **kwargs: 60,
     )
     monkeypatch.setattr(
         voice_io,

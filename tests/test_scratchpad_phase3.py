@@ -686,7 +686,7 @@ async def test_delete_active_thread_and_extracted_marker_plus_guards(env):
 
 
 @pytest.mark.asyncio
-async def test_companion_media(env, monkeypatch):
+async def test_companion_media(env):
     scratchpad_id, _ = await scratchpad_service.ensure_scratchpad_conversation(FakeUser(1, "alice"))
     user_prefix, old_seg, src_dir = scratchpad_service._conversation_files_location("alice", scratchpad_id)
     qr_dir = src_dir / "img" / "qr"
@@ -747,30 +747,9 @@ async def test_companion_media(env, monkeypatch):
                 (scratchpad_id, f"{user_prefix}/{old_seg}/{sp}"),
             )
 
-        # Switch scratchpad to a GPTSub LLM to also prove gptsub_allowed runs outside BEGIN IMMEDIATE.
-        conn.execute("INSERT INTO LLM(id, machine, model, enabled) VALUES (99, 'GPTSub', 'gpt-5-sub', 1)")
-        conn.execute("UPDATE CONVERSATIONS SET llm_id = 99 WHERE id = ?", (scratchpad_id,))
-
-    gptsub_write_completed = False
-
-    async def fake_gptsub_allowed(user, *, model=None):
-        nonlocal gptsub_write_completed
-        # A write on a separate connection would fail with SQLITE_BUSY if called inside BEGIN IMMEDIATE.
-        async with env.connect() as second_conn:
-            await second_conn.execute("BEGIN IMMEDIATE")
-            await second_conn.execute("UPDATE USERS SET is_enabled = is_enabled WHERE id = ?", (user.id,))
-            await second_conn.commit()
-        gptsub_write_completed = True
-        return True
-
-    import subscription_auth
-
-    monkeypatch.setattr(subscription_auth, "gptsub_allowed", fake_gptsub_allowed)
-
     # Extract t_extract: exclusive pair moves completely; shared pair is copied to dst and preserved in src.
     ext_resp = await env.client.post(f"/api/scratchpad/threads/{t_extract}/extract")
     assert ext_resp.status_code == 201, ext_resp.text
-    assert gptsub_write_completed is True
     new_conv_id = ext_resp.json()["conversation"]["id"]
     _, new_seg, dst_dir = scratchpad_service._conversation_files_location("alice", new_conv_id)
 

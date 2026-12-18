@@ -16,7 +16,7 @@ function node(id) {
     return nodes.get(id);
 }
 const form = node('packRegForm');
-for (const name of ['email', 'password', 'password_confirm', 'pack_id', 'public_id']) form[name] = node(name);
+for (const name of ['email', 'pack_id', 'public_id']) form[name] = node(name);
 form.pack_id.value = '42'; form.public_id.value = 'AbCd1234';
 let response = {ok: false, status: 400, data: {}}, throwNetwork = false;
 const location = {href: '', pathname: '/pack/AbCd1234/fixture/'};
@@ -35,17 +35,13 @@ async function submit() { await form.listeners.submit({preventDefault() {}}); }
 async function run() {
     await submit();
     assert.equal(node('regError').textContent, i18n.render('pack_public.fields_required'));
-    form.email.value = 'fixture@example.test'; form.password.value = 'short'; form.password_confirm.value = 'short';
-    await submit();
-    assert.equal(node('regError').textContent, i18n.render('account.password.error.min_length', {count:8}));
-    form.password.value = 'longpassword'; form.password_confirm.value = 'mismatch';
-    await submit();
-    assert.equal(node('regError').textContent, i18n.render('account.password.error.no_match'));
     assert.equal(requests.length, 0);
-    form.password_confirm.value = 'longpassword';
+    form.email.value = 'fixture@example.test';
     await submit();
     assert.equal(node('regError').textContent, i18n.render('auth.error.registration_failed'));
     let sent = JSON.parse(requests.at(-1).options.body);
+    assert.equal(sent.email, 'fixture@example.test');
+    assert.equal('password' in sent, false);
     assert.equal(sent.pack_id, 42); assert.equal(sent.public_id, 'AbCd1234');
     assert.equal(sent.ui_language, input.payload.language);
     response = {ok:true, status:200, data:{message:'Original <server> 日本語'}};

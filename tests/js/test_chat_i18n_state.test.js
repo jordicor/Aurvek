@@ -30,6 +30,7 @@ test('stream controls keep their action when their visible label changes', () =>
     const context = {
         document: { getElementById: () => button },
         window: { AurvekI18n: translator('ja'), AurvekEmbed: { syncSendControl: value => synced.push(value) } },
+        queueMicrotask,
         stopReceivingStream() {}, handleSendButtonClick() {},
     };
     vm.createContext(context);

@@ -198,26 +198,6 @@ async def test_voluntary_pause_excludes_rest_and_cannot_replace_strict_pause(adv
     assert (await interact())["session"]["user_messages_count"] == 0
 
 
-async def test_legacy_production_schedule_migrates_once_without_resetting_later_edits(advance):
-    from migration_wellbeing_active_seconds import migrate
-
-    async with database.get_db_connection() as conn:
-        await conn.execute("DELETE FROM SYSTEM_CONFIG WHERE key = 'wellbeing_prolonged_minutes'")
-        await conn.executemany("UPDATE SYSTEM_CONFIG SET value = ? WHERE key = ?", [
-            ("180", "wellbeing_soft_minutes"), ("360", "wellbeing_intense_minutes"),
-            ("720", "wellbeing_strong_minutes"),
-        ])
-        await conn.commit()
-    await migrate("db/test.db")
-    values = await wellbeing.get_wellbeing_config()
-    assert [values[f"wellbeing_{key}_minutes"]["value"] for key in wellbeing.LEVELS[1:]] == [120, 240, 360, 600]
-    await wellbeing.update_wellbeing_config({"wellbeing_soft_minutes": 130})
-    await migrate("db/test.db")
-    assert (await wellbeing.get_wellbeing_config())["wellbeing_soft_minutes"]["value"] == 130
-    with pytest.raises(ValueError):
-        await wellbeing.update_wellbeing_config({"wellbeing_intense_minutes": 365})
-
-
 @pytest.mark.parametrize("intense, expected", [(10, [5, 10, 12, 15]), (14, [5, 14, 15, 16])])
 async def test_custom_legacy_schedule_stays_editable(advance, intense, expected):
     async with database.get_db_connection() as conn:

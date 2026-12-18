@@ -99,6 +99,7 @@ function fixture(branch) {
         AurvekI18n: { t: key => translations[key] },
         FormGuard: { markClean: form => clean.push(form) },
         fetch: async () => ({ ok: true, json: async () => ({}) }),
+        secureFetch: (...args) => context.fetch(...args),
         setTimeout(callback, delay) { timeouts.push({ callback, delay }); },
         URLSearchParams,
         console,

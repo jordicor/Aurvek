@@ -15,8 +15,8 @@ const messagesRoute = fs.readFileSync(path.join(root, 'chat/routes/messages.py')
 const template = fs.readFileSync(path.join(root, 'templates/chat/chat.html'), 'utf8');
 
 test('normal message contract is enriched only when a telephone link exists', () => {
-    assert.match(messagesRoute, /phone_metadata = phone_history\.message_metadata\.get/);
-    assert.match(messagesRoute, /if phone_metadata is not None:\s*msg_data\.update\(phone_metadata\)/);
+    assert.match(messagesRoute, /phone_metadata=phone_history\.message_metadata/);
+    assert.match(messagesRoute, /msg_data\.update\(\(phone_metadata or \{\}\)\.get\(message_id, \{\}\)\)/);
     assert.match(messagesRoute, /if has_phone_history:\s*response_content\["phone_history"\]/);
     assert.match(chat, /message\.phone_call_id \? \{/);
     assert.match(chat, /phone_call_id: String\(message\.phone_call_id\)/);

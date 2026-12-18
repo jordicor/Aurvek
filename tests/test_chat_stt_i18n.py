@@ -9,8 +9,8 @@ from i18n import Translator
 
 
 class AudioUpload:
-    async def read(self):
-        return b"audio"
+    async def read(self, size=-1):
+        return b"audio" if size < 0 else b"audio"[:size]
 
 
 def _prepare_audio(monkeypatch):

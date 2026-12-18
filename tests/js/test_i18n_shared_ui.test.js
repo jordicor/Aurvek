@@ -152,7 +152,10 @@ function languageSelectorFixture(fetchResponse) {
         fetch(url, init) { requests.push({url, init}); return fetchResponse(); },
     };
     const context = vm.createContext({
-        window, document, localStorage: {setItem(key, value) { storage.set(key, value); }},
+        window, document, localStorage: {
+            setItem(key, value) { storage.set(key, value); },
+            removeItem(key) { storage.delete(key); },
+        },
         NotificationModal: {
             warning(title, message) { messages.push({type: 'warning', title, message}); },
             error(title, message) { messages.push({type: 'error', title, message}); },

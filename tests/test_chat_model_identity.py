@@ -443,8 +443,8 @@ def test_branch_payload_keeps_exact_llm_identity():
 @pytest.mark.asyncio
 async def test_message_send_requires_exact_model_identity_for_non_phone_inference(monkeypatch):
     class IdentityRow:
-        values = [0, 605, "GPT", "gpt-5.6-luna", "{}"]
-        names = {"model": "gpt-5.6-luna"}
+        values = [0, 605, "GPT", "gpt-5.6-luna", "{}", 1]
+        names = {"model": "gpt-5.6-luna", "llm_enabled": 1}
 
         def __getitem__(self, key):
             return self.names[key] if isinstance(key, str) else self.values[key]
@@ -463,7 +463,12 @@ async def test_message_send_requires_exact_model_identity_for_non_phone_inferenc
             return self.__aenter__().__await__()
 
         async def fetchone(self):
-            return None if "sqlite_master" in self.statement else IdentityRow()
+            if any(token in self.statement for token in ("sqlite_master", "APPLICATION_CONVERSATIONS", "EMBED_INTERVIEWS", "EMBED_CONVERSATIONS")):
+                return None
+            return IdentityRow()
+
+        async def fetchall(self):
+            return []
 
     class Connection:
         def execute(self, statement, *_args, **_kwargs):
@@ -497,6 +502,9 @@ async def test_message_send_requires_exact_model_identity_for_non_phone_inferenc
         expected_llm_id=None,
         multi_ai_models=None,
         attachment_refs=None,
+        thread_id=None,
+        scratchpad_prompt_id=None,
+        annotations=None,
     )
     payload = json.loads(response.body)
 
@@ -546,6 +554,9 @@ async def test_message_send_rejects_changed_or_disabled_model(
         expected_llm_id=expected_llm_id,
         multi_ai_models=None,
         attachment_refs=None,
+        thread_id=None,
+        scratchpad_prompt_id=None,
+        annotations=None,
     )
     payload = json.loads(response.body)
 
@@ -573,11 +584,12 @@ async def test_phone_active_web_turn_skips_inference_credentials_and_reasoning_g
     expected_llm_id,
 ):
     class IdentityRow:
-        values = [0, 605, "GPT", "gpt-5.6-luna", "{}"]
+        values = [0, 605, "GPT", "gpt-5.6-luna", "{}", 1]
         names = {
             "machine": "GPT",
             "model": "gpt-5.6-luna",
             "capabilities_json": "{}",
+            "llm_enabled": 1,
         }
 
         def __getitem__(self, key):
@@ -597,7 +609,12 @@ async def test_phone_active_web_turn_skips_inference_credentials_and_reasoning_g
             return self.__aenter__().__await__()
 
         async def fetchone(self):
-            return None if "sqlite_master" in self.statement else IdentityRow()
+            if any(token in self.statement for token in ("sqlite_master", "APPLICATION_CONVERSATIONS", "EMBED_INTERVIEWS", "EMBED_CONVERSATIONS")):
+                return None
+            return IdentityRow()
+
+        async def fetchall(self):
+            return []
 
     class Connection:
         def execute(self, statement, *_args, **_kwargs):
@@ -669,6 +686,9 @@ async def test_phone_active_web_turn_skips_inference_credentials_and_reasoning_g
         pdf_page_start=None,
         pdf_page_end=None,
         pdf_retry_token=None,
+        thread_id=None,
+        scratchpad_prompt_id=None,
+        annotations=None,
     )
 
     assert json.loads(response.body) == {"accepted": True}
@@ -743,8 +763,16 @@ async def test_runtime_model_admission_stops_before_provider_or_persistence(
         async def __aexit__(self, *_args):
             return False
 
+        def __await__(self):
+            return self.__aenter__().__await__()
+
         async def fetchone(self):
-            return None if "sqlite_master" in self.statement else row
+            if any(token in self.statement for token in ("sqlite_master", "APPLICATION_CONVERSATIONS", "EMBED_INTERVIEWS", "EMBED_CONVERSATIONS")):
+                return None
+            return row
+
+        async def fetchall(self):
+            return []
 
     class _Connection:
         def execute(self, _statement, _params=()):
@@ -824,6 +852,9 @@ async def test_multi_ai_rejects_disabled_selection_before_inference(monkeypatch)
     class Cursor:
         async def fetchone(self):
             return (0, 605, 1, "Comparison", None, None, 0, 0, 0, None, 0, 0, 0)
+
+        async def fetchall(self):
+            return []
 
     class Connection:
         async def execute(self, *_args):

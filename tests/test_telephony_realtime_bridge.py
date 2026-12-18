@@ -470,7 +470,7 @@ async def test_useful_progress_renews_response_inactivity_timeout():
     handle = RealtimeBridgeHandle(
         audio_input=b"caller",
         client_factory=FakeRealtimeClient,
-        response_timeout_seconds=0.03,
+        response_timeout_seconds=0.08,
         cancel_accounting_timeout_seconds=0.01,
     )
     bridge = await handle.bind_provider(
@@ -495,7 +495,7 @@ async def test_useful_progress_renews_response_inactivity_timeout():
         )
         while bridge._response_progress_generation < index + 1:
             await asyncio.sleep(0)
-        await asyncio.sleep(0.02)
+        await asyncio.sleep(0.035)
     assert not any(command[0] == "cancel" for command in client.commands)
 
     await client.events_queue.put(

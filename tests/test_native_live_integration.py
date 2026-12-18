@@ -172,6 +172,7 @@ def application_scope(env, monkeypatch, *, allow_tools=True, allow_search=False)
     monkeypatch.setattr(handoff.ApplicationHandoffService, "state", AsyncMock(return_value={"assistants": []}))
     monkeypatch.setattr(handoff, "handoff_context_message", AsyncMock(return_value=None))
     monkeypatch.setattr(http_tools.ApplicationHTTPToolService, "list_http_tools", AsyncMock(return_value=[]))
+    monkeypatch.setattr(http_tools.ApplicationHTTPToolService, "history_context", AsyncMock(return_value=[]))
     monkeypatch.setattr(context_budget, "model_input_token_limit", AsyncMock(return_value=128000))
 
 

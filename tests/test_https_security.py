@@ -39,11 +39,17 @@ def test_nginx_redirect_accepts_https_only_from_trusted_proxies():
     assert "default 1;" in rate_config
     assert "map $aurvek_redirect_to_https $aurvek_external_scheme" in rate_config
 
+    tls_headers = (
+        ROOT / "nginx" / "snippets" / "tls-security-headers.conf"
+    ).read_text(encoding="utf-8")
+    assert 'Strict-Transport-Security "max-age=31536000"' in tls_headers
+    assert "includeSubDomains" not in tls_headers
+
     for filename in ("aurvek-main.conf", "aurvek-cdn.conf"):
         config = (ROOT / "nginx" / filename).read_text(encoding="utf-8")
         assert "if ($aurvek_redirect_to_https)" in config
         assert "return 308 https://$host$request_uri;" in config
-        assert 'Strict-Transport-Security "max-age=31536000"' in config
+        assert "include {{SNIPPETS_PATH}}/tls-security-headers.conf;" in config
         assert "includeSubDomains" not in config
 
     for filename in (

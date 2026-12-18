@@ -6,7 +6,9 @@ const path = require('node:path');
 const test = require('node:test');
 
 const root = path.resolve(__dirname, '..', '..');
+const baseTemplate = fs.readFileSync(path.join(root, 'templates/base.html'), 'utf8');
 const template = fs.readFileSync(path.join(root, 'templates/settings.html'), 'utf8');
+const common = fs.readFileSync(path.join(root, 'common.py'), 'utf8');
 const settings = fs.readFileSync(path.join(root, 'data/static/js/settings.js'), 'utf8');
 const chat = fs.readFileSync(path.join(root, 'data/static/js/chat/chat.js'), 'utf8');
 const pageContext = fs.readFileSync(path.join(root, 'chat/services/page_context.py'), 'utf8');
@@ -58,7 +60,9 @@ test('Calls history shows friendly call facts and opens the owning conversation'
 });
 
 test('future scheduled calls appear above history and can be canceled safely', () => {
-    assert.match(template, /meta name="aurvek-csrf-token" content="\{\{ telephony_csrf_token \}\}"/);
+    assert.match(template, /\{%\s*extends\s+'base\.html'\s*%\}/);
+    assert.match(baseTemplate, /meta name="aurvek-csrf-token" content="\{\{ csrf_token \}\}"/);
+    assert.match(common, /"csrf_token": ensure_csrf_token\(request\)/);
     assert.match(app, /"telephony_csrf_token": ensure_csrf_token\(request\)/);
     assert.match(callsSource, /job\.status \|\| ''\)\.toLowerCase\(\) === 'scheduled'/);
     assert.match(callsSource, /!job.call_id/);
