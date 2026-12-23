@@ -4,6 +4,22 @@
  * Theme-specific colors still work via CSS variables.
  */
 
+.chat-day-separator {
+    display: block;
+    width: fit-content;
+    max-width: calc(100% - 2rem);
+    margin: 1rem auto;
+    padding: 0.3rem 0.85rem;
+    border: 1px solid var(--sidebar-border-color, var(--border-color));
+    border-radius: 1rem;
+    background: var(--chatbot-info-bg-color, var(--bg-secondary));
+    color: var(--text-primary);
+    font-size: 0.8125rem;
+    font-weight: 500;
+    line-height: 1.4;
+    text-align: center;
+}
+
 /* =============================================
    Chatbot Info Header - Flex Layout
    ============================================= */
@@ -41,11 +57,44 @@ button.chat-title-avatar:focus-visible {
     outline-offset: 3px;
 }
 
-@media (max-width: 767.98px) {
+@media (max-width: 768px) {
     .chatbot-info > .btn-toggle-sidebar {
         position: static;
+        z-index: auto;
         flex-shrink: 0;
         margin: 0 10px 0 0;
+    }
+}
+
+.model-dropdown-menu {
+    overflow-wrap: anywhere;
+}
+
+/* Anchor the menu to the full chat header on phones, including landscape. */
+@media (max-width: 768px), (max-height: 480px) {
+    .chatbot-info {
+        position: relative;
+    }
+
+    .chatbot-info:has(.model-dropdown-menu.show) {
+        z-index: 1000;
+    }
+
+    .chatbot-info .model-selector-container {
+        position: static;
+        transform: none;
+    }
+
+    .model-dropdown-menu {
+        width: calc(100% - 2rem);
+        min-width: 0;
+        margin-inline: auto;
+        max-height: calc(100svh - var(--chat-header-h, 70px) - 2rem);
+    }
+
+    .model-dropdown-menu.show {
+        display: flex;
+        flex-direction: column;
     }
 }
 
@@ -193,8 +242,14 @@ button.chat-title-avatar:focus-visible {
 
 /* Hide collapse button on mobile (not useful there) */
 @media (max-width: 768px) {
-    .btn-collapse-sidebar {
+    #sidebar .btn-collapse-sidebar {
         display: none;
+    }
+
+    #sidebar {
+        width: 80%;
+        min-width: 0;
+        max-width: 360px;
     }
 }
 
@@ -243,10 +298,65 @@ button.chat-title-avatar:focus-visible {
     margin-right: 10px;
 }
 
-/* =============================================
-   Desktop Collapsed State
-   ============================================= */
+/* Sidebar sizing is local to this browser. Keep space for the chat on small desktops. */
+#sidebar-resizer {
+    display: none;
+}
+
 @media (min-width: 769px) {
+    #sidebar, .skeleton-chat-sidebar {
+        width: var(--sidebar-width, 260px);
+        min-width: 240px;
+        max-width: min(560px, 100vw - 500px);
+        flex-shrink: 0;
+    }
+
+    #sidebar {
+        position: relative;
+    }
+
+    #window-chat {
+        min-width: 0;
+    }
+
+    .chatbot-info > .btn-toggle-sidebar {
+        display: none;
+    }
+
+    html:not(.sidebar-collapsed) #sidebar-resizer {
+        display: block;
+        position: absolute;
+        inset: 0 -5px 0 auto;
+        width: 10px;
+        cursor: col-resize;
+        touch-action: none;
+        z-index: 11;
+    }
+
+    #sidebar-resizer::after {
+        content: "";
+        position: absolute;
+        inset: 0 3px;
+        background: var(--accent, #5865f2);
+        opacity: 0;
+        transition: opacity 0.15s;
+    }
+
+    #sidebar-resizer:hover::after,
+    #sidebar-resizer:focus-visible::after,
+    #sidebar.resizing #sidebar-resizer::after {
+        opacity: 1;
+    }
+
+    #sidebar.resizing {
+        transition: none;
+        user-select: none;
+    }
+
+    html.sidebar-collapsed .skeleton-chat-sidebar {
+        display: none;
+    }
+
     html.sidebar-collapsed #sidebar {
         min-width: 0;
         max-width: 0;
@@ -386,21 +496,26 @@ button.chat-title-avatar:focus-visible {
     color: var(--accent, #5865F2);
 }
 
-/* + button on section headers (e.g. Folders) */
+/* Folder section controls */
 .btn-section-action {
     background: none;
     border: none;
     color: var(--text-muted, #9ea3b0);
     cursor: pointer;
-    font-size: 12px;
-    padding: 2px 6px;
-    border-radius: 4px;
-    margin-left: auto;
+    font-size: 14px;
+    width: 30px;
+    height: 30px;
+    border-radius: 5px;
     line-height: 1;
     transition: all 0.15s ease;
 }
 
-.btn-section-action:hover {
+#expand-folders-btn {
+    margin-left: auto;
+}
+
+.btn-section-action:hover,
+.btn-section-action[aria-pressed="true"] {
     color: var(--text-primary, #e0e0e8);
     background: rgba(128, 128, 128, 0.2);
 }
@@ -464,15 +579,84 @@ button.chat-title-avatar:focus-visible {
     border-color: rgba(128, 128, 128, 0.25);
 }
 
-/* Folders container - scrollable list showing ~5.5 collapsed folders */
+/* Scroll folders and their contents together. Keep the header reachable when maximized. */
+#sidebar > .list-group {
+    min-height: 0;
+}
+
+#chat-folders-container .folder-chats-container {
+    max-height: none;
+    overflow: visible;
+}
+
+#sidebar .folders-expanded > .sidebar-section:not(.folders-section) {
+    display: none !important;
+}
+
+.folders-expanded > .folders-section {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+    margin-bottom: 0;
+}
+
+.folders-expanded #chat-folders-container {
+    flex: 1;
+    max-height: none;
+}
+
+#new-chat-main-btn + .dropdown-toggle-split {
+    flex: 0 0 36px;
+}
+
+#new-chat-main-btn.btn-folder-selected {
+    display: block;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+
 #chat-folders-container {
-    max-height: 400px;
+    max-height: min(400px, 40svh);
     overflow-y: auto;
     overflow-x: hidden;
 }
 
 .folder-item {
     min-width: 0;
+}
+
+.folder-item > [draggable="true"] {
+    cursor: grab;
+    user-select: none;
+}
+
+.folder-dragging {
+    opacity: 0.45;
+}
+
+.folder-wrapper[data-folder-drop] {
+    position: relative;
+}
+
+.folder-wrapper[data-folder-drop]::after {
+    content: "";
+    position: absolute;
+    inset-inline: 0;
+    height: 3px;
+    border-radius: 2px;
+    background: var(--accent, #5865f2);
+    pointer-events: none;
+}
+
+.folder-wrapper[data-folder-drop="before"]::after {
+    top: 0;
+}
+
+.folder-wrapper[data-folder-drop="after"]::after {
+    bottom: 0;
 }
 
 .folder-item > .d-flex.align-items-center.flex-grow-1 {
@@ -866,8 +1050,25 @@ body > .chat-menu-content.menu-above {
     transition: opacity 0.2s ease;
 }
 
-.folder-item:hover .folder-actions {
+.folder-item:has(.folder-dropdown-menu.show) {
+    z-index: 10;
+}
+
+.folder-item:hover .folder-actions,
+.folder-actions:focus-within,
+.folder-actions:has(.show) {
     opacity: 1;
+}
+
+@media (hover: none), (max-width: 768px) {
+    .folder-actions {
+        opacity: 1;
+    }
+
+    .btn-section-action {
+        width: 36px;
+        height: 36px;
+    }
 }
 
 /* Hide Bootstrap dropdown caret on folder actions button */
@@ -2064,6 +2265,90 @@ pre.code-block-collapsed {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+
+#image-previews .text-name {
+    max-width: min(200px, 55vw);
+    min-height: 32px;
+    padding: 0 2px;
+    background: transparent;
+    border: 0;
+    color: inherit;
+    font: inherit;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    cursor: pointer;
+}
+
+#image-previews .text-name::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+}
+
+#image-previews .attachment-repeated {
+    outline: 3px solid var(--accent-color, #4789ed);
+    outline-offset: 2px;
+}
+
+#text-attachment-preview {
+    width: min(720px, 94vw);
+    max-height: 85dvh;
+    padding: 0;
+    margin: auto;
+    border: 1px solid var(--border-color);
+    border-radius: 14px;
+    color: var(--text-primary);
+    background: var(--bg-secondary);
+    box-shadow: 0 16px 55px rgb(0 0 0 / 26%);
+}
+
+#text-attachment-preview::backdrop {
+    background: rgb(0 0 0 / 52%);
+}
+
+#text-attachment-preview form {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin: 0;
+    padding: 8px 10px 8px 20px;
+    border-bottom: 1px solid var(--border-color);
+}
+
+#text-attachment-preview h2 {
+    margin: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-size: 1rem;
+    color: inherit;
+}
+
+#text-attachment-preview button {
+    width: 44px;
+    height: 44px;
+    flex-shrink: 0;
+    border: 0;
+    border-radius: 50%;
+    background: var(--bg-tertiary);
+    color: inherit;
+    cursor: pointer;
+}
+
+#text-attachment-preview pre {
+    max-height: calc(85dvh - 64px);
+    padding: 18px 20px;
+    margin: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    font: inherit;
+    line-height: 1.55;
+    color: inherit;
+    background: var(--bg-primary);
 }
 
 /* Staged attachment previews with individual remove ("X") button */

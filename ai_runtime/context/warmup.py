@@ -1,11 +1,7 @@
 from ai_runtime.dependencies import *
 from ai_runtime.memory.context import _warmup_memory_provider
-from ai_runtime.context.formatting import flatten_multi_ai_context, parse_stored_message
-from chat.services.annotations import (
-    deserialize_annotations,
-    has_annotations_column,
-    inject_annotations_into_context_message,
-)
+from ai_runtime.context.history import local_history_limits, read_chat_history
+from chat.services.annotations import has_annotations_column
 from ai_runtime.context.message_provenance import merge_internal_turn_context
 from ai_runtime.context.system import assemble_system_prompt, get_effective_blocks
 from ai_runtime.context.user_language import load_user_language_context
@@ -141,41 +137,12 @@ async def _load_warmup_conversation_state(conversation_id: int, user_id: int) ->
         return state
 
 
-async def _load_warmup_context_messages(conversation_id: int, start_date: datetime) -> list[dict[str, Any]]:
+async def _load_warmup_context_messages(conversation_id: int, max_tokens: int | None) -> list[dict[str, Any]]:
     async with get_db_connection(readonly=True) as conn_ro:
-        annotations_select = (
-            "annotations_json"
-            if await has_annotations_column(conn_ro)
-            else "NULL AS annotations_json"
+        return await read_chat_history(
+            conn_ro, conversation_id, max_tokens=max_tokens,
+            annotations_available=await has_annotations_column(conn_ro),
         )
-        cursor = await conn_ro.execute(
-            f"""
-            SELECT id, message, type, {annotations_select}
-            FROM messages
-            WHERE conversation_id = ?
-            AND date >= ?
-            ORDER BY id ASC, date ASC
-            """,
-            (conversation_id, start_date),
-        )
-        rows = await cursor.fetchall()
-
-    messages = []
-    for row in rows:
-        parsed_msg = parse_stored_message(custom_unescape(row[1]))
-        row_anns = row[3] if row[2] == "user" else None
-        has_row_anns = bool(deserialize_annotations(row_anns))
-        if has_row_anns:
-            parsed_msg = inject_annotations_into_context_message(parsed_msg, row_anns)
-        messages.append(
-            {
-                "id": int(row[0]),
-                "message": parsed_msg,
-                "type": row[2],
-                "has_annotations": has_row_anns,
-            }
-        )
-    return flatten_multi_ai_context(messages)
 
 
 async def _load_warmup_prompt_runtime_snapshot(
@@ -433,10 +400,7 @@ async def _build_chat_warmup_snapshot(
     cache_key: WarmupCacheKey,
     activity: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    context_months = 2
-    start_date = (
-        datetime.now(timezone.utc) - timedelta(days=context_months * 30)
-    ).strftime("%Y-%m-%d %H:%M:%S.%f")
+    history_limit = None
     effective_prompt_id = state.get("effective_prompt_id")
     is_scratchpad = bool(state.get("is_scratchpad"))
 
@@ -452,8 +416,13 @@ async def _build_chat_warmup_snapshot(
             "reason": "scratchpad_disabled",
         }
     else:
+        limits = await local_history_limits(
+            current_user.id, effective_prompt_id, cache_key.multi_ai_model_ids or (cache_key.llm_id,),
+            specialized=bool(state.get("gransabio_enabled")),
+        )
+        history_limit = max(limits.values()) if limits else None
         context_messages, prompt_runtime, memory_sidecar = await asyncio.gather(
-            _load_warmup_context_messages(conversation_id, start_date),
+            _load_warmup_context_messages(conversation_id, history_limit),
             _load_warmup_prompt_runtime_snapshot(conversation_id, current_user, effective_prompt_id),
             _warmup_memory_provider(
                 current_user.id,
@@ -487,6 +456,7 @@ async def _build_chat_warmup_snapshot(
             "is_incognito": bool(state.get("is_incognito")),
             "is_scratchpad": is_scratchpad,
         },
+        "history_limit": history_limit,
         "context_messages": context_messages,
         "context_count": len(context_messages),
         "last_message_id": state.get("last_message_id") or 0,
@@ -496,8 +466,10 @@ async def _build_chat_warmup_snapshot(
     }
 
 
-def _copy_warmup_context_messages(snapshot: dict[str, Any] | None) -> list[dict[str, Any]] | None:
-    if not snapshot:
+def _copy_warmup_context_messages(
+    snapshot: dict[str, Any] | None, history_limit: int | None,
+) -> list[dict[str, Any]] | None:
+    if not snapshot or snapshot.get("history_limit") != history_limit:
         return None
     context_messages = snapshot.get("context_messages")
     if not isinstance(context_messages, list):

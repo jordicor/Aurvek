@@ -106,6 +106,7 @@ async def test_gransabio_validation_and_engine_failure_are_localized(monkeypatch
 
     tr = Translator('es')
     monkeypatch.setattr(gransabio_config, 'get_gransabio_config', AsyncMock(return_value={}))
+    monkeypatch.setattr(gransabio_config, 'read_gransabio_config', AsyncMock(return_value={}))
     monkeypatch.setattr(gransabio_service, 'test_gransabio_connection', AsyncMock(return_value={
         'ok': False, 'version': None, 'model_count': 0, 'error': 'internal upstream traceback'}))
     response = await app.admin_gransabio_test(request({'url': 'http://127.0.0.1:8000'}), Admin())

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 import threading
 import time
 from typing import Any
@@ -11,6 +12,7 @@ import common
 from integrations import routes as integration_routes
 from integrations.telephony import runtime as runtime_module
 from integrations.telephony.config import TelephonyConfig
+from integrations.telephony.purge import PhoneDataPurgeRuntimeLeaseHeld
 from integrations.telephony.routes import TelephonyProviderRuntime
 from integrations.telephony.runtime import TelephonyRuntime
 
@@ -58,6 +60,16 @@ class _FailingPurgeWorker(_PurgeWorker):
     async def run_until_stopped(self, stop_event: asyncio.Event) -> None:
         del stop_event
         raise RuntimeError("purge lease unavailable")
+
+
+class _LeaseHeldPurgeWorker(_PurgeWorker):
+    def __init__(self, lease_until: datetime) -> None:
+        super().__init__()
+        self.lease_until = lease_until
+
+    async def run_until_stopped(self, stop_event: asyncio.Event) -> None:
+        del stop_event
+        raise PhoneDataPurgeRuntimeLeaseHeld(self.lease_until)
 
 
 class _CrashingPurgeWorker(_PurgeWorker):
@@ -558,7 +570,104 @@ async def test_purge_startup_failure_is_fail_closed_before_all_other_workers() -
     assert not status.ready
     assert not status.purge_worker_running
     assert created == {"dispatcher": 0, "memory": 0, "ai": 0}
+    assert runtime._purge_lease_retry_task is None
     await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_held_purge_lease_retries_startup_until_the_lease_is_free(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(runtime_module, "_PURGE_LEASE_RETRY_MARGIN_SECONDS", 0.01)
+    voice = _VoiceClient()
+    purge_workers: list[_PurgeWorker] = []
+    dispatchers: list[_Dispatcher] = []
+    recoveries: list[int] = []
+
+    def purge_factory() -> _PurgeWorker:
+        # Twice held (a live owner renews once), then the lease is free.
+        worker = (
+            _LeaseHeldPurgeWorker(datetime.now(UTC))
+            if len(purge_workers) < 2
+            else _PurgeWorker()
+        )
+        purge_workers.append(worker)
+        return worker
+
+    def dispatcher(*args: Any, **kwargs: Any) -> _Dispatcher:
+        instance = _Dispatcher(*args, **kwargs)
+        dispatchers.append(instance)
+        return instance
+
+    async def stale_recovery() -> int:
+        recoveries.append(1)
+        return 3
+
+    runtime = TelephonyRuntime(
+        _provider(voice),
+        config_loader=lambda: asyncio.sleep(0, result=TelephonyConfig(enabled=True)),
+        readiness_probe=lambda: asyncio.sleep(0, result=None),
+        stale_recovery=stale_recovery,
+        dispatcher_factory=dispatcher,
+        memory_outbox_worker_factory=_Dispatcher,  # type: ignore[arg-type]
+        ai_call_outbox_worker_factory=_Dispatcher,  # type: ignore[arg-type]
+        purge_worker_factory=purge_factory,  # type: ignore[arg-type]
+    )
+
+    started = await runtime.start()
+
+    assert started.reason == "purge_worker_lease_held"
+    assert not started.ready
+    assert not started.purge_worker_running
+    assert dispatchers == []
+    assert recoveries == []
+
+    for _ in range(200):
+        if runtime.status().ready:
+            break
+        await asyncio.sleep(0.01)
+    status = runtime.status()
+    assert status.ready
+    assert status.purge_worker_running
+    assert status.dispatcher_running
+    assert status.recovered_activations == 3
+    assert len(purge_workers) == 3
+    assert len(dispatchers) == 1
+    assert recoveries == [1]
+    assert runtime._purge_lease_retry_task is None
+    await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_stop_cancels_pending_purge_lease_retry() -> None:
+    voice = _VoiceClient()
+    purge_workers: list[_PurgeWorker] = []
+
+    def purge_factory() -> _PurgeWorker:
+        worker = _LeaseHeldPurgeWorker(datetime.now(UTC) + timedelta(seconds=60))
+        purge_workers.append(worker)
+        return worker
+
+    runtime = TelephonyRuntime(
+        _provider(voice),
+        config_loader=lambda: asyncio.sleep(0, result=TelephonyConfig(enabled=False)),
+        readiness_probe=lambda: asyncio.sleep(0, result=None),
+        stale_recovery=lambda: asyncio.sleep(0, result=0),
+        dispatcher_factory=_Dispatcher,
+        memory_outbox_worker_factory=_Dispatcher,  # type: ignore[arg-type]
+        ai_call_outbox_worker_factory=_Dispatcher,  # type: ignore[arg-type]
+        purge_worker_factory=purge_factory,  # type: ignore[arg-type]
+    )
+
+    started = await runtime.start()
+    retry = runtime._purge_lease_retry_task
+
+    assert started.reason == "purge_worker_lease_held"
+    assert retry is not None and not retry.done()
+    await runtime.stop()
+    assert retry.cancelled()
+    assert runtime._purge_lease_retry_task is None
+    assert len(purge_workers) == 1
 
 
 @pytest.mark.asyncio

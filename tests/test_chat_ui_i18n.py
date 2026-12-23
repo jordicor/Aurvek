@@ -23,6 +23,7 @@ def test_native_chat_renders_labels_and_its_required_browser_catalogs(language):
         admin_view=False, conversation_id=42, start_date_iso="2026-09-08T01:00:00Z",
         have_vision=False, can_send_files=True, max_api_image_size_mb=20,
         max_chat_image_dimension=2048, attachment_upload_chunk_size_bytes=524288,
+        max_text_files_per_message=10,
         user_id=7, username="Original 日本語", is_admin=False, is_user=True,
         prompt_description="Original prompt", llm_models=[], api_key_mode="system_only",
         can_send_messages=True, requires_own_keys=False, has_own_keys=False,
@@ -38,6 +39,8 @@ def test_native_chat_renders_labels_and_its_required_browser_catalogs(language):
         "common", "navigation", "chat", "chat_widgets", "chat_ui", "chat_errors",
     }
     assert html.index('id="aurvek-i18n"') < html.index('/static/js/chat/chat.js')
+    assert 'id="text-attachment-preview"' in html
+    assert 'Config.max_text_files_per_message = 10;' in html
     assert 'Original prompt' in html
 
 

@@ -515,6 +515,22 @@ python app.py
 
 Available at `http://localhost:7789`.
 
+### Updating an existing installation
+
+For an installation on the December 18, 2026 release (`c48efbb5`), stop Aurvek,
+update the checkout and dependencies, and run this from the repository root
+with the same virtual environment and `.env` as the server.
+
+```bash
+python db_upgrade.py
+```
+
+The command opens the existing `db/<DATABASE>` file (default `db/Aurvek.db`),
+saves a SQLite backup in `db/backups/`, and applies the changes in one transaction.
+It preserves existing folders, messages, and saved preferences. You can safely
+run it again. Restart Aurvek only after the upgrade succeeds. Use `init_db.py`
+only for a new installation.
+
 ### Environment Variables
 
 ```bash

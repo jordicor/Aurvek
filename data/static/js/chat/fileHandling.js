@@ -1,6 +1,7 @@
 const MAX_PDF_SIZE_MB = 25;
 const MAX_IMAGE_SIZE_MB = 20;
 const MAX_TEXT_SIZE_MB = 2;
+const PASTED_TEXT_MIN_CHARS = 5000;
 const DEFAULT_ATTACHMENT_UPLOAD_CHUNK_SIZE = 2 * 1024 * 1024;
 
 // Upload resilience: adaptive chunk sizing, per-chunk retry, cheap resume.
@@ -37,8 +38,10 @@ const COMPRESSIBLE_TYPES = new Set([
     'image/jpeg', 'image/webp'
 ]);
 
-// Tracks in-flight compression operations. Exported for chat.js send guard.
+// The send guard also waits for file comparisons during selection.
 let compressionInProgress = 0;
+let selectionQueue = Promise.resolve();
+const pastedTextFiles = new WeakSet();
 const uploadingAttachmentFiles = new Set();
 
 function isAttachmentUploading(file) {
@@ -143,34 +146,126 @@ function appendTextAttachmentPreview(file, imagePreviews = document.getElementBy
     const icon = document.createElement('span');
     icon.className = 'text-icon';
     icon.textContent = 'TXT';
-    const name = document.createElement('span');
+    const name = document.createElement('button');
+    name.type = 'button';
     name.className = 'text-name';
     name.textContent = file.name;
+    name.setAttribute('aria-haspopup', 'dialog');
+    name.setAttribute('aria-controls', 'text-attachment-preview');
+    window.AurvekI18n.bindAttribute(name, 'title', 'chat_widgets.files.preview_text', {name: file.name});
+    name.addEventListener('click', async () => {
+        const dialog = document.getElementById('text-attachment-preview');
+        const content = dialog.querySelector('pre');
+        try {
+            const text = await file.text();
+            if (!attachmentIsStillQueued(file) || dialog.open) return;
+            dialog.querySelector('h2').textContent = file.name;
+            content.textContent = text;
+            dialog.showModal();
+            content.scrollTop = 0;
+        } catch (error) {
+            NotificationModal.error(() => AurvekI18n.t('chat_widgets.files.read_failed'));
+        }
+    });
     previewItem.appendChild(icon);
     previewItem.appendChild(name);
     previewItem.appendChild(createAttachmentRemoveButton(file));
     trackAttachmentPreview(file, previewItem);
     imagePreviews.appendChild(previewItem);
     imagePreviews.classList.remove('hidden');
+    previewItem.scrollIntoView?.({block: 'nearest', inline: 'nearest'});
     return previewItem;
 }
 
-function removeAttachedFileBatch(files) {
-    const batch = new Set(Array.from(files || []));
-    if (batch.size === 0) return;
+function createPastedTextFile(content, names = new Set(attachedFiles.map(file => file.name))) {
+    let index = 1;
+    while (names.has(`pasted-text-${index}.txt`)) index++;
+    const file = new File([content], `pasted-text-${index}.txt`, {type: 'text/plain'});
+    pastedTextFiles.add(file);
+    return file;
+}
 
-    attachedFiles = attachedFiles.filter(file => !batch.has(file));
-
-    const imagePreviews = document.getElementById('image-previews');
-    if (!imagePreviews) return;
-    Array.from(imagePreviews.children).forEach(preview => {
-        if (batch.has(preview._aurvekAttachedFile)) {
-            preview.remove();
+async function findMatchingText(file, candidates = attachedFiles) {
+    // Compare bytes only for equal-size candidates. Names and timestamps can differ.
+    let bytes;
+    for (const other of candidates) {
+        if (other.size !== file.size || !isTextFile(other)) continue;
+        bytes ??= new Uint8Array(await file.arrayBuffer());
+        const existing = new Uint8Array(await other.arrayBuffer());
+        if (bytes.every((byte, index) => existing[index] === byte) && attachmentIsStillQueued(other)) {
+            return other;
         }
-    });
+    }
+    return null;
+}
+
+function highlightAttachedText(file, imagePreviews) {
+    const preview = Array.from(imagePreviews.children).find(item => item._aurvekAttachedFile === file);
+    if (preview) {
+        preview.scrollIntoView({block: 'nearest', inline: 'nearest'});
+        preview.classList.add('attachment-repeated');
+        clearTimeout(preview.highlightTimer);
+        preview.highlightTimer = setTimeout(() => preview.classList.remove('attachment-repeated'), 2400);
+    }
+    NotificationModal.toast(AurvekI18n.t('chat_widgets.files.already_attached', {name: file.name}), 'info', 2800);
+}
+
+function checkTextFileLimit(count) {
+    if (count <= Config.max_text_files_per_message) return true;
+    NotificationModal.warning(() => AurvekI18n.t('chat_widgets.files.limit_title'),
+        () => AurvekI18n.t('chat_errors.text_file_limit', {count: Config.max_text_files_per_message}));
+    return false;
+}
+
+function removeAttachedFileBatch(files) {
+    const batch = new Set(files);
+    attachedFiles = attachedFiles.filter(file => !batch.has(file));
+    const imagePreviews = document.getElementById('image-previews');
+    if (!imagePreviews) return [];
+
+    const removed = Array.from(imagePreviews.children).filter(item => batch.has(item._aurvekAttachedFile));
+    removed.forEach(item => item.remove());
     imagePreviews.classList.toggle('hidden', imagePreviews.children.length === 0);
     const fileInput = document.getElementById('chat-files');
     if (fileInput) fileInput.value = '';
+    return removed;
+}
+
+function restoreAttachedFileBatch(files, previews) {
+    // Reuse the original File objects and their controls, including any image previews.
+    attachedFiles.unshift(...files);
+    const container = document.getElementById('image-previews');
+    container.prepend(...previews);
+    container.classList.remove('hidden');
+    window.textareaImagePreviewManager?.updatePreviewsPosition();
+
+    // A second draft may already contain pastes made while awaiting the response.
+    // Keep all distinct texts, even if the user needs to split the combined draft.
+    if ((attachedFiles.length > files.length || compressionInProgress) && files.some(isTextFile)) {
+        queueFilePreparation(async () => {
+            const newer = attachedFiles.filter(file => isTextFile(file) && !files.includes(file));
+            const names = new Set(attachedFiles.filter(file => files.includes(file) || !pastedTextFiles.has(file))
+                .map(file => file.name));
+            for (const file of newer) {
+                const original = await findMatchingText(file, files);
+                if (!attachmentIsStillQueued(file)) continue;
+                if (original) {
+                    removeAttachedFileBatch([file]);
+                    highlightAttachedText(original, container);
+                    continue;
+                }
+                if (pastedTextFiles.has(file) && names.has(file.name)) {
+                    const renamed = createPastedTextFile(file, names);
+                    const preview = Array.from(container.children).find(item => item._aurvekAttachedFile === file);
+                    attachedFiles[attachedFiles.indexOf(file)] = renamed;
+                    preview.replaceWith(appendTextAttachmentPreview(renamed, container));
+                    names.add(renamed.name);
+                } else {
+                    names.add(file.name);
+                }
+            }
+        });
+    }
 }
 
 function attachmentIsStillQueued(file) {
@@ -335,57 +430,40 @@ function validateFileSize(file) {
     return true;
 }
 
-async function handlePasteEvent(event) {
+function canPasteTextAsFile(target) {
+    if (target?.id !== 'message-text' || target.disabled || target.readOnly) return false;
+    if (window.currentConversationUsesChatGptSubscription?.()) return false;
+    if (window.multiAiManager?.enabled && window.multiAiManager.selectedModels.length >= 2) return false;
+    if (target.dataset?.textOnlyPrompt === 'true' && !window.AurvekScratchpad?.isActive?.()) return false;
+    const capabilities = window.applicationConversation?.application?.capabilities
+        ?? window.AurvekEmbed?.config?.capabilities;
+    return !capabilities || capabilities.attachments === true;
+}
 
-    if (!Config.can_send_files) return;
-    const items = (event.clipboardData || event.originalEvent.clipboardData).items;
+function handlePasteEvent(event) {
+    if (!Config.can_send_files || event.defaultPrevented) return;
+    const clipboard = event.clipboardData || event.originalEvent?.clipboardData;
+    if (!clipboard) return;
 
-    // Collect image blobs first (clipboard items are ephemeral -- extract immediately)
-    const imageBlobs = [];
-    for (let i = 0; i < items.length; i++) {
-        const item = items[i];
+    // Read the clipboard synchronously, while the paste event still owns it.
+    if (canPasteTextAsFile(event.target)) {
+        const text = clipboard.getData('text/plain');
+        // Count Unicode code points without materializing the whole paste as an array.
+        if (text.length >= PASTED_TEXT_MIN_CHARS &&
+            Array.from(text.slice(0, PASTED_TEXT_MIN_CHARS * 2)).length >= PASTED_TEXT_MIN_CHARS) {
+            event.preventDefault();
+            return queueSelectedFiles([], text);
+        }
+    }
+
+    const images = [];
+    for (const item of clipboard.items) {
         if (item.kind === 'file' && item.type.startsWith('image/')) {
-            const blob = item.getAsFile();
-            if (!blob || !validateFileSize(blob)) continue;
-            imageBlobs.push(blob);
+            const image = item.getAsFile();
+            if (image) images.push(image);
         }
     }
-
-    if (imageBlobs.length === 0) return;
-
-    compressionInProgress++;
-    try {
-        let compressedCount = 0;
-        let totalSavedBytes = 0;
-
-        for (const blob of imageBlobs) {
-            const processed = await maybeCompressImage(blob);
-
-            attachedFiles.push(processed);
-            const reader = new FileReader();
-            reader.onload = function(event){
-                appendImageAttachmentPreview(processed, event.target.result);
-            };
-            reader.readAsDataURL(processed);
-
-            if (processed !== blob && processed.size < blob.size) {
-                compressedCount++;
-                totalSavedBytes += blob.size - processed.size;
-            }
-        }
-
-        if (compressedCount > 0) {
-            const saved = new Intl.NumberFormat(AurvekI18n.locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 }).format(totalSavedBytes / (1024 * 1024));
-            const msg = AurvekI18n.t('chat_widgets.files.images_compressed', {count: compressedCount, saved});
-            NotificationModal.toast(msg, 'info', 3000);
-        }
-    } finally {
-        compressionInProgress--;
-    }
-
-    setTimeout(() => {
-        document.getElementById('message-text').focus();
-    }, 0);
+    if (images.length) return queueSelectedFiles(images);
 }
 
 function getRangedPdfDisplayName(filename, rangeOptions = {}) {
@@ -1080,59 +1158,96 @@ function initFileHandling() {
     document.addEventListener('paste', handlePasteEvent);
     const fileInput = document.getElementById('chat-files');
     if (fileInput) fileInput.addEventListener('change', handleFileSelect);
+    const dialog = document.getElementById('text-attachment-preview');
+    dialog?.addEventListener('close', () => {
+        dialog.querySelector('pre').textContent = '';
+        dialog.querySelector('h2').textContent = '';
+    });
 }
 
-async function handleFileSelect(event) {
-    const files = event.target.files;
+function handleFileSelect(event) {
+    const queued = queueSelectedFiles(event.target.files);
+    event.target.value = '';
+    return queued;
+}
+
+function queueFilePreparation(prepare) {
+    // Serialize overlapping selections and block sending until comparisons finish.
+    compressionInProgress++;
+    selectionQueue = selectionQueue.then(prepare).catch(error => {
+        console.error('Could not prepare the attachment:', error);
+        NotificationModal.error(() => AurvekI18n.t('chat_widgets.files.read_failed'));
+    }).finally(() => {
+        compressionInProgress--;
+    });
+    return selectionQueue;
+}
+
+function queueSelectedFiles(files, pastedText = null) {
+    // Drag data expires as soon as the event handler returns.
+    const batch = Array.from(files);
+    return queueFilePreparation(() => {
+        if (pastedText !== null) batch.push(createPastedTextFile(pastedText));
+        return stageSelectedFiles(batch);
+    });
+}
+
+async function stageSelectedFiles(files) {
     const imagePreviews = document.getElementById('image-previews');
 
-    compressionInProgress++;
-    try {
-        let compressedCount = 0;
-        let totalSavedBytes = 0;
+    let compressedCount = 0;
+    let totalSavedBytes = 0;
+    let textLimitReached = false;
 
-        for (const file of files) {
-            if (!isAcceptedFileType(file) || !validateFileSize(file)) {
-                if (!isAcceptedFileType(file)) {
-                    NotificationModal.warning(() => AurvekI18n.t('chat_widgets.files.invalid_title'), () => AurvekI18n.t('chat_widgets.files.invalid_type'));
-                }
+    for (const file of files) {
+        if (!isAcceptedFileType(file) || !validateFileSize(file)) {
+            if (!isAcceptedFileType(file)) {
+                NotificationModal.warning(() => AurvekI18n.t('chat_widgets.files.invalid_title'), () => AurvekI18n.t('chat_widgets.files.invalid_type'));
+            }
+            continue;
+        }
+
+        if (file.type === 'application/pdf') {
+            attachedFiles.push(file);
+            appendPdfAttachmentPreview(file, imagePreviews);
+        } else if (isTextFile(file)) {
+            const match = await findMatchingText(file);
+            if (match) {
+                highlightAttachedText(match, imagePreviews);
                 continue;
             }
+            if (textLimitReached) continue;
+            if (!checkTextFileLimit(attachedFiles.filter(isTextFile).length + 1)) {
+                textLimitReached = true;
+                continue;
+            }
+            attachedFiles.push(file);
+            appendTextAttachmentPreview(file, imagePreviews);
+        } else {
+            // Image: compress before preview
+            const processed = await maybeCompressImage(file);
+            attachedFiles.push(processed);
 
-            if (file.type === 'application/pdf') {
-                attachedFiles.push(file);
-                appendPdfAttachmentPreview(file, imagePreviews);
-            } else if (isTextFile(file)) {
-                attachedFiles.push(file);
-                appendTextAttachmentPreview(file, imagePreviews);
-            } else {
-                // Image: compress before preview
-                const processed = await maybeCompressImage(file);
-                attachedFiles.push(processed);
+            const reader = new FileReader();
+            reader.onload = function (e) {
+                appendImageAttachmentPreview(processed, e.target.result, imagePreviews);
+            };
+            reader.onerror = function (e) {
+                console.error('Error reading file:', e);
+            };
+            reader.readAsDataURL(processed);
 
-                const reader = new FileReader();
-                reader.onload = function (e) {
-                    appendImageAttachmentPreview(processed, e.target.result, imagePreviews);
-                };
-                reader.onerror = function (e) {
-                    console.error('Error reading file:', e);
-                };
-                reader.readAsDataURL(processed);
-
-                if (processed !== file && processed.size < file.size) {
-                    compressedCount++;
-                    totalSavedBytes += file.size - processed.size;
-                }
+            if (processed !== file && processed.size < file.size) {
+                compressedCount++;
+                totalSavedBytes += file.size - processed.size;
             }
         }
+    }
 
-        if (compressedCount > 0) {
-            const saved = new Intl.NumberFormat(AurvekI18n.locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 }).format(totalSavedBytes / (1024 * 1024));
-            const msg = AurvekI18n.t('chat_widgets.files.images_compressed', {count: compressedCount, saved});
-            NotificationModal.toast(msg, 'info', 3000);
-        }
-    } finally {
-        compressionInProgress--;
+    if (compressedCount > 0) {
+        const saved = new Intl.NumberFormat(AurvekI18n.locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 }).format(totalSavedBytes / (1024 * 1024));
+        const msg = AurvekI18n.t('chat_widgets.files.images_compressed', {count: compressedCount, saved});
+        NotificationModal.toast(msg, 'info', 3000);
     }
 
     if (imagePreviews && imagePreviews.children.length > 0) {

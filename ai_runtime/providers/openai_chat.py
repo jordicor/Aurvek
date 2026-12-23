@@ -3,7 +3,7 @@ import codecs
 from ai_runtime.dependencies import *
 from integrations.applications.external_execution import provider_request, reject_unsupported
 from integrations.embed.models import EmbedError
-from ai_runtime.config import _is_gpt_reasoning_model, safe_log_headers, _log_truncated_response
+from ai_runtime.config import MAX_ADAPTER_TOOL_CALLS, _is_gpt_reasoning_model, safe_log_headers, _log_truncated_response
 from ai_runtime.providers.openai_capabilities import openai_supports_temperature
 from ai_runtime.errors import _extract_human_error_message, _human_exception_error, _provider_error_payload
 from ai_runtime.persistence.messages import persistence_error_payload, persistence_result_payload, save_content_to_db
@@ -222,7 +222,8 @@ async def call_llm_api(messages, model, temperature, max_tokens, prompt, convers
                        include_stream_usage: bool = True,
                        pending_attachment_refs: Optional[list[str]] = None,
                        strip_device_action_blocks: bool = False,
-                       billing_reservation_id: str | None = None):
+                       billing_reservation_id: str | None = None,
+                       allow_parallel_tool_calls: bool = False):
     """
     Generic LLM API call function for OpenAI-compatible APIs.
     Used by GPT, xAI, and OpenRouter.
@@ -275,11 +276,10 @@ async def call_llm_api(messages, model, temperature, max_tokens, prompt, convers
         data["tools"] = list(tools)
         data["tool_choice"] = "auto"  # Let the model decide when to use tools
         if provider_label in {"OpenAI (GPT)", "xAI (Grok)"}:
-            data["parallel_tool_calls"] = False
+            data["parallel_tool_calls"] = bool(allow_parallel_tool_calls)
 
-    content, function_name, function_arguments = "", "", ""
+    content = ""
     tagged_thinking_parser = TaggedThinkingStreamParser()
-    tool_call_id = ""  # For tracking tool_calls
     input_tokens = output_tokens = total_tokens = 0
     truncated = False
     thinking_open = False
@@ -293,21 +293,48 @@ async def call_llm_api(messages, model, temperature, max_tokens, prompt, convers
     tool_stream_invalid = False
     tool_seen = False
     multiple_tool_calls = False
-    tool_identity = None
+    too_many_tool_calls = False
     tool_format = None
+    tracked_tool_calls: dict[tuple, dict] = {}
+    tool_call_order: list[tuple] = []
 
-    def _accept_tool_delta(call, choice_index, *, legacy=False) -> bool:
-        nonlocal tool_seen, tool_identity, tool_format, multiple_tool_calls, tool_call_id
+    def _accept_tool_delta(call, choice_index, *, legacy=False) -> dict | None:
+        nonlocal tool_seen, tool_format, multiple_tool_calls, too_many_tool_calls, tool_stream_invalid
         identity = (choice_index, call.get("index", 0))
         call_id = call.get("id")
         call_format = "function_call" if legacy else "tool_calls"
-        if tool_seen and (identity != tool_identity or call_format != tool_format
-                          or (call_id and tool_call_id and call_id != tool_call_id)):
+        if tool_seen and call_format != tool_format:
+            if not allow_parallel_tool_calls:
+                multiple_tool_calls = True
+            else:
+                tool_stream_invalid = True
+            return None
+        if legacy and tool_seen and identity not in tracked_tool_calls:
             multiple_tool_calls = True
-            return False
-        tool_seen, tool_identity, tool_format = True, identity, call_format
-        tool_call_id = call_id or tool_call_id
-        return True
+            return None
+        if identity not in tracked_tool_calls:
+            if tool_seen and not allow_parallel_tool_calls:
+                multiple_tool_calls = True
+                return None
+            if len(tool_call_order) >= MAX_ADAPTER_TOOL_CALLS:
+                too_many_tool_calls = True
+                return None
+            entry = {"id": call_id or "", "name": "", "arguments": ""}
+            tracked_tool_calls[identity] = entry
+            tool_call_order.append(identity)
+            tool_seen = True
+            tool_format = call_format
+            return entry
+        entry = tracked_tool_calls[identity]
+        if call_id and entry["id"] and call_id != entry["id"]:
+            if not allow_parallel_tool_calls:
+                multiple_tool_calls = True
+            else:
+                tool_stream_invalid = True
+            return None
+        if call_id:
+            entry["id"] = call_id
+        return entry
 
     def _merge_streamed_value(previous, current) -> tuple[str, str]:
         """Return the reconstructed value and the newly arrived suffix."""
@@ -446,30 +473,36 @@ async def call_llm_api(messages, model, temperature, max_tokens, prompt, convers
                                                                 yield f"data: {orjson.dumps({'type': 'thinking_start'}).decode()}\n\n"
                                                             yield f"data: {orjson.dumps({'thinking': reasoning_chunk, 'type': 'thinking'}).decode()}\n\n"
 
-                                                        # The round owns one choice/index/ID, including interleaved deltas.
+                                                        # Track each call by (choice_index, tool_index), including interleaved deltas.
                                                         if 'tool_calls' in delta:
-                                                            if len(delta['tool_calls']) > 1:
+                                                            if len(delta['tool_calls']) > 1 and not allow_parallel_tool_calls:
                                                                 multiple_tool_calls = True
                                                             for tc in delta['tool_calls']:
-                                                                if not _accept_tool_delta(tc, choice.get('index', 0)):
+                                                                entry = _accept_tool_delta(tc, choice.get('index', 0))
+                                                                if entry is None:
                                                                     continue
                                                                 fn = tc.get('function') or {}
                                                                 if fn.get('name'):
-                                                                    if function_name and fn['name'] != function_name:
-                                                                        multiple_tool_calls = True
-                                                                    function_name = fn['name']
-                                                                function_arguments += fn.get('arguments') or ""
+                                                                    if entry["name"] and fn['name'] != entry["name"]:
+                                                                        if not allow_parallel_tool_calls:
+                                                                            multiple_tool_calls = True
+                                                                        else:
+                                                                            tool_stream_invalid = True
+                                                                    entry["name"] = fn['name']
+                                                                entry["arguments"] += fn.get('arguments') or ""
 
                                                         # Legacy providers can return name and arguments together.
                                                         elif 'function_call' in delta:
                                                             fn = delta['function_call']
-                                                            if fn is not None and _accept_tool_delta(
-                                                                    fn, choice.get('index', 0), legacy=True):
-                                                                if fn.get('name'):
-                                                                    if function_name and fn['name'] != function_name:
-                                                                        multiple_tool_calls = True
-                                                                    function_name = fn['name']
-                                                                function_arguments += fn.get('arguments') or ""
+                                                            if fn is not None:
+                                                                entry = _accept_tool_delta(
+                                                                    fn, choice.get('index', 0), legacy=True)
+                                                                if entry is not None:
+                                                                    if fn.get('name'):
+                                                                        if entry["name"] and fn['name'] != entry["name"]:
+                                                                            multiple_tool_calls = True
+                                                                        entry["name"] = fn['name']
+                                                                    entry["arguments"] += fn.get('arguments') or ""
 
                                                         # Handle content
                                                         if 'content' in delta:
@@ -623,7 +656,13 @@ async def call_llm_api(messages, model, temperature, max_tokens, prompt, convers
                     reported_input_tokens=input_tokens,
                     reported_output_tokens=output_tokens,
                     input_payload=messages,
-                    output_payload=(content, function_name, function_arguments),
+                    output_payload=(
+                        (content, tracked_tool_calls[tool_call_order[0]]["name"], tracked_tool_calls[tool_call_order[0]]["arguments"])
+                        if len(tool_call_order) == 1
+                        else (content, [(tracked_tool_calls[k]["name"], tracked_tool_calls[k]["arguments"]) for k in tool_call_order])
+                        if tool_call_order
+                        else (content, "", "")
+                    ),
                     input_token_fallback=input_token_fallback,
                     output_token_cap=max_tokens,
                     llm_id=llm_id,
@@ -645,58 +684,86 @@ async def call_llm_api(messages, model, temperature, max_tokens, prompt, convers
         # or persist a response that the provider explicitly rejected.
         return
 
-    if not content.strip() and not function_name and not error_yielded:
+    ordered_calls = [tracked_tool_calls[k] for k in tool_call_order]
+    if not content.strip() and not any(c["name"] for c in ordered_calls) and not error_yielded:
         logger.warning("[%s] Empty stream: model=%s, conversation_id=%s, finish_reason=%s, "
                        "input_tokens=%s, output_tokens=%s, max_tokens=%s, reasoning_characters=%s",
                        provider_label, model, conversation_id, last_finish_reason,
                        input_tokens, output_tokens, max_tokens, len(reasoning_content_for_message))
 
-    # Partial usage is retained, but only a complete, single call may leave the adapter.
+    # Partial usage is retained, but only complete, validated calls may leave the adapter.
     if tool_seen and save_to_db:
         tool_error = None
+        parsed_calls: list[dict] = []
         # MiniMax's documented tool responses may finish with stop rather than tool_calls.
         valid_tool_finish = (last_finish_reason == tool_format
                              or (provider_label == "MiniMax" and last_finish_reason == "stop"))
+        seen_ids = [c["id"] for c in ordered_calls]
         if multiple_tool_calls:
             tool_error = "multiple_tool_calls_unsupported"
+        elif too_many_tool_calls:
+            tool_error = "too_many_tool_calls"
         elif (error_yielded or tool_stream_invalid or not stream_done or truncated
-              or not valid_tool_finish or not function_name
-              or (tool_format == "tool_calls" and not tool_call_id)
+              or not valid_tool_finish or not ordered_calls
+              or any(not c["name"] or (tool_format == "tool_calls" and not c["id"]) for c in ordered_calls)
+              or (tool_format == "tool_calls" and len(set(seen_ids)) != len(seen_ids))
               or stop_signals.get(conversation_id, False)):
             tool_error = "tool_call_incomplete"
         else:
-            try:
-                parsed_args = orjson.loads(function_arguments)
-                if not isinstance(parsed_args, dict):
+            for c in ordered_calls:
+                try:
+                    parsed_args = orjson.loads(c["arguments"])
+                    if not isinstance(parsed_args, dict):
+                        tool_error = "invalid_tool_arguments"
+                        break
+                    parsed_calls.append({
+                        "name": c["name"],
+                        "arguments": parsed_args,
+                        "id": c["id"],
+                    })
+                except (orjson.JSONDecodeError, TypeError):
                     tool_error = "invalid_tool_arguments"
-            except (orjson.JSONDecodeError, TypeError):
-                tool_error = "invalid_tool_arguments"
+                    break
         if tool_error:
             if not error_yielded:
                 await record_provider_error_for_label(provider_label, message=tool_error, model=model, byok=byok)
                 yield f"data: {orjson.dumps({'error': tool_error, 'error_code': tool_error}).decode()}\n\n"
             return
 
-        logger.info(f"[call_llm_api] - Tool call detected: {function_name}")
-        logger.debug(f"[call_llm_api] - Tool call args: {parsed_args}")
-
         await record_provider_success_for_label(provider_label, model=model, byok=byok)
-        tool_call_payload = {
-            'name': function_name,
-            'arguments': parsed_args,
-            'id': tool_call_id,
-            '_billing_usage': {
-                'input_tokens': billing_input_tokens,
-                'output_tokens': billing_output_tokens,
-            },
-        }
-        if reasoning_content_for_message:
-            tool_call_payload["reasoning_content"] = reasoning_content_for_message
-        if reasoning_details_for_message:
-            tool_call_payload["reasoning_details"] = reasoning_details_for_message
         if stop_signals.get(conversation_id, False):
             return
-        yield f"data: {orjson.dumps({'tool_call': tool_call_payload, 'pre_tool_content': content}).decode()}\n\n"
+        usage_payload = {
+            'input_tokens': billing_input_tokens,
+            'output_tokens': billing_output_tokens,
+        }
+        if len(parsed_calls) == 1:
+            call0 = parsed_calls[0]
+            logger.info(f"[call_llm_api] - Tool call detected: {call0['name']}")
+            logger.debug(f"[call_llm_api] - Tool call args: {call0['arguments']}")
+            tool_call_payload = {
+                'name': call0['name'],
+                'arguments': call0['arguments'],
+                'id': call0['id'],
+                '_billing_usage': usage_payload,
+            }
+            if reasoning_content_for_message:
+                tool_call_payload["reasoning_content"] = reasoning_content_for_message
+            if reasoning_details_for_message:
+                tool_call_payload["reasoning_details"] = reasoning_details_for_message
+            yield f"data: {orjson.dumps({'tool_call': tool_call_payload, 'pre_tool_content': content}).decode()}\n\n"
+        else:
+            logger.info(f"[call_llm_api] - Parallel tool calls ({len(parsed_calls)}): {[c['name'] for c in parsed_calls]}")
+            batch_event = {
+                'tool_calls': parsed_calls,
+                '_billing_usage': usage_payload,
+                'pre_tool_content': content,
+            }
+            if reasoning_content_for_message:
+                batch_event["reasoning_content"] = reasoning_content_for_message
+            if reasoning_details_for_message:
+                batch_event["reasoning_details"] = reasoning_details_for_message
+            yield f"data: {orjson.dumps(batch_event).decode()}\n\n"
         yield f"data: {orjson.dumps({'tool_call_pending': True}).decode()}\n\n"
         return  # Don't save to DB - handler will do it
 
@@ -750,7 +817,8 @@ async def call_gpt_api(messages, model, temperature, max_tokens, prompt, convers
                        pending_attachment_refs: Optional[list[str]] = None,
                        strip_device_action_blocks: bool = False,
                        billing_reservation_id: str | None = None,
-                       reasoning_selection: ReasoningSelection | dict | str | None = None):
+                       reasoning_selection: ReasoningSelection | dict | str | None = None,
+                       allow_parallel_tool_calls: bool = False):
     api_url = "https://api.openai.com/v1/chat/completions"
     api_key = user_api_key or openai.api_key  # Use user's key if provided
     reasoning_effort = _chat_reasoning_effort(reasoning_selection)
@@ -783,5 +851,6 @@ async def call_gpt_api(messages, model, temperature, max_tokens, prompt, convers
         pending_attachment_refs=pending_attachment_refs,
         strip_device_action_blocks=strip_device_action_blocks,
         billing_reservation_id=billing_reservation_id,
+        allow_parallel_tool_calls=allow_parallel_tool_calls,
     ):
         yield chunk

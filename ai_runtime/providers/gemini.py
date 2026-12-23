@@ -1,5 +1,7 @@
+from collections.abc import Mapping
+
 from ai_runtime.dependencies import *
-from ai_runtime.config import _log_truncated_response
+from ai_runtime.config import MAX_ADAPTER_TOOL_CALLS, _log_truncated_response
 from ai_runtime.channel_turns import StaleChannelTurnError
 from ai_runtime.errors import _provider_error_payload
 from ai_runtime.persistence.messages import persistence_error_payload, persistence_result_payload, save_content_to_db
@@ -54,7 +56,8 @@ async def call_gemini_api(messages, model, temperature, max_tokens, prompt, conv
                           strip_device_action_blocks: bool = False,
                           billing_reservation_id: str | None = None,
                           reasoning_selection: ReasoningSelection | dict | str | None = None,
-                          tool_choice: dict | None = None):
+                          tool_choice: dict | None = None,
+                          allow_parallel_tool_calls: bool = False):
     global stop_signals
     logger.info("Entering call_gemini_api")
     user_id = current_user.id
@@ -110,7 +113,8 @@ async def call_gemini_api(messages, model, temperature, max_tokens, prompt, conv
     # Generate response
     content = ""
     input_tokens = output_tokens = total_tokens = 0
-    function_call_detected = None
+    function_calls_detected: list[dict] = []
+    serialized_gemini_content = None
     last_chunk = None
     response_parts = []
     finish_reason_text = ""
@@ -179,15 +183,27 @@ async def call_gemini_api(messages, model, temperature, max_tokens, prompt, conv
                             saw_content_parts = True
                             response_parts.append(part)
                             if part.function_call:
-                                if function_call_detected is not None:
+                                if function_calls_detected and not allow_parallel_tool_calls:
                                     raise ValueError("Gemini returned multiple tool calls in one turn. Aurvek requires one tool call per turn; no tools were executed.")
+                                if len(function_calls_detected) >= MAX_ADAPTER_TOOL_CALLS:
+                                    raise ValueError(f"Gemini returned too many tool calls in one turn (maximum {MAX_ADAPTER_TOOL_CALLS}).")
                                 fc = part.function_call
-                                function_call_detected = {
-                                    'name': fc.name,
-                                    'arguments': dict(fc.args) if fc.args else {},
+                                fc_name = str(getattr(fc, 'name', None) or '').strip()
+                                if not fc_name:
+                                    raise ValueError("Gemini returned a tool call without a function name.")
+                                raw_args = getattr(fc, 'args', None)
+                                if raw_args is None:
+                                    parsed_args = {}
+                                elif isinstance(raw_args, Mapping):
+                                    parsed_args = dict(raw_args)
+                                else:
+                                    raise ValueError("Gemini returned invalid tool call arguments.")
+                                function_calls_detected.append({
+                                    'name': fc_name,
+                                    'arguments': parsed_args,
                                     'id': getattr(fc, 'id', None) or '',
-                                }
-                                logger.info(f"[call_gemini_api] - Function call detected: {fc.name}")
+                                })
+                                logger.info(f"[call_gemini_api] - Function call detected: {fc_name}")
                                 continue
                             part_text = getattr(part, "text", None)
                             if not part_text:
@@ -217,8 +233,8 @@ async def call_gemini_api(messages, model, temperature, max_tokens, prompt, conv
             search_usage_complete = search_terminal_seen
 
         # Preserve the complete model turn, including trailing thought signatures.
-        if function_call_detected:
-            function_call_detected['gemini_content'] = _serialize_gemini_content(
+        if function_calls_detected:
+            serialized_gemini_content = _serialize_gemini_content(
                 genai_types.Content(role="model", parts=response_parts)
             )
 
@@ -300,7 +316,7 @@ async def call_gemini_api(messages, model, temperature, max_tokens, prompt, conv
     if (
         billing_reservation_id
         and save_to_db
-        and (content or function_call_detected or input_tokens or output_tokens)
+        and (content or function_calls_detected or input_tokens or output_tokens)
     ):
         billing_input_tokens, billing_output_tokens = (
             await accumulate_ai_provider_call_usage(
@@ -309,7 +325,7 @@ async def call_gemini_api(messages, model, temperature, max_tokens, prompt, conv
                 reported_input_tokens=input_tokens,
                 reported_output_tokens=output_tokens,
                 input_payload=(prompt, messages),
-                output_payload=(content, function_call_detected),
+                output_payload=(content, function_calls_detected),
                 input_token_fallback=input_token_fallback,
                 output_token_cap=max_tokens,
                 llm_id=llm_id,
@@ -326,7 +342,7 @@ async def call_gemini_api(messages, model, temperature, max_tokens, prompt, conv
     if error_yielded:
         return
 
-    if not content.strip() and not function_call_detected and not stop_signals.get(conversation_id):
+    if not content.strip() and not function_calls_detected and not stop_signals.get(conversation_id):
         reason = finish_reason_text or "no finish reason"
         empty_msg = (
             f"Gemini reached the output limit ({max_tokens} tokens) before returning an answer. Increase the output limit or reduce the thinking level."
@@ -342,11 +358,19 @@ async def call_gemini_api(messages, model, temperature, max_tokens, prompt, conv
         return
 
     # Handle function calls (skip when save_to_db=False, i.e. Multi-AI mode)
-    if function_call_detected and save_to_db:
-        logger.info(f"[call_gemini_api] - Tool call: {function_call_detected['name']}")
-        logger.debug(f"[call_gemini_api] - Tool call args: {function_call_detected['arguments']}")
+    if function_calls_detected and save_to_db:
         await record_provider_success_for_label("Gemini", model=model, byok=byok)
-        yield f"data: {orjson.dumps({'tool_call': {'name': function_call_detected['name'], 'arguments': function_call_detected['arguments'], 'id': function_call_detected['id'], 'gemini_content': function_call_detected.get('gemini_content'), '_billing_usage': {'input_tokens': billing_input_tokens, 'output_tokens': billing_output_tokens}}, 'pre_tool_content': content}).decode()}\n\n"
+        if stop_signals.get(conversation_id, False):
+            return
+        usage_payload = {'input_tokens': billing_input_tokens, 'output_tokens': billing_output_tokens}
+        if len(function_calls_detected) == 1:
+            fc0 = function_calls_detected[0]
+            logger.info(f"[call_gemini_api] - Tool call: {fc0['name']}")
+            logger.debug(f"[call_gemini_api] - Tool call args: {fc0['arguments']}")
+            yield f"data: {orjson.dumps({'tool_call': {'name': fc0['name'], 'arguments': fc0['arguments'], 'id': fc0['id'], 'gemini_content': serialized_gemini_content, '_billing_usage': usage_payload}, 'pre_tool_content': content}).decode()}\n\n"
+        else:
+            logger.info(f"[call_gemini_api] - Parallel tool calls ({len(function_calls_detected)}): {[c['name'] for c in function_calls_detected]}")
+            yield f"data: {orjson.dumps({'tool_calls': function_calls_detected, 'gemini_content': serialized_gemini_content, '_billing_usage': usage_payload, 'pre_tool_content': content}).decode()}\n\n"
         yield f"data: {orjson.dumps({'tool_call_pending': True}).decode()}\n\n"
         return
 

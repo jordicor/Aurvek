@@ -1,6 +1,6 @@
 ---
 id: limitations_file_types
-title: "Tipi di file supportati e limiti di caricamento"
+title: "Quanti file posso allegare e quali formati sono supportati?"
 category: limitations
 keywords:
   - "file"
@@ -13,31 +13,33 @@ keywords:
   - "allegato"
   - "file di testo"
   - "file di codice"
+  - "numero massimo di allegati"
+  - "quanti file"
+  - "limite per messaggio"
+  - "TXT"
+  - "dimensione massima dei file"
+  - "immagini"
+  - "pagine PDF"
 required_role: public
 tool_visible: true
 approval_status: approved
-last_reviewed: 2026-09-03
+last_reviewed: 2026-12-23
 locale: it
-base_source_hash: 6b207a41121e1dbaf8d1aae712481d6f0c45c0f94500a2340aed5d426f15012d
+base_source_hash: 0149629119749ffba4bb82df20fd4d76a3db4b6916fcd18c57ea87980e7179aa
 ---
 
 ## Risposta breve
 
-Aurvek accetta come allegati immagini, PDF e file di testo semplice o codice supportati. Rifiuta documenti Word, fogli di calcolo, audio, video e archivi. Il caricamento deve essere consentito per account e conversazione.
-
-## Passaggi
-
-1. Usa **+ > Allega file** o incolla un’immagine dagli appunti.
-2. Rispetta i limiti per tipo e verifica che il modello supporti l’allegato.
+Puoi inviare **fino a 16 allegati per messaggio**. Entro questo totale puoi includere al massimo **10 file distinti di testo o di codice, 10 immagini e 3 PDF**. Ad esempio, 10 TXT, 3 immagini e 3 PDF occupano tutti e 16 i posti.
 
 ## Note
 
-- Sono accettati immagini comuni, PDF, TXT, Markdown, CSV, JSON, XML, HTML, Python, JavaScript/TypeScript, CSS, SQL, YAML, configurazioni, log, script shell ed estensioni di codice comuni.
-- Immagini: massimo 10 per messaggio, meno di 20 MB ciascuna prima dell’elaborazione e 50 megapixel. Aurvek prova a ridurle al limite del provider, altrimenti le rifiuta.
-- PDF: massimo 3, meno di 25 MB ciascuno e 1.000 pagine elaborate in totale per messaggio.
-- Testo/codice: massimo 3 file, meno di 2 MB ciascuno. Limite combinato: 16 allegati.
-- Gli appunti accettano solo immagini. xAI (Grok) converte WebP in JPEG; i PDF con GPT/xAI passano automaticamente da OpenRouter.
-- Il caricamento è un permesso dell’account. Non è disponibile in Multi-IA o GranSabio.
+- **Testo e codice.** Fino a 2 MiB per file. Sono supportati TXT, Markdown, CSV, JSON, XML, HTML, Python, JavaScript, TypeScript, CSS, SQL, YAML, configurazioni, registri e script di shell, tra gli altri. Incollando almeno 5.000 caratteri in una volta crei un TXT che conta per entrambi i limiti. Un testo identico conta una sola volta nella bozza.
+- **Immagini.** Fino a 20 MiB e 50 megapixel ciascuna prima dell’elaborazione. Puoi incollarle direttamente. Aurvek rifiuta quelle che non riesce a ridurre al limite del fornitore.
+- **PDF.** Fino a 25 MiB ciascuno e 1.000 pagine in totale, inclusi i PDF precedenti ancora nel contesto. Se necessario, seleziona un intervallo di pagine. Il fornitore può imporre limiti inferiori.
+- Documenti Word, fogli di calcolo da ufficio, audio, video e archivi compressi non sono supportati.
+- Con xAI (Grok) le immagini WebP vengono convertite in JPEG. I PDF con GPT o xAI passano da OpenRouter.
+- L’account e la chat devono consentire gli allegati e il modello deve supportare il formato. Se manca il pulsante, contatta l’amministratore. Multi-IA e GranSabio accettano solo testo.
 
 ## Articoli correlati
 

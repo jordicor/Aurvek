@@ -4,7 +4,8 @@ import asyncio
 import math
 
 from billing import usage_reservations as ledger
-from integrations.telephony.gemini_live_billing import calculate_api_cost
+from integrations.telephony.gemini_live_billing import calculate_api_cost, calculate_duplex_api_cost
+from .tasks import wait_owned_task
 
 
 class LiveUsageMeter:
@@ -21,6 +22,7 @@ class LiveUsageMeter:
         self.started = False
         self._lock = asyncio.Lock()
         self._pending_observations = []
+        self._duplex_unbilled_input_tokens = 0
 
     async def cover(self):
         async with self._lock:
@@ -29,11 +31,15 @@ class LiveUsageMeter:
     async def _cover(self):
         # Gemini's entire bounded 128k context at its highest input rate,
         # plus 2048 output tokens; GPT Live has at most 30s between checks.
-        headroom = .5 if self.kind == "gemini_live" else .05
+        headroom = .5 if self.kind in {"gemini_live", "gemini_live_duplex"} else .05
+        # Sparse Duplex snapshots may report cache later than input. Reserve
+        # input at full price until the final snapshot can price it exactly.
+        pending_input_cost = self._duplex_unbilled_input_tokens * 1.5 / 1_000_000
         amount = await ledger.estimate_customer_charge_from_api_cost(
             user_id=self.user_id, prompt_id=self.prompt_id,
-            api_cost=0 if self.byok else self.api_cost + headroom,
-            maximum_tokens=self.tokens + (133120 if self.kind == "gemini_live" else 0))
+            api_cost=0 if self.byok else self.api_cost + pending_input_cost + headroom,
+            maximum_tokens=self.tokens + self._duplex_unbilled_input_tokens
+            + (133120 if self.kind in {"gemini_live", "gemini_live_duplex"} else 0))
         if self.reservation is None:
             self.reservation = await ledger.reserve_ai_usage(user_id=self.user_id, maximum_amount=amount)
         elif amount > self.reserved:
@@ -47,14 +53,12 @@ class LiveUsageMeter:
         self.started = True
 
     async def observe(self, event):
+        # Own the dequeued provider event before cancellation can interrupt
+        # a wait for coverage. Finalization retries these idempotent writes.
+        self._pending_observations.append(event)
         async with self._lock:
-            self._pending_observations.append(event)
             write = asyncio.create_task(self._drain_observations())
-            try:
-                await asyncio.shield(write)
-            except asyncio.CancelledError:
-                await asyncio.shield(write)
-                raise
+            await wait_owned_task(write)
 
     async def _drain_observations(self):
         while self._pending_observations:
@@ -66,6 +70,18 @@ class LiveUsageMeter:
             usage, key = event["usage"], event["usage_id"]
             inputs, outputs = usage.input_tokens, usage.output_tokens
             cost = calculate_api_cost(usage)
+        elif self.kind == "gemini_live_duplex":
+            key = event["usage_id"]
+            if key in self.seen:
+                return
+            cumulative = event["cumulative_usage"]
+            final = event.get("final", False)
+            inputs = cumulative.get("total_input_tokens", 0) if final else 0
+            cached = cumulative.get("total_cached_tokens", 0) if final else 0
+            usage = {**event["usage"], "total_input_tokens": inputs, "total_cached_tokens": cached}
+            outputs = sum(usage.get(name, 0) for name in (
+                "total_output_tokens", "total_tool_use_tokens", "total_thought_tokens"))
+            cost = calculate_duplex_api_cost(usage)
         else:
             seconds = float(event["usage"]["seconds"])
             connection = event.get("provider_session_id") or "initial"
@@ -91,7 +107,11 @@ class LiveUsageMeter:
         # A canceled or failed ledger write remains retryable. If its commit
         # raced cancellation, the durable idempotency key resolves that retry.
         self.seen.add(key)
-        if self.kind != "gemini_live":
+        if self.kind == "gemini_live_duplex":
+            self._duplex_unbilled_input_tokens = 0 if final else max(
+                cumulative.get("total_input_tokens", 0), cumulative.get("total_cached_tokens", 0))
+            self.seconds += usage.get("total_audio_seconds", 0) + usage.get("total_audio_video_seconds", 0)
+        elif self.kind != "gemini_live":
             self._connection_seconds[connection] = seconds
             self.seconds += seconds - previous
         self.api_cost += cost

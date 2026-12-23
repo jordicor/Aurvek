@@ -20,7 +20,7 @@ from i18n import LANGUAGES, Translator, get_translator
 from marketplace import config
 from marketplace.payments import checkout_webhooks
 from marketplace.routes import checkout, packs
-from marketplace.services.checkout_localization import discount_error_message
+from marketplace.services.checkout_localization import discount_error_message, purchase_session_state
 from marketplace.services.entitlements import grant_pack_entitlement, grant_prompt_entitlement, user_has_pack_access
 
 
@@ -189,9 +189,9 @@ async def test_success_page_does_not_claim_payment_or_access_without_verified_st
     route = checkout.prompt_purchase_success_page if kind == "prompt" else checkout.pack_purchase_success_page
     tr = Translator(language)
     for status, payment, expected in [("open", "unpaid", "pending"), ("expired", "unpaid", "not_completed"), ("complete", "paid", "confirmed")]:
-        session = SimpleNamespace(status=status, payment_status=payment, metadata={
+        session = checkout.stripe.checkout.Session.construct_from({"status": status, "payment_status": payment, "metadata": {
             "buyer_user_id": "2", "type": kind + "_purchase", kind + "_id": "10" if kind == "prompt" else "20", "final_amount": "10.00",
-        })
+        }}, "sk_test_fixture")
         monkeypatch.setattr(checkout.stripe.checkout.Session, "retrieve", Mock(return_value=session))
         response = await route(request(language="en"), "fixture-session", user(language))
         html = response.body.decode()
@@ -208,9 +208,9 @@ async def test_success_page_does_not_claim_payment_or_access_without_verified_st
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["prompt", "pack"])
 async def test_verified_paid_and_provisioned_success_page_uses_existing_entitlement(checkout_db, monkeypatch, kind):
-    session = SimpleNamespace(status="complete", payment_status="paid", metadata={
+    session = checkout.stripe.checkout.Session.construct_from({"status": "complete", "payment_status": "paid", "metadata": {
         "buyer_user_id": "2", "type": kind + "_purchase", kind + "_id": "10" if kind == "prompt" else "20", "final_amount": "10.00",
-    })
+    }}, "sk_test_fixture")
     monkeypatch.setattr(checkout.stripe.checkout.Session, "retrieve", Mock(return_value=session))
     async with checkout_db[1]() as conn:
         if kind == "prompt":
@@ -224,6 +224,14 @@ async def test_verified_paid_and_provisioned_success_page_uses_existing_entitlem
     assert '<div class="access-badge">' in html
     assert str(escape(Translator("pt").t("marketplace.purchase.success"))) in html
     assert "Creator &lt;name&gt;" in html
+
+
+@pytest.mark.parametrize("payload", [{}, {"metadata": None}, {"metadata": {}},
+    {"metadata": {"buyer_user_id": "2", "type": "pack_purchase"}},
+])
+def test_incomplete_checkout_session_remains_unverified(payload):
+    session = checkout.stripe.checkout.Session.construct_from(payload, "sk_test_fixture")
+    assert purchase_session_state(session.to_dict(), 2, "pack") == "unverified"
 
 
 def test_unrecognized_discount_exception_has_no_technical_detail_in_any_language():

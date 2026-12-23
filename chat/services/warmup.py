@@ -16,11 +16,17 @@ from cachetools import TTLCache
 
 
 def _env_int(name: str, default: int) -> int:
-    try:
-        value = int(os.getenv(name, str(default)))
-    except (TypeError, ValueError):
+    """Read a positive integer setting; unset or blank uses the default, invalid raises."""
+    raw_value = os.getenv(name)
+    if raw_value is None or not raw_value.strip():
         return default
-    return value if value > 0 else default
+    try:
+        value = int(raw_value)
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be an integer") from exc
+    if value <= 0:
+        raise RuntimeError(f"{name} must be a positive integer")
+    return value
 
 
 _CACHE_SIZE = _env_int("CHAT_WARMUP_CACHE_SIZE", 512)

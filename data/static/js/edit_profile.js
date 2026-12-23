@@ -415,14 +415,14 @@ function initPhoneInput() {
         )),
         utilsScript: "https://cdnjs.cloudflare.com/ajax/libs/intl-tel-input/17.0.13/js/utils.js",
         geoIpLookup: function(success, failure) {
-            secureFetch('/api/get-ip-info')
+            secureFetch('/api/client-country')
                 .then(function(response) {
                     if (!response) return null;
                     if (response.ok) return response.json();
-                    throw new Error('Failed to fetch IP info');
+                    throw new Error('Failed to fetch client country');
                 })
-                .then(function(ipinfo) {
-                    success(ipinfo?.country || 'us');
+                .then(function(clientCountry) {
+                    success(clientCountry?.country || 'us');
                 })
                 .catch(function() {
                     success("us");

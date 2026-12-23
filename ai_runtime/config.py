@@ -4,6 +4,7 @@ from ai_runtime.dependencies import *
 model_token_cost_cache = {}
 NATIVE_SEARCH_PROVIDERS = {"Claude", "GPT", "xAI"}
 LIVE_VOICE_INPUT_ORIGINS = {"phone.live_call", "web.live_voice"}
+MAX_ADAPTER_TOOL_CALLS = 16
 
 
 def limit_live_voice_output(max_tokens: int) -> int:

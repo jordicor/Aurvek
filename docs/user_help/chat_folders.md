@@ -12,7 +12,7 @@ keywords:
 required_role: public
 tool_visible: true
 approval_status: approved
-last_reviewed: 2026-03-22
+last_reviewed: 2026-12-22
 ---
 
 ## Short answer
@@ -28,6 +28,9 @@ You can create folders in the chat sidebar to group conversations. Drag and drop
 5. To edit a folder's name or color, click the three-dot menu on the folder and select **Edit**.
 6. To remove a conversation from a folder, open the chat's three-dot menu and choose **Remove from folder**, or drag it out.
 7. To delete a folder, use the folder's three-dot menu and select **Delete**. All conversations inside will return to the main chat list.
+8. Drag a folder by its name and drop it where the line appears. You can also select **Move up** or **Move down** from its three-dot menu, including on mobile. Your account keeps this order across devices.
+9. Click the four corners next to **+** to give folders and their chats the full list area. Click again to restore the other sections.
+10. On desktop, drag the right edge of the sidebar or focus it and use the left and right arrow keys. The width is saved in this browser and adjusts to the available space.
 
 ## Notes
 

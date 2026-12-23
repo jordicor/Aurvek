@@ -4,6 +4,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from pydantic import BaseModel, StrictBool
 
 from auth import get_current_user
 from captcha_service import get_captcha_config
@@ -95,7 +96,7 @@ async def _test_provider_before_activation(data: dict[str, Any]) -> tuple[bool, 
     return True, ""
 
 
-async def _load_context_exception_options() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+async def _load_context_exception_options() -> dict[str, list[dict[str, Any]]]:
     llm_options: list[dict[str, Any]] = []
     prompt_options: list[dict[str, Any]] = []
     async with get_db_connection(readonly=True) as conn:
@@ -129,17 +130,18 @@ async def _load_context_exception_options() -> tuple[list[dict[str, Any]], list[
             {"id": int(row[0]), "label": str(row[1])}
             for row in prompt_rows
         ]
-    return llm_options, prompt_options
+        cursor = await conn.execute("SELECT id, username FROM USERS ORDER BY username COLLATE NOCASE, id")
+        user_options = [{"id": row[0], "label": row[1]} for row in await cursor.fetchall()]
+    return {"llm": llm_options, "prompt": prompt_options, "user": user_options}
 
 
 def _enrich_context_exceptions(
     exceptions: list[dict[str, Any]],
-    llm_options: list[dict[str, Any]],
-    prompt_options: list[dict[str, Any]],
+    options: dict[str, list[dict[str, Any]]],
 ) -> list[dict[str, Any]]:
     labels = {
-        "llm": {item["id"]: item["label"] for item in llm_options},
-        "prompt": {item["id"]: item["label"] for item in prompt_options},
+        kind: {item["id"]: item["label"] for item in items}
+        for kind, items in options.items()
     }
     enriched = []
     for exception in exceptions:
@@ -162,19 +164,39 @@ async def admin_memory_get(request: Request, current_user: User = Depends(get_cu
     from atagia_config import get_atagia_config, template_config as template_atagia_config
 
     memory_config = template_memory_config(await get_memory_config())
-    llm_options, prompt_options = await _load_context_exception_options()
+    options = await _load_context_exception_options()
     memory_config["none_context"]["exceptions"] = _enrich_context_exceptions(
         memory_config["none_context"]["exceptions"],
-        llm_options,
-        prompt_options,
+        options,
     )
 
     context = await get_template_context(request, current_user)
     context["memory_config"] = memory_config
     context["atagia_config"] = template_atagia_config(await get_atagia_config())
-    context["llm_options"] = llm_options
-    context["prompt_options"] = prompt_options
+    context["exception_options"] = options
     return templates.TemplateResponse("admin_memory.html", context)
+
+
+class ChatTimeContextPreference(BaseModel):
+    enabled: StrictBool
+
+
+@router.put("/api/user/chat-time-context")
+async def update_chat_time_context(
+    payload: ChatTimeContextPreference, current_user: User = Depends(get_current_user),
+):
+    """Save the account preference independently of cross-chat memory."""
+    if current_user is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    async with get_db_connection() as conn:
+        cursor = await conn.execute(
+            "UPDATE USERS SET chat_time_context_enabled = ? WHERE id = ?",
+            (int(payload.enabled), current_user.id),
+        )
+        if cursor.rowcount != 1:
+            raise HTTPException(status_code=404, detail="User not found.")
+        await conn.commit()
+    return {"enabled": payload.enabled}
 
 
 @router.get("/admin/mem0", response_class=HTMLResponse)

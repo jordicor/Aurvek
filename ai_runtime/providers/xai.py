@@ -2,7 +2,7 @@ from integrations.applications.external_execution import provider_request
 from integrations.embed.models import EmbedError
 
 from ai_runtime.dependencies import *
-from ai_runtime.config import _log_truncated_response
+from ai_runtime.config import MAX_ADAPTER_TOOL_CALLS, _log_truncated_response
 from ai_runtime.errors import _extract_human_error_message, _human_exception_error, _provider_error_payload
 from ai_runtime.persistence.messages import persistence_error_payload, persistence_result_payload, save_content_to_db
 from ai_runtime.providers.openai_chat import _chat_reasoning_effort, call_llm_api
@@ -33,7 +33,8 @@ async def call_xai_api(messages, model, temperature, max_tokens, prompt, convers
                        pending_attachment_refs: Optional[list[str]] = None,
                        strip_device_action_blocks: bool = False,
                        billing_reservation_id: str | None = None,
-                       reasoning_selection: ReasoningSelection | dict | str | None = None):
+                       reasoning_selection: ReasoningSelection | dict | str | None = None,
+                       allow_parallel_tool_calls: bool = False):
     api_url = "https://api.x.ai/v1/chat/completions"
     api_key = user_api_key or xai_key  # Use user's key if provided
     reasoning_effort = _chat_reasoning_effort(reasoning_selection)
@@ -66,6 +67,7 @@ async def call_xai_api(messages, model, temperature, max_tokens, prompt, convers
         pending_attachment_refs=pending_attachment_refs,
         strip_device_action_blocks=strip_device_action_blocks,
         billing_reservation_id=billing_reservation_id,
+        allow_parallel_tool_calls=allow_parallel_tool_calls,
     ):
         yield chunk
 
@@ -78,7 +80,8 @@ async def call_xai_responses_api(messages, model, temperature, max_tokens, promp
                                   pending_attachment_refs: Optional[list[str]] = None,
                                   strip_device_action_blocks: bool = False,
                                   billing_reservation_id: str | None = None,
-                                  reasoning_selection: ReasoningSelection | dict | str | None = None):
+                                  reasoning_selection: ReasoningSelection | dict | str | None = None,
+                                  allow_parallel_tool_calls: bool = False):
     """
     xAI Responses API call function. Replaces call_xai_api for all xAI/Grok calls.
     Uses /v1/responses endpoint with semantic SSE events instead of Chat Completions.
@@ -134,7 +137,7 @@ async def call_xai_responses_api(messages, model, temperature, max_tokens, promp
     if tools:
         data["tools"] = list(tools)
         data["tool_choice"] = "auto"
-        data["parallel_tool_calls"] = False
+        data["parallel_tool_calls"] = bool(allow_parallel_tool_calls)
         data["include"] = ["reasoning.encrypted_content"]
 
     headers = {
@@ -143,43 +146,86 @@ async def call_xai_responses_api(messages, model, temperature, max_tokens, promp
     }
 
     content = ""
-    function_name = ""
-    function_arguments = ""
-    tool_call_id = ""
     input_tokens = output_tokens = total_tokens = 0
     citations = []
     truncated = False
     thinking_open = False
     response_output_items: list[dict] = []
-    function_output_item: dict | None = None
     response_completed = False
     tool_stream_invalid = False
     tool_seen = False
     multiple_tool_calls = False
-    function_output_index = None
-    function_item_id = None
+    too_many_tool_calls = False
+    tracked_calls: list[dict] = []
 
-    def _track_function_event(event, item=None) -> bool:
-        # Keep one identity; never concatenate deltas belonging to another call.
-        nonlocal tool_seen, multiple_tool_calls, function_output_index, function_item_id, tool_call_id
+    def _track_function_event(event, item=None) -> dict | None:
+        # Match events to their call entry; never concatenate deltas belonging to another call.
+        nonlocal tool_seen, multiple_tool_calls, too_many_tool_calls, tool_stream_invalid
         item = item or {}
-        identity = (event.get("output_index"), item.get("id") or event.get("item_id"),
-                    item.get("call_id") or event.get("call_id"))
-        previous = (function_output_index, function_item_id, tool_call_id or None)
-        if ((item.get("name") and function_name and item["name"] != function_name)
-                or any(old is not None and new is not None and old != new
-                       for old, new in zip(previous, identity))):
+        out_idx = event.get("output_index")
+        item_id = item.get("id") or event.get("item_id")
+        call_id = item.get("call_id") or event.get("call_id")
+        name = item.get("name") or ""
+        identity = (out_idx, item_id, call_id)
+
+        matches = []
+        for entry in tracked_calls:
+            previous = (entry["output_index"], entry["item_id"], entry["call_id"])
+            if any(old is not None and new is not None and old == new for old, new in zip(previous, identity)):
+                matches.append(entry)
+
+        if not matches and all(v is None for v in identity) and event.get("type") != "response.output_item.added":
+            if len(tracked_calls) == 1:
+                matches.append(tracked_calls[0])
+            elif len(tracked_calls) > 1:
+                tool_stream_invalid = True
+                return None
+
+        if len(matches) > 1:
+            if not allow_parallel_tool_calls:
+                multiple_tool_calls = True
+            else:
+                tool_stream_invalid = True
+            return None
+
+        if len(matches) == 1:
+            entry = matches[0]
+            previous = (entry["output_index"], entry["item_id"], entry["call_id"])
+            if ((name and entry["name"] and name != entry["name"])
+                    or any(old is not None and new is not None and old != new for old, new in zip(previous, identity))):
+                if not allow_parallel_tool_calls:
+                    multiple_tool_calls = True
+                else:
+                    tool_stream_invalid = True
+                return None
+            if out_idx is not None:
+                entry["output_index"] = out_idx
+            if item_id:
+                entry["item_id"] = item_id
+            if call_id:
+                entry["call_id"] = call_id
+            if name:
+                entry["name"] = name
+            tool_seen = True
+            return entry
+
+        if tool_seen and not allow_parallel_tool_calls:
             multiple_tool_calls = True
-            return False
-        if (tool_seen and event.get("type") == "response.output_item.added"
-                and not any(old is not None and old == new for old, new in zip(previous, identity))):
-            multiple_tool_calls = True
-            return False
+            return None
         tool_seen = True
-        function_output_index = identity[0] if identity[0] is not None else function_output_index
-        function_item_id = identity[1] or function_item_id
-        tool_call_id = identity[2] or tool_call_id
-        return True
+        if len(tracked_calls) >= MAX_ADAPTER_TOOL_CALLS:
+            too_many_tool_calls = True
+            return None
+        entry = {
+            "output_index": out_idx,
+            "item_id": item_id,
+            "call_id": call_id,
+            "name": name,
+            "arguments": "",
+            "output_item": None,
+        }
+        tracked_calls.append(entry)
+        return entry
 
     logger.info(f"call_xai_responses_api -> model: {model}, tools: {len(tools) if tools else 0}")
 
@@ -291,21 +337,22 @@ async def call_xai_responses_api(messages, model, temperature, max_tokens, promp
                                 if isinstance(item, dict):
                                     if etype == "response.output_item.added":
                                         response_output_items.append(item)
-                                    if item.get("type") == "function_call" and _track_function_event(
-                                            {**event_data, "type": etype}, item):
-                                        function_name = item.get("name") or function_name
-                                        function_output_item = item
-                                        if item.get("arguments") is not None:
-                                            function_arguments = item["arguments"]
+                                    if item.get("type") == "function_call":
+                                        entry = _track_function_event({**event_data, "type": etype}, item)
+                                        if entry is not None:
+                                            entry["output_item"] = item
+                                            if item.get("arguments") is not None:
+                                                entry["arguments"] = item["arguments"]
 
                             elif etype in {"response.function_call_arguments.delta", "response.function_call_arguments.done"}:
-                                if _track_function_event(event_data):
+                                entry = _track_function_event(event_data)
+                                if entry is not None:
                                     if etype.endswith(".delta"):
-                                        function_arguments += event_data.get("delta", "")
+                                        entry["arguments"] += event_data.get("delta", "")
                                     elif "arguments" in event_data:
-                                        function_arguments = event_data["arguments"]
-                                    if function_output_item is not None:
-                                        function_output_item["arguments"] = function_arguments
+                                        entry["arguments"] = event_data["arguments"]
+                                    if entry["output_item"] is not None:
+                                        entry["output_item"]["arguments"] = entry["arguments"]
 
                             # --- Citations (xAI sends url_citation annotations like OpenAI) ---
                             elif etype == "response.output_text.annotation.added":
@@ -328,14 +375,19 @@ async def call_xai_responses_api(messages, model, temperature, max_tokens, promp
                                                       if isinstance(item, dict) and item.get("type") == "function_call"]
                                     if tool_seen and not function_items:
                                         tool_stream_invalid = True
-                                    if len(function_items) > 1:
+                                    if len(function_items) > 1 and not allow_parallel_tool_calls:
                                         tool_seen = multiple_tool_calls = True
+                                    elif len(function_items) > MAX_ADAPTER_TOOL_CALLS:
+                                        tool_seen = too_many_tool_calls = True
                                     elif function_items:
-                                        index, item = function_items[0]
-                                        if _track_function_event({"output_index": index}, item):
-                                            function_output_item = item
-                                            function_name = item.get("name") or function_name
-                                            function_arguments = item.get("arguments", function_arguments)
+                                        if tracked_calls and len(function_items) != len(tracked_calls):
+                                            tool_stream_invalid = True
+                                        for index, item in function_items:
+                                            entry = _track_function_event({"output_index": index}, item)
+                                            if entry is not None:
+                                                entry["output_item"] = item
+                                                entry["name"] = item.get("name") or entry["name"]
+                                                entry["arguments"] = item.get("arguments", entry["arguments"])
                                 incomplete_reason = (resp.get("incomplete_details") or {}).get("reason")
                                 if not truncated and (resp.get("status") == "incomplete" or incomplete_reason in {"max_output_tokens", "max_tokens"}):
                                     truncated = True
@@ -474,7 +526,13 @@ async def call_xai_responses_api(messages, model, temperature, max_tokens, promp
                     reported_input_tokens=input_tokens,
                     reported_output_tokens=output_tokens,
                     input_payload=messages,
-                    output_payload=(content, function_name, function_arguments),
+                    output_payload=(
+                        (content, tracked_calls[0]["name"], tracked_calls[0]["arguments"])
+                        if len(tracked_calls) == 1
+                        else (content, [(c["name"], c["arguments"]) for c in tracked_calls])
+                        if tracked_calls
+                        else (content, "", "")
+                    ),
                     input_token_fallback=input_token_fallback,
                     output_token_cap=max_tokens,
                     llm_id=llm_id,
@@ -494,33 +552,55 @@ async def call_xai_responses_api(messages, model, temperature, max_tokens, promp
     # Bill the received output before rejecting an unsafe or incomplete call.
     if tool_seen and save_to_db:
         tool_error = None
+        parsed_calls: list[dict] = []
+        seen_call_ids = [c["call_id"] for c in tracked_calls]
         if multiple_tool_calls:
             tool_error = "multiple_tool_calls_unsupported"
+        elif too_many_tool_calls:
+            tool_error = "too_many_tool_calls"
         elif (error_yielded or tool_stream_invalid or not response_completed or truncated
-              or not function_name or not tool_call_id
-              or (function_output_item or {}).get("status") not in {None, "completed"}
+              or not tracked_calls
+              or any(
+                  not c["name"] or not c["call_id"]
+                  or (c["output_item"] or {}).get("status") not in {None, "completed"}
+                  for c in tracked_calls
+              )
+              or len(set(seen_call_ids)) != len(seen_call_ids)
               or stop_signals.get(conversation_id, False)):
             tool_error = "tool_call_incomplete"
         else:
-            try:
-                parsed_args = orjson.loads(function_arguments)
-                if not isinstance(parsed_args, dict):
+            for c in tracked_calls:
+                try:
+                    parsed_args = orjson.loads(c["arguments"])
+                    if not isinstance(parsed_args, dict):
+                        tool_error = "invalid_tool_arguments"
+                        break
+                    parsed_calls.append({
+                        "name": c["name"],
+                        "arguments": parsed_args,
+                        "id": c["call_id"],
+                    })
+                except (orjson.JSONDecodeError, TypeError):
                     tool_error = "invalid_tool_arguments"
-            except (orjson.JSONDecodeError, TypeError):
-                tool_error = "invalid_tool_arguments"
+                    break
         if tool_error:
             if not error_yielded:
                 await record_provider_error_for_label("xAI (Grok)", message=tool_error, model=model, byok=byok)
                 yield f"data: {orjson.dumps({'error': tool_error, 'error_code': tool_error}).decode()}\n\n"
             return
 
-        logger.info(f"[call_xai_responses_api] Tool call detected: {function_name}")
-        logger.debug(f"[call_xai_responses_api] Tool call args: {parsed_args}")
-
         await record_provider_success_for_label("xAI (Grok)", model=model, byok=byok)
         if stop_signals.get(conversation_id, False):
             return
-        yield f"data: {orjson.dumps({'tool_call': {'name': function_name, 'arguments': parsed_args, 'id': tool_call_id, 'response_output_items': response_output_items, '_billing_usage': {'input_tokens': billing_input_tokens, 'output_tokens': billing_output_tokens}}, 'pre_tool_content': content}).decode()}\n\n"
+        usage_payload = {'input_tokens': billing_input_tokens, 'output_tokens': billing_output_tokens}
+        if len(parsed_calls) == 1:
+            call0 = parsed_calls[0]
+            logger.info(f"[call_xai_responses_api] Tool call detected: {call0['name']}")
+            logger.debug(f"[call_xai_responses_api] Tool call args: {call0['arguments']}")
+            yield f"data: {orjson.dumps({'tool_call': {'name': call0['name'], 'arguments': call0['arguments'], 'id': call0['id'], 'response_output_items': response_output_items, '_billing_usage': usage_payload}, 'pre_tool_content': content}).decode()}\n\n"
+        else:
+            logger.info(f"[call_xai_responses_api] Parallel tool calls ({len(parsed_calls)}): {[c['name'] for c in parsed_calls]}")
+            yield f"data: {orjson.dumps({'tool_calls': parsed_calls, 'response_output_items': response_output_items, '_billing_usage': usage_payload, 'pre_tool_content': content}).decode()}\n\n"
         yield f"data: {orjson.dumps({'tool_call_pending': True}).decode()}\n\n"
         return
 

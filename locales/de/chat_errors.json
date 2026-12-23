@@ -59,6 +59,7 @@
   "attachment_not_found": "Anhang nicht gefunden",
   "attachment_variant_not_found": "Anhangsvariante nicht gefunden",
   "attachment_deleted": "Anhang gelöscht",
+  "text_file_limit": "Du kannst pro Nachricht bis zu {count} verschiedene Textdateien anhängen.",
   "upload_invalid": "Der Anhang konnte nicht angenommen werden. Prüfen Sie Typ und Größe und hängen Sie ihn erneut an.",
   "file_type_invalid": "Ungültiger Dateityp",
   "pdf_load_failed": "Fehler beim Laden der PDFs",

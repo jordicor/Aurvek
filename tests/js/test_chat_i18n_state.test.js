@@ -31,10 +31,10 @@ test('stream controls keep their action when their visible label changes', () =>
         document: { getElementById: () => button },
         window: { AurvekI18n: translator('ja'), AurvekEmbed: { syncSendControl: value => synced.push(value) } },
         queueMicrotask,
-        stopReceivingStream() {}, handleSendButtonClick() {},
+        stopReceivingStream() {},
     };
     vm.createContext(context);
-    vm.runInContext(extract(source('utils.js'), 'function toggleSendButton(', 'function handleSendButtonClick('), context);
+    vm.runInContext(extract(source('utils.js'), 'function toggleSendButton(', 'function addLoadingIndicator('), context);
     context.toggleSendButton(true);
     assert.equal(button.innerText, '停止');
     button.innerText = 'Parar'; // The embed adapter can change presentation while streaming.
@@ -43,7 +43,7 @@ test('stream controls keep their action when their visible label changes', () =>
     context.toggleSendButton(false);
     assert.equal(button.innerText, '送信');
     assert.equal(button.dataset.streaming, 'false');
-    assert.equal(button.onclick, context.handleSendButtonClick);
+    assert.equal(button.onclick, null); // The submit button uses the form's normal handler.
     assert.deepEqual(synced, [true, false]);
 });
 

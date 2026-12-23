@@ -153,11 +153,13 @@ async def _validated_reasoning_json(
 async def _validate_realtime_ai_selection(
     *, realtime_llm_id, realtime_reasoning_mode, realtime_reasoning_budget_tokens,
     realtime_voice, inherited_llm_id, realtime_backend_llm_id=None, translator=None,
+    realtime_speech_eagerness=None,
 ):
     from integrations.realtime.configuration import validate_settings
     # FastAPI Form defaults are used by direct internal create callers too.
     llm_id = realtime_llm_id if type(realtime_llm_id) is int else None
     voice = realtime_voice if isinstance(realtime_voice, str) else None
+    eagerness = realtime_speech_eagerness if isinstance(realtime_speech_eagerness, str) else None
     mode = realtime_reasoning_mode if isinstance(realtime_reasoning_mode, str) else "inherit"
     reasoning = None if mode == "inherit" else {"mode": mode}
     if reasoning is not None and type(realtime_reasoning_budget_tokens) is int:
@@ -166,12 +168,13 @@ async def _validate_realtime_ai_selection(
         async with get_db_connection(readonly=True) as connection:
             values = await validate_settings(connection, llm_id=llm_id,
                 backend_llm_id=realtime_backend_llm_id, reasoning_selection=reasoning,
-                realtime_voice=voice, inherited_llm_id=inherited_llm_id)
+                realtime_voice=voice, inherited_llm_id=inherited_llm_id,
+                realtime_speech_eagerness=eagerness or None)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     normalized = values["realtime_reasoning_selection"]
     return (values["realtime_llm_id"], orjson.dumps(normalized).decode("utf-8") if normalized is not None else None,
-            values["realtime_voice"])
+            values["realtime_voice"], values["realtime_speech_eagerness"])
 
 
 def _reasoning_selection_for_template(value: str | None) -> dict:
@@ -662,6 +665,7 @@ async def create_prompt_post(
     realtime_reasoning_mode: str = Form("inherit"),
     realtime_reasoning_budget_tokens: Optional[int] = Form(None),
     realtime_voice: Optional[str] = Form(None),
+    realtime_speech_eagerness: Optional[str] = Form(None),
     disable_web_search: bool = Form(False),
     force_web_search: bool = Form(False),
     enable_moderation: bool = Form(False),
@@ -708,12 +712,14 @@ async def create_prompt_post(
         realtime_llm_id,
         realtime_reasoning_json,
         realtime_voice,
+        realtime_speech_eagerness,
     ) = await _validate_realtime_ai_selection(
         realtime_llm_id=realtime_llm_id,
         realtime_backend_llm_id=realtime_backend_llm_id,
         realtime_reasoning_mode=realtime_reasoning_mode,
         realtime_reasoning_budget_tokens=realtime_reasoning_budget_tokens,
         realtime_voice=realtime_voice,
+        realtime_speech_eagerness=realtime_speech_eagerness,
         inherited_llm_id=forced_llm_id if llm_mode == "forced" else None,
         translator=translator,
     )
@@ -848,15 +854,15 @@ async def create_prompt_post(
             cursor = await conn.execute(
                 """INSERT INTO Prompts (name, prompt, description, voice_id, created_by_user_id, created_at, public,
                    is_paid, markup_per_mtokens, forced_llm_id, forced_reasoning_json,
-                   realtime_llm_id, realtime_reasoning_json, realtime_voice, realtime_backend_llm_id,
+                   realtime_llm_id, realtime_reasoning_json, realtime_voice, realtime_backend_llm_id, realtime_speech_eagerness,
                    hide_llm_name, disable_web_search, force_web_search,
                    enable_moderation, watchdog_config, allowed_llms,
                    extensions_enabled, extensions_auto_advance, extensions_free_selection,
                    gransabio_enabled, gransabio_config)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (name, prompt, description, voice_id, current_user.id, created_at, public,
                  is_paid_bool, actual_markup, actual_forced_llm_id, forced_reasoning_json,
-                 realtime_llm_id, realtime_reasoning_json, realtime_voice, realtime_backend_llm_id,
+                 realtime_llm_id, realtime_reasoning_json, realtime_voice, realtime_backend_llm_id, realtime_speech_eagerness,
                  actual_hide_llm_name, disable_web_search, force_web_search,
                  enable_moderation, watchdog_config_json, actual_allowed_llms,
                  extensions_enabled, extensions_auto_advance, extensions_free_selection,

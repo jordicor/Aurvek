@@ -1558,6 +1558,7 @@ function addMessage(author, message, timestampInfo = null, isTemporary = false, 
         } else {
             // Convert UTC to local time
             var localDate = messageDate;
+            divMessage._chatDate = localDate;
     
             // Format the time in the user's local time zone
             window.AurvekI18n.bindValue(timeSpan, () => localDate.toLocaleTimeString(window.AurvekI18n.locale, {
@@ -1669,6 +1670,7 @@ function rollbackConversation(messageId, conversationId) {
                     if (foundIndex !== -1) {
                         window.AurvekAnnotations?.clearPending?.();
                         for (let i = messages.length - 1; i > foundIndex; i--) {
+                            messages[i]._daySeparator?.remove();
                             messages[i].remove();
                         }
                         // Point cursor to the oldest message still in DOM (index 0),
@@ -1872,9 +1874,9 @@ function setCurrentModelAvailability(enabled, llmId) {
     refreshModelAvailabilityBanner();
 }
 
-function showModelUnavailableNotice(extraMessage = '') {
+function showModelUnavailableNotice() {
     NotificationModal.warning(() => window.AurvekI18n.t('chat.model_unavailable_title'),
-        () => getModelUnavailableMessage() + (typeof extraMessage === 'function' ? extraMessage() : extraMessage));
+        () => getModelUnavailableMessage());
 }
 
 function showNoChatTemplate() {
@@ -1924,15 +1926,18 @@ function sendMessage(messageText, options = {}) {
         return false;
     }
 
-    // Block send while images are being compressed
+    // Wait for file comparisons and image compression before taking the snapshot.
     if (compressionInProgress > 0) {
-        NotificationModal.toast(window.AurvekI18n.t('chat.compressing'), 'info', 2000);
+        NotificationModal.toast(window.AurvekI18n.t('chat.preparing_files'), 'info', 2000);
         return false;
     }
 
     const outgoingFiles = Object.freeze(Array.from(
         Array.isArray(options.filesOverride) ? options.filesOverride : attachedFiles
     ));
+    if (outgoingFiles.length && !checkTextFileLimit(outgoingFiles.filter(isTextFile).length)) {
+        return false;
+    }
     const hasOutgoingAnnotations = Array.isArray(options.annotationsOverride)
         ? options.annotationsOverride.length > 0
         : Boolean(window.AurvekAnnotations?.hasPending?.());
@@ -2110,6 +2115,8 @@ function sendMessage(messageText, options = {}) {
 
     const filesForRetry = outgoingFiles;
     const hadOutgoingAttachments = filesForRetry.length > 0;
+    let detachedPreviews = options.detachedPreviews ?? null;
+    let draftRestored = false;
     const retryRangeBaseStart = Number.isInteger(parseInt(options.pdfPageStart, 10))
         ? parseInt(options.pdfPageStart, 10)
         : 1;
@@ -2184,41 +2191,31 @@ function sendMessage(messageText, options = {}) {
         uploadedAttachmentRefs = [];
     }
 
-    function cleanupFailedStream(userMsgEl, botMsgEl, restoreText) {
-        const hadAttachments = hadOutgoingAttachments;
-        renderedAttachmentElements.cancelled = true;
-
-        // Remove empty/partial bot bubble
-        if (botMsgEl && botMsgEl.parentNode) {
-            botMsgEl.remove();
+    function restoreUnsentDraft() {
+        if (draftRestored || persistedByServer || !conversationIdsMatch(currentConversationId, sendConversationId)) return;
+        draftRestored = true;
+        // During an upload the originals are still in the composer.
+        if (detachedPreviews !== null) {
+            restoreAttachedFileBatch(filesForRetry, detachedPreviews);
+            detachedPreviews = null;
         }
-
-        // Handle user message cleanup
-        if (hadAttachments) {
-            // Files were sent -- keep user message in DOM for visual context
-            if (restoreText) {
-                restoreOutgoingAnnotations();
-            }
-        } else if (userMsgEl && userMsgEl.parentNode) {
-            if (restoreText) {
-                const originalText = userMsgEl.querySelector('p')?.textContent;
-                if (originalText) {
-                    document.getElementById('message-text').value = originalText;
-                }
-                restoreOutgoingAnnotations();
-            }
-            userMsgEl.remove();
-        } else if (restoreText && !hadAttachments) {
-            restoreOutgoingAnnotations();
+        const input = document.getElementById('message-text');
+        if (messageText_raw && !input.value.startsWith(messageText_raw)) {
+            input.value = input.value ? messageText_raw + '\n' + input.value : messageText_raw;
+            input.dispatchEvent(new Event('input', { bubbles: true }));
         }
+        restoreOutgoingAnnotations();
+    }
 
-        removeLoadingIndicator();
-        toggleSendButton(false);
-        document.getElementById('message-text').disabled = false;
-        const submitBtn = document.querySelector('#form-message button[type="submit"]');
-        if (submitBtn) submitBtn.disabled = false;
+    function cleanupFailedStream({ keepResponse = false } = {}) {
+        if (!persistedByServer) {
+            discardUploadedRefs();
+            removeOutgoingEcho();
+            if (!keepResponse) botMessageElement?.remove();
+            restoreUnsentDraft();
+        }
+        resetSendUiForActiveConversation();
         document.getElementById('message-text').focus();
-        document.getElementById('message-text').style.height = 'auto';
     }
 
     function resetSendUiForActiveConversation() {
@@ -2234,29 +2231,19 @@ function sendMessage(messageText, options = {}) {
         if (submitBtn) submitBtn.disabled = !canEnable;
     }
 
-    function removeRetryEcho(restoreControls = currentConversationId === sendConversationId) {
+    function removeOutgoingEcho() {
         renderedAttachmentElements.cancelled = true;
-        if (userMessageElement && userMessageElement.parentNode) {
-            userMessageElement.remove();
-        }
-        renderedAttachmentElements.forEach((el) => {
-            if (el && el.parentNode) {
-                el.remove();
-            }
+        userMessageElement?.remove();
+        renderedAttachmentElements.forEach(el => {
+            el.querySelectorAll('img[src^="blob:"]').forEach(img => URL.revokeObjectURL(img.src));
+            el.remove();
         });
-        if (botMessageElement && botMessageElement.parentNode) {
-            botMessageElement.remove();
-        }
-        if (!restoreControls) {
-            return;
-        }
-        removeLoadingIndicator();
-        toggleSendButton(false);
-        const submitBtn = document.querySelector('#form-message button[type="submit"]');
-        if (submitBtn) submitBtn.disabled = false;
-        const textInput = document.getElementById('message-text');
-        textInput.disabled = false;
-        textInput.style.height = 'auto';
+    }
+
+    function removeRetryEcho(restoreControls = currentConversationId === sendConversationId) {
+        removeOutgoingEcho();
+        botMessageElement?.remove();
+        if (restoreControls) resetSendUiForActiveConversation();
     }
 
     function showPdfRangeRetryModal(errorData) {
@@ -2278,8 +2265,7 @@ function sendMessage(messageText, options = {}) {
 
         if (errorData.range_retry_available === false) {
             removeRetryEcho();
-            document.getElementById('message-text').value = messageText_raw;
-            restoreOutgoingAnnotations();
+            restoreUnsentDraft();
             NotificationModal.warning(
                 () => window.AurvekI18n.t('chat.pdf_large_title'),
                 () => window.AurvekI18n.t('chat.pdf_existing_large')
@@ -2291,8 +2277,7 @@ function sendMessage(messageText, options = {}) {
         if (retryPdfFiles.length !== 1) {
             removeRetryEcho();
             if (currentConversationId === sendConversationId) {
-                document.getElementById('message-text').value = messageText_raw;
-                restoreOutgoingAnnotations();
+                restoreUnsentDraft();
             }
             NotificationModal.warning(
                 () => window.AurvekI18n.t('chat.pdf_large_title'),
@@ -2372,6 +2357,7 @@ function sendMessage(messageText, options = {}) {
                 const absoluteEnd = retryRangeBaseStart + end - 1;
                 const retryAccepted = sendMessage(messageText_raw, {
                     filesOverride: filesForRetry,
+                    detachedPreviews,
                     annotationsOverride: outgoingAnnotations,
                     annotationsItemsOverride: annotationSendSnapshot?.items || outgoingAnnotations,
                     annotationsThreadIdOverride: annotationSendSnapshot?.threadId ?? null,
@@ -2380,16 +2366,14 @@ function sendMessage(messageText, options = {}) {
                     pdfRetryToken: errorData.retry_token || null
                 });
                 if (retryAccepted === false && currentConversationId === sendConversationId) {
-                    document.getElementById('message-text').value = messageText_raw;
-                    restoreOutgoingAnnotations();
+                    restoreUnsentDraft();
                 }
             },
             () => {
                 rangeActionTaken = true;
                 removeRetryEcho();
                 if (currentConversationId === sendConversationId) {
-                    document.getElementById('message-text').value = messageText_raw;
-                    restoreOutgoingAnnotations();
+                    restoreUnsentDraft();
                 }
             },
             {
@@ -2416,8 +2400,7 @@ function sendMessage(messageText, options = {}) {
                 rangeActionTaken = true;
                 removeRetryEcho();
                 if (currentConversationId === sendConversationId) {
-                    document.getElementById('message-text').value = messageText_raw;
-                    restoreOutgoingAnnotations();
+                    restoreUnsentDraft();
                 }
             }, { once: true });
         }
@@ -2461,22 +2444,19 @@ function sendMessage(messageText, options = {}) {
             if (!userMessageElement && outgoingAnnotations.length > 0 && uploadedElements[0]) {
                 window.AurvekAnnotations?.renderMessageAnnotationsHeader?.(uploadedElements[0], outgoingAnnotations);
             }
-            const refs = (uploadedElements.attachmentRefs || [])
-                .map((attachment) => attachment.attachment_ref)
-                .filter(Boolean);
+            const refs = getAttachmentRefsFromUploadElements(uploadedElements);
             if (refs.length > 0) {
                 uploadedAttachmentRefs = refs;
                 formData.append('attachment_refs', JSON.stringify(refs));
             }
         }
-        if (hadOutgoingAttachments && !formData.has('attachment_refs')) {
+        if (uploadedAttachmentRefs.length !== filesForRetry.length) {
             const error = new Error(window.AurvekI18n.t('chat.upload_incomplete'));
             error.uploadFailed = true;
             throw error;
         }
-        if (!options.filesOverride && hadOutgoingAttachments &&
-            typeof window.removeAttachedFileBatch === 'function') {
-            window.removeAttachedFileBatch(filesForRetry);
+        if (hadOutgoingAttachments && detachedPreviews === null) {
+            detachedPreviews = removeAttachedFileBatch(filesForRetry);
         }
         markChatPerf('client_fetch_start');
         const fetchHeaders = chatPerfTrace ? {
@@ -2511,11 +2491,11 @@ function sendMessage(messageText, options = {}) {
 
         if (!response) {
             // secureFetch returned null (session expired)
-            discardUploadedRefs();
+            cleanupFailedStream();
             return null;
         }
         if (response.status === 401) {
-            discardUploadedRefs();
+            cleanupFailedStream();
             return response.json().then(data => {
                 if (data.redirect) {
                     if (window.AurvekEmbed) window.AurvekEmbed.sessionExpired();
@@ -2525,8 +2505,7 @@ function sendMessage(messageText, options = {}) {
             });
         }
         if (response.status === 403) {
-            discardUploadedRefs();
-            cleanupFailedStream(userMessageElement, botMessageElement, true);
+            cleanupFailedStream();
             document.getElementById('loading-indicator').style.display = 'none';
 
             // Try to parse response to distinguish app-level lock from external block (e.g. Cloudflare WAF)
@@ -2569,31 +2548,20 @@ function sendMessage(messageText, options = {}) {
                         return null;
                     }
                     if (body?.error === 'wellbeing_pause_required' || body?.error === 'wellbeing_pause_active') {
-                        discardUploadedRefs();
-                        const sameChat = conversationIdsMatch(currentConversationId, sendConversationId);
-                        removeRetryEcho(sameChat);
-                        if (sameChat) {
-                            document.getElementById('message-text').value = messageText_raw;
-                            restoreOutgoingAnnotations();
-                        } else resetSendUiForActiveConversation();
+                        cleanupFailedStream();
                         if (scratchpadTurn) window.AurvekScratchpad?.onTurnFailed(scratchpadTurn, body.error);
                         const message = body.message || window.AurvekI18n.t('chat_errors.' + body.error);
-                        NotificationModal.toast(message + (hadOutgoingAttachments
-                            ? ' ' + window.AurvekI18n.t('chat.reattach') : ''), 'warning');
+                        NotificationModal.toast(message, 'warning');
                         return null;
                     }
                     if (body?.error_code === 'model_unavailable') {
-                        discardUploadedRefs();
-                        removeRetryEcho();
+                        cleanupFailedStream();
                         if (scratchpadTurn && window.AurvekScratchpad) {
                             window.AurvekScratchpad.onTurnFailed(scratchpadTurn, null);
                         }
                         if (conversationIdsMatch(currentConversationId, sendConversationId)) {
-                            document.getElementById('message-text').value = messageText_raw;
-                            restoreOutgoingAnnotations();
                             setCurrentModelAvailability(false, body.llm_id || expectedLlmId);
-                            showModelUnavailableNotice(() => hadOutgoingAttachments
-                                ? ' ' + window.AurvekI18n.t('chat.reattach') : '');
+                            showModelUnavailableNotice();
                         } else {
                             NotificationModal.warning(() => window.AurvekI18n.t('chat.model_unavailable_title'),
                                 () => window.AurvekI18n.t('chat.model_previous_unavailable'));
@@ -2604,17 +2572,9 @@ function sendMessage(messageText, options = {}) {
                         body.error_code === 'conversation_model_changed' ||
                         body.error_code === 'expected_llm_id_required'
                     )) {
-                        discardUploadedRefs();
-                        removeRetryEcho();
+                        cleanupFailedStream();
                         if (scratchpadTurn && window.AurvekScratchpad) {
                             window.AurvekScratchpad.onTurnFailed(scratchpadTurn, null);
-                        }
-                        if (conversationIdsMatch(
-                            currentConversationId,
-                            sendConversationId
-                        )) {
-                            document.getElementById('message-text').value = messageText_raw;
-                            restoreOutgoingAnnotations();
                         }
                         if (conversationIdsMatch(
                             currentConversationId,
@@ -2631,13 +2591,11 @@ function sendMessage(messageText, options = {}) {
                         NotificationModal.warning(
                             () => window.AurvekI18n.t('chat.model_changed_title'),
                             () => (window.AurvekEmbed ? embeddedErrorText(body)
-                                : (body.message || window.AurvekI18n.t('chat.model_review'))) +
-                                (hadOutgoingAttachments ? ' ' + window.AurvekI18n.t('chat.reattach') : '')
+                                : (body.message || window.AurvekI18n.t('chat.model_review')))
                         );
                         return null;
                     }
-                    discardUploadedRefs();
-                    cleanupFailedStream(userMessageElement, botMessageElement, true);
+                    cleanupFailedStream();
                     if (scratchpadTurn && window.AurvekScratchpad) {
                         window.AurvekScratchpad.onTurnFailed(scratchpadTurn, body?.error_code || null);
                     }
@@ -2646,8 +2604,7 @@ function sendMessage(messageText, options = {}) {
                     return null;
                 })
                 .catch(() => {
-                    discardUploadedRefs();
-                    cleanupFailedStream(userMessageElement, botMessageElement, true);
+                    cleanupFailedStream();
                     if (scratchpadTurn && window.AurvekScratchpad) {
                         window.AurvekScratchpad.onTurnFailed(scratchpadTurn, null);
                     }
@@ -2659,8 +2616,7 @@ function sendMessage(messageText, options = {}) {
         }
 
         if (!response.body) {
-            discardUploadedRefs();
-            cleanupFailedStream(userMessageElement, botMessageElement, true);
+            cleanupFailedStream();
             showProviderAwareError(window.AurvekI18n.t('chat.send_failed'), window.AurvekI18n.t('chat.no_stream'));
             return null;
         }
@@ -2912,6 +2868,39 @@ function sendMessage(messageText, options = {}) {
         addLoadingIndicator(multiAiLoadingText, isInPlaceChronoReply ? scratchpadTurn.container : null);
         scrollTurnIntoView(true);
 
+        function finishStream() {
+            finishChatPerf();
+            refreshMemoryHealthBanner();
+            if (pdfTooLargeError && !pdfRangeRetryStarted) {
+                discardUploadedRefs();
+                showPdfRangeRetryModal(pdfTooLargeError);
+                return;
+            }
+            if (staleChannelTurn || (!streamContentReceived && !persistedByServer && !persistenceErrorOccurred)) {
+                cleanupFailedStream();
+                if (!userStopped && !streamErrorOccurred) {
+                    NotificationModal.error(() => window.AurvekI18n.t('chat.empty_response'),
+                        () => window.AurvekI18n.t('chat.empty_restored'));
+                }
+                return;
+            }
+            if (persistenceErrorOccurred || (!persistedByServer && (streamErrorOccurred || hadOutgoingAttachments))) {
+                // A partial answer can be useful even if the server never confirms the send.
+                cleanupFailedStream({ keepResponse: true });
+                initializeNewImages(botMessageElement);
+                if (!streamErrorOccurred && !userStopped) {
+                    NotificationModal.warning(() => window.AurvekI18n.t('chat.stream_interrupted'),
+                        () => window.AurvekI18n.t('chat.stream_partial'));
+                }
+                return;
+            }
+            if (queuedForActivePhone && botMessageElement?.parentNode) botMessageElement.remove();
+            streamSucceeded = true;
+            toggleSendButton(false);
+            initializeNewImages(botMessageElement);
+            if (updatedChatName) updateActiveChatName(updatedChatName);
+        }
+
         function readStream() {
             if (currentConversationId !== sendConversationId) {
                 return abandonStreamRender();
@@ -2920,62 +2909,7 @@ function sendMessage(messageText, options = {}) {
                 if (currentConversationId !== sendConversationId) {
                     return abandonStreamRender();
                 }
-                if (done) {
-                    finishChatPerf();
-                    refreshMemoryHealthBanner();
-                    if (userStopped && !streamContentReceived && !persistedByServer) {
-                        if (botMessageElement?.parentNode) botMessageElement.remove();
-                        if (userMessageElement?.parentNode && !hadOutgoingAttachments) {
-                            const inputEl = document.getElementById('message-text');
-                            if (messageText_raw && inputEl && !inputEl.value && conversationIdsMatch(currentConversationId, sendConversationId)) {
-                                inputEl.value = messageText_raw;
-                            }
-                            userMessageElement.remove();
-                        }
-                        restoreOutgoingAnnotations();
-                        toggleSendButton(false);
-                        return;
-                    }
-                    if (pdfTooLargeError && !pdfRangeRetryStarted) {
-                        showPdfRangeRetryModal(pdfTooLargeError);
-                        return;
-                    }
-                    if (staleChannelTurn) {
-                        cleanupFailedStream(userMessageElement, botMessageElement, true);
-                        return;
-                    }
-                    if (persistenceErrorOccurred) {
-                        toggleSendButton(false);
-                        initializeNewImages(botMessageElement);
-                        return;
-                    }
-                    if (queuedForActivePhone) {
-                        if (botMessageElement?.parentNode) botMessageElement.remove();
-                    }
-                    if (!streamContentReceived && !streamErrorOccurred && !persistedByServer) {
-                        cleanupFailedStream(userMessageElement, botMessageElement, true);
-                        const hadAttachments = hadOutgoingAttachments;
-                        if (hadAttachments) {
-                            NotificationModal.error(() => window.AurvekI18n.t('chat.empty_response'),
-                                () => window.AurvekI18n.t('chat.empty_files'));
-                        } else {
-                            NotificationModal.error(() => window.AurvekI18n.t('chat.empty_response'),
-                                () => window.AurvekI18n.t('chat.empty_restored'));
-                        }
-                        return;
-                    }
-                    if (streamErrorOccurred && !streamContentReceived && !persistedByServer) {
-                        cleanupFailedStream(userMessageElement, botMessageElement, true);
-                        return;
-                    }
-                    streamSucceeded = true;
-                    toggleSendButton(false);
-                    initializeNewImages(botMessageElement);
-                    if (updatedChatName) {
-                        updateActiveChatName(updatedChatName);
-                    }
-                    return;
-                }
+                if (done) return finishStream();
                 if (chatPerfTrace && !chatPerfTrace.firstStreamByteSeen) {
                     chatPerfTrace.firstStreamByteSeen = true;
                     markChatPerf('client_first_stream_byte', { bytes: value ? value.byteLength : 0 });
@@ -2986,59 +2920,7 @@ function sendMessage(messageText, options = {}) {
                     if (line.startsWith('data: ')) {
                         const data = line.slice(6).trim();
 
-                        if (data === '[DONE]') {
-                            finishChatPerf();
-                            refreshMemoryHealthBanner();
-                            if (userStopped && !streamContentReceived && !persistedByServer) {
-                                if (botMessageElement?.parentNode) botMessageElement.remove();
-                                if (userMessageElement?.parentNode && !hadOutgoingAttachments) {
-                                    const inputEl = document.getElementById('message-text');
-                                    if (messageText_raw && inputEl && !inputEl.value && conversationIdsMatch(currentConversationId, sendConversationId)) {
-                                        inputEl.value = messageText_raw;
-                                    }
-                                    userMessageElement.remove();
-                                }
-                                restoreOutgoingAnnotations();
-                                toggleSendButton(false);
-                                return;
-                            }
-                            if (pdfTooLargeError && !pdfRangeRetryStarted) {
-                                showPdfRangeRetryModal(pdfTooLargeError);
-                                return;
-                            }
-                            if (staleChannelTurn) {
-                                cleanupFailedStream(userMessageElement, botMessageElement, true);
-                                return;
-                            }
-                            if (persistenceErrorOccurred) {
-                                toggleSendButton(false);
-                                initializeNewImages(botMessageElement);
-                                return;
-                            }
-                            if (queuedForActivePhone) {
-                                if (botMessageElement?.parentNode) botMessageElement.remove();
-                            }
-                            if (!streamContentReceived && !streamErrorOccurred && !persistedByServer) {
-                                cleanupFailedStream(userMessageElement, botMessageElement, true);
-                                const hadAttachments = hadOutgoingAttachments;
-                                if (hadAttachments) {
-                                    NotificationModal.error(() => window.AurvekI18n.t('chat.empty_response'),
-                                        () => window.AurvekI18n.t('chat.empty_files'));
-                                } else {
-                                    NotificationModal.error(() => window.AurvekI18n.t('chat.empty_response'),
-                                        () => window.AurvekI18n.t('chat.empty_restored'));
-                                }
-                                return;
-                            }
-                            if (streamErrorOccurred && !streamContentReceived && !persistedByServer) {
-                                cleanupFailedStream(userMessageElement, botMessageElement, true);
-                                return;
-                            }
-                            streamSucceeded = true;
-                            toggleSendButton(false);
-                            initializeNewImages(botMessageElement);
-                            return;
-                        }
+                        if (data === '[DONE]') return finishStream();
                         try {
                             const parsedData = JSON.parse(data);
 
@@ -3432,118 +3314,28 @@ function sendMessage(messageText, options = {}) {
     .catch(error => {
         markChatPerf('client_error', { error: error && error.message ? error.message : String(error) });
         finishChatPerf('client_stream_error');
+        if (error.renderedAttachmentElements) {
+            renderedAttachmentElements = error.renderedAttachmentElements;
+            uploadedAttachmentRefs = getAttachmentRefsFromUploadElements(renderedAttachmentElements);
+        }
+        cleanupFailedStream({ keepResponse: streamContentReceived });
+        if (!persistedByServer && scratchpadTurn && window.AurvekScratchpad) {
+            window.AurvekScratchpad.onTurnFailed(scratchpadTurn, null);
+        }
+        if (error.name === 'AbortError') return;
         if (error.uploadFailed) {
-            if (error.renderedAttachmentElements) {
-                renderedAttachmentElements = error.renderedAttachmentElements;
-                uploadedAttachmentRefs = typeof getAttachmentRefsFromUploadElements === 'function'
-                    ? getAttachmentRefsFromUploadElements(renderedAttachmentElements)
-                    : uploadedAttachmentRefs;
-            }
-            discardUploadedRefs();
-            // Remove the failed attachment echoes and revoke their blob object URLs
-            // so a re-send does not stack "Failed" echoes or leak blob URLs.
-            if (error.renderedAttachmentElements) {
-                error.renderedAttachmentElements.forEach((el) => {
-                    if (!el) return;
-                    el.querySelectorAll('img[src^="blob:"]').forEach((img) => {
-                        URL.revokeObjectURL(img.src);
-                    });
-                    if (el.parentNode) {
-                        el.remove();
-                    }
-                });
-            }
-            if (botMessageElement && botMessageElement.parentNode) {
-                botMessageElement.remove();
-            }
-            if (userMessageElement && userMessageElement.parentNode) {
-                document.getElementById('message-text').value = messageText_raw;
-                userMessageElement.remove();
-            }
-            restoreOutgoingAnnotations();
-            if (scratchpadTurn && window.AurvekScratchpad) {
-                window.AurvekScratchpad.onTurnFailed(scratchpadTurn, null);
-            }
-            removeLoadingIndicator();
-            toggleSendButton(false);
-            document.getElementById('message-text').disabled = false;
-            const submitBtn = document.querySelector('#form-message button[type="submit"]');
-            if (submitBtn) submitBtn.disabled = false;
-            document.getElementById('message-text').focus();
-            document.getElementById('message-text').style.height = 'auto';
             NotificationModal.error(() => window.AurvekI18n.t('chat.upload_failed'),
                 window.AurvekEmbed ? () => window.AurvekI18n.t('chat.upload_before_send')
                     : error.message || window.AurvekI18n.t('chat.upload_before_send'));
             return;
         }
-
-        if (error.name === 'AbortError') {
-            discardUploadedRefs();
-            // Clean up in-progress attachment echoes (and revoke their blob URLs)
-            // from the cancelled upload, mirroring the uploadFailed branch.
-            if (error.renderedAttachmentElements) {
-                error.renderedAttachmentElements.forEach((el) => {
-                    if (!el) return;
-                    el.querySelectorAll('img[src^="blob:"]').forEach((img) => {
-                        URL.revokeObjectURL(img.src);
-                    });
-                    if (el.parentNode) {
-                        el.remove();
-                    }
-                });
-            }
-            if (!streamContentReceived && !persistedByServer) {
-                const abortedDuringUpload = Boolean(error.renderedAttachmentElements);
-                if (userMessageElement && userMessageElement.parentNode && (!hadOutgoingAttachments || abortedDuringUpload)) {
-                    const inputEl = document.getElementById('message-text');
-                    if (messageText_raw && inputEl && !inputEl.value && conversationIdsMatch(currentConversationId, sendConversationId)) {
-                        inputEl.value = messageText_raw;
-                    }
-                    userMessageElement.remove();
-                }
-                if (botMessageElement && botMessageElement.parentNode) {
-                    botMessageElement.remove();
-                }
-                restoreOutgoingAnnotations();
-            }
-            removeLoadingIndicator();
-            if (scratchpadTurn && window.AurvekScratchpad) {
-                window.AurvekScratchpad.onTurnFailed(scratchpadTurn, null);
-            }
-            toggleSendButton(false);
-            document.getElementById('message-text').disabled = false;
-            const submitBtn = document.querySelector('#form-message button[type="submit"]');
-            if (submitBtn) submitBtn.disabled = false;
-            document.getElementById('message-text').focus();
-            return;
-        }
         console.error('Stream error:', error);
-
         if (streamContentReceived || persistedByServer) {
-            // Partial content or server persistence confirmed -- keep messages.
-            removeLoadingIndicator();
-            toggleSendButton(false);
-            document.getElementById('message-text').disabled = false;
-            const submitBtn = document.querySelector('#form-message button[type="submit"]');
-            if (submitBtn) submitBtn.disabled = false;
-            document.getElementById('message-text').focus();
-            document.getElementById('message-text').style.height = 'auto';
             NotificationModal.warning(() => window.AurvekI18n.t('chat.stream_interrupted'),
                 () => window.AurvekI18n.t('chat.stream_partial'));
         } else {
-            discardUploadedRefs();
-            cleanupFailedStream(userMessageElement, botMessageElement, true);
-            if (scratchpadTurn && window.AurvekScratchpad) {
-                window.AurvekScratchpad.onTurnFailed(scratchpadTurn, null);
-            }
-            const hadAttachments = hadOutgoingAttachments;
-            if (hadAttachments) {
-                showProviderAwareError(window.AurvekI18n.t('chat.message_failed'),
-                    attachmentTimeoutMessage);
-            } else {
-                showProviderAwareError(window.AurvekI18n.t('chat.message_failed'),
-                    window.AurvekI18n.t('chat.message_restored'));
-            }
+            showProviderAwareError(window.AurvekI18n.t('chat.message_failed'),
+                window.AurvekI18n.t('chat.message_restored'));
         }
     });
 
@@ -5773,6 +5565,8 @@ async function loadMessages(
         }
         window.applicationConversation = conversationInfo.application
             ? {id: conversationId, application: conversationInfo.application} : null;
+        const composer = document.getElementById('message-text');
+        if (composer) composer.dataset.textOnlyPrompt = String(conversationInfo.gransabio_enabled === true);
         followBackgroundUpdates(conversationId, messages);
         setCurrentModelAvailability(conversationInfo.llm_enabled, conversationInfo.llm_id);
         setIncognitoUiState(isConversationIncognitoData(conversationInfo));
@@ -5830,8 +5624,9 @@ async function loadMessages(
         }
 
         if (prepend) {
-            const anchor = chatMessagesContainer.firstElementChild;
+            const anchor = chatMessagesContainer.querySelector('.message') || chatMessagesContainer.firstElementChild;
             const anchorTop = anchor ? anchor.getBoundingClientRect().top : 0;
+            renderChatDays(tempDiv, anchor);
             chatMessagesContainer.insertBefore(tempDiv, chatMessagesContainer.firstChild);
             showPromptInfo();
             if (anchor) {
@@ -5839,6 +5634,7 @@ async function loadMessages(
                 chatWindow.scrollTop += newAnchorTop - anchorTop;
             }
         } else {
+            renderChatDays(tempDiv);
             chatMessagesContainer.appendChild(tempDiv);
             showPromptInfo();
             chatWindow.scrollTop = chatWindow.scrollHeight;
@@ -5882,6 +5678,94 @@ async function loadMessages(
             releaseActiveMessageLoad(loadState, true);
         }
     }
+}
+
+function localChatDay(date) {
+    // Calendar days stay one day apart across daylight saving changes.
+    return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86400000;
+}
+
+function chatDayLabel(date, today = new Date()) {
+    const age = localChatDay(today) - localChatDay(date);
+    const locale = window.AurvekI18n.locale;
+    if (age === 0 || age === 1) {
+        const label = new Intl.RelativeTimeFormat(locale, { numeric: 'auto' }).format(-age, 'day');
+        return label.charAt(0).toLocaleUpperCase(locale) + label.slice(1);
+    }
+    return date.toLocaleDateString(locale, age > 1 && age < 7
+        ? { weekday: 'long' }
+        : { day: 'numeric', month: 'long', year: 'numeric' });
+}
+
+function updateChatDay(message, previous) {
+    const date = message._chatDate;
+    if (previous && localChatDay(previous) === localChatDay(date)) {
+        message._daySeparator?.remove();
+        message._daySeparator = null;
+    } else if (!message._daySeparator) {
+        const separator = document.createElement('time');
+        separator.className = 'chat-day-separator';
+        separator.dateTime = date.toISOString();
+        window.AurvekI18n.bindValue(separator, () => chatDayLabel(date));
+        message.before(separator);
+        message._daySeparator = separator;
+    }
+}
+
+function renderChatDays(page, following = null) {
+    let previous = null;
+    for (const message of Array.from(page.children)) {
+        if (!message._chatDate) continue;
+        updateChatDay(message, previous);
+        previous = message._chatDate;
+    }
+    // Only the seam between pages can change an existing day's heading.
+    if (previous && following?._chatDate) updateChatDay(following, previous);
+}
+
+function observeLiveChatDays(container) {
+    // History arrives in page wrappers. New messages, including uploads, are direct children.
+    new MutationObserver(records => {
+        if (currentChatView !== 'conversation' || container.classList.contains('scratchpad-mode')) return;
+        for (const record of records) {
+            for (const node of record.removedNodes) {
+                const heading = node._daySeparator;
+                if (heading?.parentElement !== container) continue;
+                const next = heading.nextElementSibling;
+                if (next?._chatDate && localChatDay(next._chatDate) === localChatDay(node._chatDate)) {
+                    next._daySeparator = heading;
+                } else {
+                    heading.remove();
+                }
+                node._daySeparator = null;
+            }
+            for (const message of record.addedNodes) {
+                if (message.parentElement !== container || !message.classList?.contains('message')) continue;
+                message._chatDate ??= new Date();
+                let previous = message.previousElementSibling;
+                while (previous && !previous._chatDate) {
+                    const last = previous.lastElementChild;
+                    if (last?._chatDate) {
+                        previous = last;
+                        break;
+                    }
+                    previous = previous.previousElementSibling;
+                }
+                updateChatDay(message, previous?._chatDate);
+            }
+        }
+    }).observe(container, { childList: true });
+
+    function refreshAtMidnight() {
+        const now = new Date();
+        for (const separator of container.querySelectorAll('.chat-day-separator')) {
+            const date = new Date(separator.dateTime);
+            window.AurvekI18n.bindValue(separator, () => chatDayLabel(date));
+        }
+        const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+        setTimeout(refreshAtMidnight, tomorrow - now);
+    }
+    refreshAtMidnight();
 }
 
 function refreshActiveConversation() {
@@ -7376,7 +7260,6 @@ class ModelSelector {
             tooltip.className = 'model-error-tooltip';
             tooltip.textContent = message;
             tooltip.style.cssText = 'position:absolute;top:100%;left:50%;transform:translateX(-50%);background:#f44336;color:#fff;padding:4px 10px;border-radius:4px;font-size:0.8rem;white-space:nowrap;z-index:1000;margin-top:4px;';
-            this.modelSelectorContainer.style.position = 'relative';
             this.modelSelectorContainer.appendChild(tooltip);
             setTimeout(() => tooltip.remove(), 3000);
         }
@@ -7905,6 +7788,7 @@ class MultiAiManager {
 
 // Initialize model selector, extension selector, and multi-ai manager when DOM is loaded
 document.addEventListener('DOMContentLoaded', function() {
+    observeLiveChatDays(document.getElementById('chat-messages-container'));
     initializePromptInfoModal();
     document.getElementById('change-unavailable-model-btn')?.addEventListener('click', event => {
         event.stopPropagation();

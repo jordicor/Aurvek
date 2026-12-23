@@ -2313,10 +2313,6 @@ body.dragover #drop-zone-overlay { /* Assuming you add class to body */
 /* Responsive adjustments */
 @media (max-width: 768px) {
     .model-dropdown-menu {
-        min-width: 260px;
-        max-width: calc(100vw - 40px);
-        left: 20px;
-        transform: none;
         border-radius: var(--fa-border-radius-small);
     }
     

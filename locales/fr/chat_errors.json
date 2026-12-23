@@ -59,6 +59,7 @@
   "attachment_not_found": "Pièce jointe introuvable",
   "attachment_variant_not_found": "Variante de la pièce jointe introuvable",
   "attachment_deleted": "Pièce jointe supprimée",
+  "text_file_limit": "Vous pouvez joindre jusqu’à {count} fichiers texte différents par message.",
   "upload_invalid": "La pièce jointe n’a pas pu être acceptée. Vérifiez son type et sa taille, puis joignez-la à nouveau.",
   "file_type_invalid": "Type de fichier non valide",
   "pdf_load_failed": "Erreur lors du chargement des PDF",

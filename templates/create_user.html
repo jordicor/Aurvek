@@ -373,13 +373,13 @@
                 initialCountry: "auto",
                 geoIpLookup: async function(success) {
                     try {
-                        const response = await secureFetch('/api/get-ip-info');
+                        const response = await secureFetch('/api/client-country');
                         if (!response) {
                             success("us");
                             return;
                         }
-                        const ipinfo = await response.json();
-                        success(ipinfo.country);
+                        const clientCountry = await response.json();
+                        success(clientCountry.country || 'us');
                     } catch {
                         success("us");
                     }

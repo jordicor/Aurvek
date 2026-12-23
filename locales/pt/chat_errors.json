@@ -59,6 +59,7 @@
   "attachment_not_found": "Anexo não encontrado",
   "attachment_variant_not_found": "Variante do anexo não encontrada",
   "attachment_deleted": "Anexo eliminado",
+  "text_file_limit": "Você pode anexar até {count} arquivos de texto diferentes por mensagem.",
   "upload_invalid": "Não foi possível aceitar o anexo. Verifique o tipo e o tamanho e volte a anexá-lo.",
   "file_type_invalid": "Tipo de ficheiro inválido",
   "pdf_load_failed": "Erro ao carregar os PDF",

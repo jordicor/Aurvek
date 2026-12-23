@@ -23,7 +23,10 @@ from integrations.telephony.openai_live import OpenAILiveClient, live_session_co
 from integrations.telephony.phone_context import create_phone_channel_turn
 from integrations.telephony.schemas import CALL_TERMINAL_STATUSES
 from integrations.telephony.session import PhoneMediaSession, PhoneMediaSessionError
-from integrations.telephony.snapshot import realtime_voice_from_snapshot
+from integrations.telephony.snapshot import (
+    realtime_voice_from_snapshot, runtime_model_from_snapshot, speech_eagerness_from_snapshot,
+    reasoning_selection_from_snapshot,
+)
 from integrations.telephony.transport import iter_sse_payloads
 from log_config import logger
 
@@ -36,6 +39,7 @@ class LiveTranscriptSegment:
     updated_at: float = 0.0
     suppressed: bool = False
     audio_end_bytes: int | None = None
+    audio_start_bytes: int = 0
 
     @property
     def text(self):
@@ -73,7 +77,9 @@ class NativeLivePhoneSession(PhoneMediaSession):
             from integrations.live.billing import LiveUsageMeter
             from integrations.telephony.billing import PhoneLiveBillingMeter
             client = GeminiLiveClient(api_key_provider=lambda: gemini_key,
-                                      session_loader=self._configuration, pcmu=True)
+                session_loader=self._configuration, pcmu=True,
+                model=runtime_model_from_snapshot(context.call_snapshot),
+                thinking_level=reasoning_selection_from_snapshot(context.call_snapshot)["mode"])
             meter = PhoneLiveBillingMeter(context.call_id, include_stt=False,
                                           service=billing_service, stream_attempt=context.stream_attempt)
             self._native_usage = LiveUsageMeter(user_id=context.owner_user_id,
@@ -87,6 +93,7 @@ class NativeLivePhoneSession(PhoneMediaSession):
             context, stt=client, billing_meter=meter, **kwargs,
         )
         self._output = asyncio.Queue(maxsize=1500 if self._gemini else 250)
+        self._output_generation = 0
         self._delegations = asyncio.Queue(maxsize=8)
         self._delegation_ids = set()
         self._segments = []
@@ -96,11 +103,13 @@ class NativeLivePhoneSession(PhoneMediaSession):
         self._recent = []
         self._flush_lock = asyncio.Lock()
         self._live_suppressed = False
+        self._discarded_output = False
         self._live_websocket = None
         self._audio_received = 0
         self._audio_sent = 0
         self._audio_enqueued = 0
         self._audio_confirmed = 0
+        self._assistant_audio_boundary = 0
         self._cleared_through = 0
         self._recording_audio_end_ms = 0
         self._last_spoken_at = 0.0
@@ -110,15 +119,15 @@ class NativeLivePhoneSession(PhoneMediaSession):
         self._delegate_active = False
         self._delegation_requests = {}
         self._canceled_delegations = set()
+        self._native_draining = False
 
     async def _ensure_live_billing_coverage(self):
         from billing.usage_reservations import InsufficientBalanceError
         await super()._ensure_live_billing_coverage()
-        if self._native_usage:
+        if self._native_usage and not self._native_draining:
             try:
                 async with phone_billing_context(self.repository.connection_factory, self.context.call_id):
                     await self._native_usage.cover()
-                    await self._native_usage.provider_started()
             except InsufficientBalanceError:
                 raise PhoneBillingExhausted("Native voice balance exhausted") from None
 
@@ -145,6 +154,9 @@ class NativeLivePhoneSession(PhoneMediaSession):
             snapshot = self.context.call_snapshot
             if (selection.backend is None or selection.backend["id"] != snapshot.get("backend_llm_id")
                     or selection.model["id"] != snapshot.get("runtime_llm_id")
+                    or selection.model["model"] != runtime_model_from_snapshot(snapshot)
+                    or selection.speech_eagerness != speech_eagerness_from_snapshot(snapshot)
+                    or selection.reasoning != reasoning_selection_from_snapshot(snapshot)
                     or selection.voice != realtime_voice_from_snapshot(snapshot)):
                 raise PhoneMediaSessionError("Real-time settings changed before the call; start a new call")
             from chat.services.annotations import format_message_with_annotations, has_annotations_column
@@ -184,39 +196,44 @@ class NativeLivePhoneSession(PhoneMediaSession):
             budget -= len(text)
             if budget <= 0:
                 break
-        return live_session_configuration(
+        configuration = live_session_configuration(
             instructions=instructions, history=list(reversed(items)),
             voice=realtime_voice_from_snapshot(self.context.call_snapshot) or ("Kore" if self._gemini else "marin"),
+            model=runtime_model_from_snapshot(self.context.call_snapshot),
+            speech_eagerness=speech_eagerness_from_snapshot(self.context.call_snapshot),
         )
+        if self._native_usage:
+            async with phone_billing_context(self.repository.connection_factory, self.context.call_id):
+                await self._native_usage.provider_started()
+        return configuration
 
     async def _stt_loop(self, websocket):
         self._live_websocket = websocket
         async for event in self.stt.events():
-            await self._provider_event(event, websocket)
+            try:
+                await self._provider_event(event, websocket)
+            except PhoneBillingExhausted:
+                if not self._native_draining:
+                    await self._terminate_balance_exhausted(websocket)
+                return
 
     async def _provider_event(self, event, websocket, *, draining=False):
+        draining = draining or self._native_draining
         kind = event["type"]
         if kind == "session.usage.updated" and self._native_usage:
             await self._native_usage.observe(event)
+            if not draining and not self._native_draining:
+                await self._ensure_live_billing_coverage()
         elif kind == "session.output_audio.interrupted":
             # Provider interruption is normal barge-in, not a call failure.
-            self._cleared_through = self._audio_sent
-            self._last_turn_complete_at = 0.0
-            while not self._output.empty():
-                self._output.get_nowait()
-                self._output.task_done()
-            self._audio_enqueued = self._audio_sent
-            if not draining and self._stream_sid:
-                await websocket.send_json(build_clear_message(stream_sid=str(self._stream_sid)))
-            for segment in self._segments:
-                if segment.participant == "assistant":
-                    segment.suppressed = True
-            self._trim_live_recording()
-        elif kind == "session.turn.completed":
-            self._last_turn_complete_at = self._monotonic()
+            await self._discard_native_output(websocket, draining=draining)
+        elif kind in {"session.turn.completed", "session.segment.completed"}:
+            if kind == "session.turn.completed":
+                self._last_turn_complete_at = self._monotonic()
             for segment in self._segments:
                 if segment.participant == "assistant" and segment.audio_end_bytes is None:
                     segment.audio_end_bytes = self._audio_enqueued
+            self._assistant_audio_boundary = self._audio_enqueued
             self._open_segments.clear()
         elif kind == "session.delegation.canceled":
             self._canceled_delegations.add(event["delegation_id"])
@@ -229,9 +246,17 @@ class NativeLivePhoneSession(PhoneMediaSession):
             # Buffering it behind the cached greeting adds that greeting's
             # duration to every later response and can overflow the queue.
             if not draining and not self._live_suppressed and self._greeting_done.is_set():
+                if self._discarded_output:
+                    self._open_segments.pop("assistant", None)
+                self._discarded_output = False
                 self._audio_enqueued += len(audio)
                 for offset in range(0, len(audio), 160):
-                    self._output.put_nowait(audio[offset:offset + 160])
+                    self._output.put_nowait((self._output_generation, audio[offset:offset + 160]))
+            else:
+                self._discarded_output = True
+                unfinished = self._open_segments.pop("assistant", None)
+                if self._gemini and unfinished is not None:
+                    unfinished.suppressed = True
         elif kind in {"session.input_transcript.delta", "session.output_transcript.delta"}:
             participant = "caller" if kind == "session.input_transcript.delta" else "assistant"
             delta, start, end = event.get("delta"), event.get("start_ms"), event.get("end_ms")
@@ -247,13 +272,14 @@ class NativeLivePhoneSession(PhoneMediaSession):
             segment = self._open_segments.get(participant)
             if segment is None or start > segment.fragments[-1]["end_ms"] + 1200:
                 self._next_segment += 1
-                segment = LiveTranscriptSegment(self._next_segment, participant)
+                segment = LiveTranscriptSegment(self._next_segment, participant,
+                    audio_start_bytes=self._assistant_audio_boundary)
                 self._segments.append(segment)
                 self._open_segments[participant] = segment
             segment.fragments.append({"delta": delta, "start_ms": start, "end_ms": end})
             segment.updated_at = now
             segment.suppressed |= participant == "assistant" and (
-                self._live_suppressed or not self._greeting_done.is_set()
+                self._discarded_output or self._live_suppressed or not self._greeting_done.is_set()
             )
             self._recent.append((participant, delta))
             # Bounded working context; canonical history remains in MESSAGES.
@@ -296,7 +322,7 @@ class NativeLivePhoneSession(PhoneMediaSession):
         last_mark = 0
         while not self._stopping.is_set():
             try:
-                audio = await asyncio.wait_for(self._output.get(), 0.2)
+                generation, audio = await asyncio.wait_for(self._output.get(), 0.2)
             except TimeoutError:
                 continue
             try:
@@ -304,7 +330,7 @@ class NativeLivePhoneSession(PhoneMediaSession):
                     continue
                 await asyncio.sleep(max(0, next_send - time.monotonic()))
                 async with self._audio_lock:
-                    if self._live_suppressed:
+                    if self._live_suppressed or generation != self._output_generation:
                         continue
                     await websocket.send_json(build_media_message(stream_sid=str(self._stream_sid), audio=audio))
                     # Scheduling jitter must not make adjacent PCM frames
@@ -378,6 +404,7 @@ class NativeLivePhoneSession(PhoneMediaSession):
                 if playout_target is None:
                     playout_target = self._audio_sent
                 if self._audio_confirmed >= playout_target:
+                    self._native_draining = True
                     await self.stt.close()
                     await asyncio.wait_for(self._output.join(), 4)
                     async with asyncio.timeout(4):
@@ -523,7 +550,7 @@ class NativeLivePhoneSession(PhoneMediaSession):
                 # an exact word/audio playback alignment.
                 heard = (not segment.suppressed and self._audio_sent > 0 and (
                     not self._gemini or segment.audio_end_bytes is not None
-                    and segment.audio_end_bytes <= self._audio_confirmed))
+                    and segment.audio_start_bytes < segment.audio_end_bytes <= self._audio_confirmed))
                 if foreground_owned and (segment.participant == "caller" or heard):
                     cursor = await conn.execute(
                         "INSERT INTO MESSAGES(conversation_id,user_id,message,type,llm_id) VALUES(?,?,?,?,?)",
@@ -555,6 +582,7 @@ class NativeLivePhoneSession(PhoneMediaSession):
 
     async def _drain_twilio_stop(self, websocket):
         self._twilio_stop_observed = True
+        self._native_draining = True
         await self.stt.close()
         for event in self.stt.drain_events():
             await self._provider_event(event, websocket, draining=True)
@@ -572,6 +600,7 @@ class NativeLivePhoneSession(PhoneMediaSession):
         # Settle while the phone still owns the conversation. The Twilio
         # completion callback can release that ownership immediately.
         try:
+            self._native_draining = True
             await self.stt.close()
             for event in self.stt.drain_events():
                 await self._provider_event(event, self._live_websocket, draining=True)
@@ -580,6 +609,7 @@ class NativeLivePhoneSession(PhoneMediaSession):
             await super()._hangup(reason)
 
     async def _finalize_session(self, tasks):
+        self._native_draining = True
         try:
             await super()._finalize_session(tasks)
         finally:
@@ -641,14 +671,32 @@ class NativeLivePhoneSession(PhoneMediaSession):
 
     async def _interrupt_active_output(self, *, reason):
         self._live_suppressed = True
-        self._cleared_through = self._audio_sent
-        while not self._output.empty():
-            self._output.get_nowait()
-            self._output.task_done()
-        if self._live_websocket is not None and self._stream_sid:
-            await self._live_websocket.send_json(build_clear_message(stream_sid=str(self._stream_sid)))
-        self._trim_live_recording()
-        await super()._interrupt_active_output(reason=reason)
+        # A cached notice may own the audio lock until its barge-in completes.
+        try:
+            await super()._interrupt_active_output(reason=reason)
+        finally:
+            await self._discard_native_output(self._live_websocket)
+            self._live_suppressed = True
+
+    async def _discard_native_output(self, websocket, *, draining=False):
+        async with self._audio_lock:
+            self._output_generation += 1
+            self._cleared_through = self._audio_sent
+            self._last_turn_complete_at = 0.0
+            while not self._output.empty():
+                self._output.get_nowait()
+                self._output.task_done()
+            self._audio_enqueued = self._audio_sent
+            self._assistant_audio_boundary = self._audio_sent
+            for segment in self._segments:
+                if (segment.participant == "assistant"
+                        and (segment.audio_end_bytes is None or segment.audio_end_bytes > self._audio_confirmed)):
+                    segment.suppressed = True
+            self._open_segments.pop("assistant", None)
+            self._discarded_output = True
+            self._trim_live_recording()
+            if not draining and not self._native_draining and self._stream_sid and websocket is not None:
+                await websocket.send_json(build_clear_message(stream_sid=str(self._stream_sid)))
 
     def _trim_live_recording(self):
         self._recording_audio_end_ms = int((time.monotonic() - self._call_started_monotonic) * 1000)
@@ -657,15 +705,10 @@ class NativeLivePhoneSession(PhoneMediaSession):
     async def _play_notice(self, kind, websocket):
         suppressed = self._live_suppressed
         self._live_suppressed = True
-        self._cleared_through = self._audio_sent
-        while not self._output.empty():
-            self._output.get_nowait()
-            self._output.task_done()
         try:
-            if self._stream_sid:
-                await websocket.send_json(build_clear_message(stream_sid=str(self._stream_sid)))
-            self._trim_live_recording()
-            await super()._play_notice(kind, websocket)
+            await self._discard_native_output(websocket)
+            if not self._native_draining:
+                await super()._play_notice(kind, websocket)
         finally:
             self._live_suppressed = suppressed
 
@@ -690,14 +733,15 @@ class NativeLivePhoneSession(PhoneMediaSession):
                 warning = self.clock.peek_safe_point()
                 directive = warning.safe_point_directive
                 if directive is not None and directive.source == "milestone":
-                    await self.stt.commentary(warning.internal_clock_block())
-                    await self.repository.record_delivered_call_milestones(
-                        call_id=self.context.call_id, provider_call_sid=self.context.provider_call_sid,
-                        fencing_token=self.context.foreground_epoch,
-                        lease_owner=self.context.foreground_lease_owner,
-                        milestones_seconds=directive.crossed_milestones_seconds,
-                    )
-                    self.clock.acknowledge_milestones(directive.crossed_milestones_seconds)
+                    delivered = await self.stt.commentary(warning.internal_clock_block())
+                    if delivered is not False:
+                        await self.repository.record_delivered_call_milestones(
+                            call_id=self.context.call_id, provider_call_sid=self.context.provider_call_sid,
+                            fencing_token=self.context.foreground_epoch,
+                            lease_owner=self.context.foreground_lease_owner,
+                            milestones_seconds=directive.crossed_milestones_seconds,
+                        )
+                        self.clock.acknowledge_milestones(directive.crossed_milestones_seconds)
                 silence = self.silence.at_safe_point()
                 if silence is not None:
                     if silence.end_call is not None:

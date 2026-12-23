@@ -234,6 +234,8 @@
   "language.removed": "Langue supprimée : {language}.",
   "language.search": "Rechercher des langues",
   "language.search_automatic": "Rechercher des langues (automatique si le champ est vide)",
+  "memory.chat_time": "Contexte temporel de la conversation",
+  "memory.chat_time_help": "L’IA reçoit les dates et heures de début et de fin de chaque groupe de messages. Un nouveau groupe commence à minuit ou après deux heures d’inactivité. Si vous désactivez cette option, l’IA connaît toujours l’heure actuelle et les dates restent visibles dans le chat.",
   "memory.cross_chat": "Mémoire interconversations",
   "memory.cross_chat_help": "Autorisez Aurvek à mémoriser du contexte utile entre les conversations.",
   "memory.degraded": "La mémoire est temporairement dégradée. Les réponses peuvent ne pas utiliser la mémoire à long terme enregistrée.",

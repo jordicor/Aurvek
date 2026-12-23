@@ -854,6 +854,20 @@
                 <i class="fas fa-brain me-2"></i>{{ t('profile.memory.title') }}
             </div>
 
+            <div class="memory-settings-card mb-3">
+                <div class="memory-settings-row">
+                    <div class="memory-settings-copy">
+                        <h5><label for="chatTimeContext">{{ t('profile.memory.chat_time') }}</label></h5>
+                        <p id="chatTimeContextHelp">{{ t('profile.memory.chat_time_help') }}</p>
+                        <small id="chatTimeContextStatus" role="status"></small>
+                    </div>
+                    <div class="form-check form-switch memory-settings-switch">
+                        <input class="form-check-input" type="checkbox" role="switch" id="chatTimeContext"
+                               aria-describedby="chatTimeContextHelp" {% if chat_time_context_enabled %}checked{% endif %}>
+                    </div>
+                </div>
+            </div>
+
             <div class="memory-settings-card">
                 <div class="memory-health-alert" id="memoryHealthAlert">
                     <i class="fas fa-triangle-exclamation"></i>
@@ -1542,6 +1556,31 @@
         }
     });
     {% endif %}
+
+    document.getElementById('chatTimeContext').addEventListener('change', async function() {
+        const status = document.getElementById('chatTimeContextStatus');
+        const enabled = this.checked;
+        this.disabled = true;
+        status.className = 'text-muted';
+        status.textContent = profileSettingsText('status.saving');
+        try {
+            const response = await fetch('/api/user/chat-time-context', {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ enabled })
+            });
+            if (!response.ok || (await response.json()).enabled !== enabled) {
+                throw new Error('Could not save chat time context');
+            }
+            status.textContent = profileSettingsText('modal.saved');
+        } catch {
+            this.checked = !enabled;
+            status.className = 'text-danger';
+            status.textContent = profileSettingsText('memory.save_failed');
+        } finally {
+            this.disabled = false;
+        }
+    });
 
     // --- Atagia memory settings ---
     (async function initMemorySettings() {

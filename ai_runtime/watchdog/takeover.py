@@ -101,6 +101,8 @@ def _takeover_tool_chunk(chunk: Any) -> tuple[str, dict | None]:
         return "content", None
     if payload.get("tool_call_pending"):
         return "pending", None
+    if isinstance(payload.get("tool_calls"), list):
+        return "tool", None
     tool_call = payload.get("tool_call")
     if isinstance(tool_call, dict):
         return "tool", tool_call

@@ -59,6 +59,7 @@
   "attachment_not_found": "Allegato non trovato",
   "attachment_variant_not_found": "Variante dell’allegato non trovata",
   "attachment_deleted": "Allegato eliminato",
+  "text_file_limit": "Puoi allegare fino a {count} file di testo diversi per messaggio.",
   "upload_invalid": "Non è stato possibile accettare l’allegato. Controlla il tipo e la dimensione, quindi allegalo di nuovo.",
   "file_type_invalid": "Tipo di file non valido",
   "pdf_load_failed": "Errore durante il caricamento dei PDF",

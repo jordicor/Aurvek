@@ -2302,13 +2302,6 @@ body {
 
 /* Responsive adjustments */
 @media (max-width: 768px) {
-    .model-dropdown-menu {
-        min-width: 240px;
-        max-width: calc(100vw - 40px);
-        left: 20px;
-        transform: none;
-    }
-    
     .model-item {
         padding: 10px 16px;
         font-size: 0.85rem;

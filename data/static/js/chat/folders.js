@@ -50,6 +50,18 @@ async function initializeFolders() {
 
 // Setup event listeners for folders
 function setupFoldersEventListeners() {
+    const expandButton = document.getElementById('expand-folders-btn');
+    expandButton?.addEventListener('click', () => {
+        const list = expandButton.closest('.list-group');
+        const expanded = list.classList.toggle('folders-expanded');
+        const label = AurvekI18n.t(expanded ? 'chat_ui.folder.restore' : 'chat_ui.folder.expand');
+        expandButton.title = label;
+        expandButton.setAttribute('aria-label', label);
+        expandButton.setAttribute('aria-pressed', String(expanded));
+        expandButton.querySelector('i').className = expanded ? 'fas fa-compress' : 'fas fa-expand';
+        expandButton.scrollIntoView({ block: 'nearest' });
+    });
+
     // Add folder button
     document.getElementById('add-folder-header-btn')?.addEventListener('click', showAddFolderModal);
     
@@ -129,8 +141,8 @@ const saveFolderHandler = withSession(async function() {
         
         if (response.ok) {
             NotificationModal.toast(result.message || folderText('saved'), 'success');
-            await loadChatFolders();
-            
+            await reloadFoldersPreservingState();
+
             // Update existing chat menus
             updateAllChatMenus();
             
@@ -181,15 +193,19 @@ function renderChatFolders() {
     if (!container) return;
 
     container.innerHTML = '';
-    foldersDisplayedCount = 0;
-
-    const initialBatch = chatFolders.slice(0, FOLDERS_INITIAL_LIMIT);
+    folderPaginationState.clear();
+    if (currentSelectedFolderId && !chatFolders.some(folder => folder.id === currentSelectedFolderId)) {
+        currentSelectedFolderId = null;
+        updateNewChatButtonState();
+    }
+    const visibleCount = Math.max(foldersDisplayedCount, FOLDERS_INITIAL_LIMIT);
+    const initialBatch = chatFolders.slice(0, visibleCount);
     initialBatch.forEach(folder => {
         container.appendChild(createFolderElement(folder));
     });
     foldersDisplayedCount = initialBatch.length;
 
-    if (chatFolders.length > FOLDERS_INITIAL_LIMIT) {
+    if (chatFolders.length > foldersDisplayedCount) {
         appendFoldersLoadMoreButton(container);
     }
 }
@@ -228,7 +244,7 @@ function loadMoreFolders() {
 // Create folder element
 function createFolderElement(folder) {
     const folderDiv = document.createElement('div');
-    folderDiv.className = 'folder-item d-flex justify-content-between align-items-center mb-1 p-2 rounded';
+    folderDiv.className = 'folder-item d-flex justify-content-between align-items-center p-2 rounded';
     folderDiv.style.cursor = 'pointer';
     folderDiv.dataset.folderId = folder.id;
     folderDiv.dataset.folderExpanded = 'false';
@@ -237,6 +253,7 @@ function createFolderElement(folder) {
     // Folder content (left side)
     const folderContent = document.createElement('div');
     folderContent.className = 'd-flex align-items-center flex-grow-1';
+    folderContent.draggable = !admin_view && chatFolders.length > 1;
     
     // Get folder icon based on state
     const iconClass = folderDiv.dataset.folderExpanded === 'true' ? 'fa-folder-open' : 'fa-folder';
@@ -258,15 +275,23 @@ function createFolderElement(folder) {
 
     // Set tooltip with chat count
     folderDiv.title = chatCountText;
+    if (folderContent.draggable) folderContent.title = chatCountText + ' · ' + folderText('drag');
     
     // Actions dropdown (right side) - now hidden by default, shown on hover
     const actionsDiv = document.createElement('div');
     actionsDiv.className = 'folder-actions dropdown';
     actionsDiv.innerHTML = `
-        <button class="btn btn-sm btn-ghost dropdown-toggle" type="button" data-bs-toggle="dropdown" aria-expanded="false">
+        <button class="btn btn-sm btn-ghost dropdown-toggle" type="button" data-bs-toggle="dropdown"
+                data-bs-config='{"popperConfig":{"strategy":"fixed"}}' aria-expanded="false">
             <i class="fas fa-ellipsis-h"></i>
         </button>
-        <ul class="dropdown-menu dropdown-menu-dark folder-dropdown-menu">
+        <ul class="dropdown-menu dropdown-menu-end dropdown-menu-dark folder-dropdown-menu">
+            <li><button type="button" class="dropdown-item" data-move="-1">
+                <i class="fas fa-arrow-up"></i> ${folderText('move_up')}
+            </button></li>
+            <li><button type="button" class="dropdown-item" data-move="1">
+                <i class="fas fa-arrow-down"></i> ${folderText('move_down')}
+            </button></li>
             <li><a class="dropdown-item" href="#" onclick="showEditFolderModal(${folder.id})">
                 <i class="fas fa-edit"></i> ${folderText('edit')}
             </a></li>
@@ -276,18 +301,13 @@ function createFolderElement(folder) {
         </ul>
     `;
 
-    // Raise folder z-index and unlock overflow when dropdown opens
-    actionsDiv.addEventListener('shown.bs.dropdown', () => {
-        const folderItem = actionsDiv.closest('.folder-item');
-        if (folderItem) folderItem.style.zIndex = '10';
-        const container = actionsDiv.closest('#chat-folders-container');
-        if (container) container.style.overflow = 'visible';
-    });
-    actionsDiv.addEventListener('hidden.bs.dropdown', () => {
-        const folderItem = actionsDiv.closest('.folder-item');
-        if (folderItem) folderItem.style.zIndex = '';
-        const container = actionsDiv.closest('#chat-folders-container');
-        if (container) container.style.overflow = '';
+    actionsDiv.querySelector('button').setAttribute('aria-label', folder.name);
+    actionsDiv.querySelectorAll('[data-move]').forEach(button => {
+        const step = Number(button.dataset.move);
+        button.addEventListener('click', () => moveFolder(folder, chatFolders.indexOf(folder) + step));
+        actionsDiv.addEventListener('show.bs.dropdown', () => {
+            button.disabled = !folderContent.draggable || savingFolderOrder || !chatFolders[chatFolders.indexOf(folder) + step];
+        });
     });
 
     // Click handler for folder (expand/collapse chats in folder)
@@ -303,10 +323,99 @@ function createFolderElement(folder) {
     folderChatsContainer.style.display = 'none';
     
     const folderWrapper = document.createElement('div');
+    folderWrapper.className = 'folder-wrapper pb-1';
     folderWrapper.appendChild(folderDiv);
     folderWrapper.appendChild(folderChatsContainer);
     
+    if (folderContent.draggable) enableFolderReordering(folder, folderContent, folderWrapper);
     return folderWrapper;
+}
+
+// Drag only the folder heading. Chats inside the wrapper keep their own drag behavior.
+let draggedFolder = null;
+let savingFolderOrder = false;
+
+function enableFolderReordering(folder, heading, wrapper) {
+    heading.addEventListener('dragstart', event => {
+        if (savingFolderOrder) {
+            event.preventDefault();
+            return;
+        }
+        draggedFolder = folder;
+        event.dataTransfer.effectAllowed = 'move';
+        event.dataTransfer.setData('application/x-aurvek-folder', String(folder.id));
+        wrapper.classList.add('folder-dragging');
+    });
+    heading.addEventListener('dragend', () => {
+        draggedFolder = null;
+        wrapper.classList.remove('folder-dragging');
+        document.querySelector('[data-folder-drop]')?.removeAttribute('data-folder-drop');
+    });
+    wrapper.addEventListener('dragover', event => {
+        if (!draggedFolder || draggedFolder === folder) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = 'move';
+        const rect = heading.parentElement.getBoundingClientRect();
+        const midpoint = rect.top + rect.height / 2;
+        const before = Math.abs(event.clientY - midpoint) < 4
+            ? chatFolders.indexOf(draggedFolder) > chatFolders.indexOf(folder)
+            : event.clientY < midpoint;
+        wrapper.dataset.folderDrop = before ? 'before' : 'after';
+    });
+    wrapper.addEventListener('dragleave', event => {
+        if (!wrapper.contains(event.relatedTarget)) delete wrapper.dataset.folderDrop;
+    });
+    wrapper.addEventListener('drop', event => {
+        if (!draggedFolder || !wrapper.dataset.folderDrop) return;
+        event.preventDefault();
+        let index = chatFolders.indexOf(folder);
+        if (wrapper.dataset.folderDrop === 'after') index++;
+        if (chatFolders.indexOf(draggedFolder) < index) index--;
+        delete wrapper.dataset.folderDrop;
+        moveFolder(draggedFolder, index);
+    });
+}
+
+async function moveFolder(folder, to) {
+    const from = chatFolders.indexOf(folder);
+    if (savingFolderOrder || from < 0 || from === to || !chatFolders[to]) return;
+    if (to >= foldersDisplayedCount) loadMoreFolders();
+
+    // Move the existing subtree so expanded chats, pagination and selection survive.
+    const container = document.getElementById('chat-folders-container');
+    const wrapper = container.children[from];
+    const previous = chatFolders;
+    const next = previous.slice();
+    next.splice(from, 1);
+    next.splice(to, 0, folder);
+    chatFolders = next;
+    savingFolderOrder = true;
+    container.setAttribute('aria-busy', 'true');
+    const anchor = wrapper.nextSibling;
+    const target = container.children[to];
+    container.insertBefore(wrapper, to > from ? target.nextSibling : target);
+    wrapper.firstElementChild.scrollIntoView({ block: 'nearest' });
+
+    try {
+        const response = await secureFetch('/api/chat-folders/order', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ folder_ids: next.map(item => item.id) })
+        });
+        if (!response?.ok) {
+            if (response?.status === 409) await reloadFoldersPreservingState();
+            throw new Error('Could not save folder order');
+        }
+    } catch (error) {
+        if (chatFolders === next) {
+            chatFolders = previous;
+            container.insertBefore(wrapper, anchor);
+        }
+        if (error.code !== 'session_expired') NotificationModal.toast(folderText('order_failed'), 'error');
+    } finally {
+        savingFolderOrder = false;
+        container.removeAttribute('aria-busy');
+    }
 }
 
 // Toggle folder chats visibility
@@ -362,7 +471,11 @@ function toggleFolderChats(folderId) {
             icon.classList.add('fa-folder-open');
         }
         
-        loadFolderChats(folderId);
+        loadFolderChats(folderId, () => {
+            if (currentSelectedFolderId === folderId) {
+                container.parentElement.scrollIntoView({ block: 'nearest' });
+            }
+        });
         updateNewChatButtonState();
     }
 }
@@ -703,7 +816,7 @@ const deleteFolderHandler = withSession(function(folderId) {
 
             if (response.ok) {
                 NotificationModal.toast(result.message || folderText('deleted'), 'success');
-                loadChatFolders();
+                await reloadFoldersPreservingState();
                 loadConversations(false, false);
             } else {
                 NotificationModal.toast(result.error || folderText('delete_failed'), 'error');
@@ -842,10 +955,8 @@ async function openFolderAndHighlight(folderId, conversationId) {
 
 // Reload folders while preserving the currently expanded folder
 async function reloadFoldersPreservingState() {
-    const expandedFolderId = currentSelectedFolderId;
-    await loadChatFolders();
-    if (expandedFolderId) {
-        toggleFolderChats(expandedFolderId);
+    if (await loadChatFolders() && currentSelectedFolderId) {
+        toggleFolderChats(currentSelectedFolderId);
     }
 }
 
@@ -1342,9 +1453,6 @@ function setupNewChatIntegration() {
                 }
             }
         });
-        
-        // Update folder conversation counts since chat names might affect counts
-        loadChatFolders();
     };
     
     // Override startNewConversation to support folders

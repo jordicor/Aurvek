@@ -58,6 +58,22 @@ _LOCAL_RATE_LIMIT_MAX_KEYS = 10_000
 _local_rate_limit_buckets: OrderedDict[str, deque[float]] = OrderedDict()
 _local_rate_limit_lock = asyncio.Lock()
 
+
+def build_broker_middleware():
+    """Install one stack, keeping per-actor overrides and async actor support."""
+    middleware = dramatiq.middleware
+    return [
+        middleware.Prometheus(),
+        middleware.AgeLimit(max_age=300_000),
+        middleware.TimeLimit(time_limit=600_000),
+        middleware.ShutdownNotifications(),
+        middleware.Callbacks(),
+        middleware.Pipelines(),
+        middleware.Retries(max_retries=0),
+        middleware.AsyncIO(),
+    ]
+
+
 class RedisManager:
     _instance = None
     _sync_pool = None
@@ -100,14 +116,11 @@ class RedisManager:
             )
 
         if self._broker is None:
-            self._broker = RedisBroker(host=self.REDIS_HOST, port=self.REDIS_PORT)
-            # Add middleware
-            self._broker.add_middleware(dramatiq.middleware.AgeLimit(max_age=300000))  # 5 minutes
-            self._broker.add_middleware(dramatiq.middleware.TimeLimit(time_limit=600000))  # 10 minutes
-            self._broker.add_middleware(dramatiq.middleware.Retries(max_retries=0))  # No retries
-            # Async actors share the worker's supported persistent event loop;
-            # native async clients must not outlive an asyncio.run() per message.
-            self._broker.add_middleware(dramatiq.middleware.AsyncIO())
+            self._broker = RedisBroker(
+                host=self.REDIS_HOST,
+                port=self.REDIS_PORT,
+                middleware=build_broker_middleware(),
+            )
             dramatiq.set_broker(self._broker)
 
     def get_sync_client(self) -> aioredis.Redis:

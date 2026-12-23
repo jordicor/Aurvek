@@ -256,6 +256,7 @@ def _install_fake_gpt_provider(monkeypatch, captured_calls: list[dict], reply_te
                 prompt_id=prompt_id,
                 llm_id=llm_id,
                 billing_reservation_id=billing_reservation_id,
+                pending_attachment_refs=kwargs.get("pending_attachment_refs"),
             )
             persisted = persistence_messages.persistence_result_payload(user_msg_id, bot_msg_id)
             yield f"data: {orjson.dumps(persisted).decode()}\n\n"
@@ -852,9 +853,8 @@ async def test_scratchpad_pdf_preflight_scopes_to_active_thread_only(env, monkey
             """
         )
         normal_conv_id = int(normal_cursor.lastrowid)
-        recent = conn.execute("SELECT CURRENT_TIMESTAMP").fetchone()[0]
-        _seed_message(conn, normal_conv_id, 1, None, "user", old_pdf_message, recent)
-        _seed_message(conn, normal_conv_id, 1, None, "bot", "Read normal PDF", recent)
+        _seed_message(conn, normal_conv_id, 1, None, "user", old_pdf_message, "2020-01-01 10:00:00")
+        _seed_message(conn, normal_conv_id, 1, None, "bot", "Read normal PDF", "2020-01-01 10:00:05")
 
     monkeypatch.setattr(runtime_messages, "MAX_PDF_PAGES", 10)
     monkeypatch.setattr(runtime_messages, "_preflight_pdf_data", lambda data, retry_payload=None: (5, None))
@@ -874,6 +874,7 @@ async def test_scratchpad_pdf_preflight_scopes_to_active_thread_only(env, monkey
         AsyncMock(
             return_value=SimpleNamespace(
                 public_id="att_new_pdf",
+                blob_id=22,
                 block={
                     "type": "document_url",
                     "document_url": {
@@ -881,6 +882,7 @@ async def test_scratchpad_pdf_preflight_scopes_to_active_thread_only(env, monkey
                         "url": "/api/attachments/att_new_pdf",
                         "filename": "new.pdf",
                         "pages": 5,
+                        "file_hash": "1" * 40,
                     },
                 },
             )
@@ -974,17 +976,32 @@ async def test_scratchpad_pdf_preflight_scopes_to_active_thread_only(env, monkey
     assert same_thread_body["pages"] == 11
     assert same_thread_body["context_pdf_count"] == 1
 
-    # 4. Normal chat keeps existing conversation-wide PDF preflight (6 + 5 = 11 > 10 -> pdf_too_large).
+    # 4. Normal chat validates only PDFs in the final model context, before inference.
     normal_resp = await env.client.post(
         f"/api/conversations/{normal_conv_id}/messages",
         data={"text_plain": prompt_text, "expected_llm_id": "9"},
         files=pdf_upload,
     )
-    assert normal_resp.status_code == 400
-    normal_body = normal_resp.json()
+    assert normal_resp.status_code == 200
+    normal_body = next(event for event in _parse_sse_events(normal_resp.text) if event.get("error_code"))
     assert normal_body["error_code"] == "pdf_too_large"
     assert normal_body["pages"] == 11
     assert normal_body["context_pdf_count"] == 1
+    assert normal_body["range_retry_available"] and normal_body["retry_token"]
+    assert len(captured_claude_calls) == 2
+
+    # The reply still fits. The old document does not, so only the upload counts.
+    from memory.config import save_no_memory_context_config
+
+    await save_no_memory_context_config({"max_tokens": 1_000})
+    response = await env.client.post(
+        f"/api/conversations/{normal_conv_id}/messages",
+        data={"text_plain": prompt_text, "expected_llm_id": "9"},
+        files=pdf_upload,
+    )
+    assert len(captured_claude_calls) == 3, response.text
+    assert "Read normal PDF" in str(captured_claude_calls[-1]["api_messages"])
+    assert captured_claude_calls[-1]["input_token_fallback"] == expected_tokens_5p
 
 
 @pytest.mark.asyncio

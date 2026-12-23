@@ -423,6 +423,9 @@ document.addEventListener('DOMContentLoaded', function() {
         closeSidebar();
     }
 
+    const resizer = document.getElementById('sidebar-resizer');
+    if (resizer) setupSidebarResize(sidebar, resizer);
+
     // Desktop sidebar collapse/expand
     var collapseSidebarBtn = document.getElementById('collapse-sidebar-btn');
     var expandSidebarBtn = document.getElementById('expand-sidebar-btn');
@@ -545,11 +548,11 @@ document.addEventListener('DOMContentLoaded', function() {
         // Prevent sending while AI is streaming or another send validation is in flight
         const sendButton = document.getElementById('send-button');
         if (sendButton.dataset.streaming === 'true' || window._aurvekSendValidationInFlight) return;
-        var messageText = document.getElementById('message-text').value;
+        const input = document.getElementById('message-text');
+        const messageText = input.value;
         const convIdAtSubmit = typeof currentConversationId !== 'undefined' ? currentConversationId : null;
         window._aurvekSendValidationInFlight = true;
-        /*messageText = encodeForHTML(messageText);*/
-        
+
         // Check session before sending message (force check for critical action)
         SessionManager.validateSession(true).then((isValid) => {
             if (isValid) {
@@ -558,11 +561,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 }
                 // Session is valid, send message and clear form
                 try {
-                    const didSend = sendMessage(messageText);
-                    if (didSend) {
-                        document.getElementById('message-text').value = '';
-                        Config.attachedFiles = [];
-                    }
+                    if (sendMessage(messageText) && input.value === messageText) input.value = '';
                 } catch (error) {
                     console.error('Error sending message:', error);
                     // Don't clear form if there was an error
@@ -578,6 +577,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
     document.addEventListener('keydown', function(event) {
         if (event.key === 'Escape' && !event.isComposing && event.keyCode !== 229) {
+            if (document.getElementById('text-attachment-preview')?.open) return;
             const sendButton = document.getElementById('send-button');
             if (sendButton.dataset.streaming === 'true') {
                 stopReceivingStream();
@@ -611,6 +611,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
     if (dropZone) {
         dropZone.addEventListener('dragover', function(e) {
+            if (!e.dataTransfer.types.includes('Files')) return;
             e.preventDefault();
             e.stopPropagation();
             clearTimeout(dragTimeout);
@@ -619,6 +620,7 @@ document.addEventListener('DOMContentLoaded', function() {
         });
     
         dropZone.addEventListener('dragleave', function(e) {
+            if (!e.dataTransfer.types.includes('Files')) return;
             e.preventDefault();
             e.stopPropagation();
             dragTimeout = setTimeout(function() {
@@ -629,73 +631,69 @@ document.addEventListener('DOMContentLoaded', function() {
     
         dropZone.addEventListener('drop', function(e) {
             e.preventDefault();
+            if (!e.dataTransfer.types.includes('Files')) return;
             e.stopPropagation();
             clearTimeout(dragTimeout);
             dropZoneOverlay.classList.add('d-none');
             dropZoneOverlay.classList.remove('d-flex');
             if (!Config.can_send_files) return;
 
-            const files = e.dataTransfer.files;
-            handleDroppedFiles(files);
-            setTimeout(() => {
-                document.getElementById('message-text').focus();
-            }, 0);
+            queueSelectedFiles(e.dataTransfer.files);
         });
-    }
-    
-    async function handleDroppedFiles(files) {
-        const imagePreviews = document.getElementById('image-previews');
-
-        compressionInProgress++;
-        try {
-            let compressedCount = 0;
-            let totalSavedBytes = 0;
-
-            for (const file of files) {
-                if (!isAcceptedFileType(file) || !validateFileSize(file)) continue;
-
-                if (file.type === 'application/pdf') {
-                    attachedFiles.push(file);
-                    appendPdfAttachmentPreview(file, imagePreviews);
-                } else if (isTextFile(file)) {
-                    attachedFiles.push(file);
-                    appendTextAttachmentPreview(file, imagePreviews);
-                } else if (file.type.startsWith('image/')) {
-                    const processed = await maybeCompressImage(file);
-                    attachedFiles.push(processed);
-
-                    const reader = new FileReader();
-                    reader.onload = function(e) {
-                        appendImageAttachmentPreview(processed, e.target.result, imagePreviews);
-                    };
-                    reader.readAsDataURL(processed);
-
-                    if (processed !== file && processed.size < file.size) {
-                        compressedCount++;
-                        totalSavedBytes += file.size - processed.size;
-                    }
-                }
-            }
-
-            if (compressedCount > 0) {
-                const saved = new Intl.NumberFormat(window.AurvekI18n.locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 }).format(totalSavedBytes / (1024 * 1024));
-                const msg = window.AurvekI18n.t('chat.compressed', { count: compressedCount, saved });
-                NotificationModal.toast(msg, 'info', 3000);
-            }
-        } finally {
-            compressionInProgress--;
-        }
-
-        if (imagePreviews && imagePreviews.children.length > 0) {
-            imagePreviews.classList.remove('hidden');
-        }
-        setTimeout(() => {
-            document.getElementById('message-text').focus();
-        }, 0);
     }
 });
 
 let attachedFiles = [];
+
+function setupSidebarResize(sidebar, resizer) {
+    const root = document.documentElement;
+    let startX;
+    let startWidth;
+
+    function updateBounds() {
+        if (isMobile() || root.classList.contains('sidebar-collapsed')) return;
+        const style = getComputedStyle(sidebar);
+        resizer.ariaValueMin = parseInt(style.minWidth, 10);
+        resizer.ariaValueMax = parseInt(style.maxWidth, 10);
+        resizer.ariaValueNow = sidebar.offsetWidth;
+    }
+
+    function setWidth(width) {
+        const bounded = Math.max(+resizer.ariaValueMin, Math.min(+resizer.ariaValueMax, Math.round(width)));
+        root.style.setProperty('--sidebar-width', bounded + 'px');
+        resizer.ariaValueNow = bounded;
+    }
+
+    function saveWidth() {
+        try { localStorage.setItem('sidebarWidth', resizer.ariaValueNow); } catch (e) {}
+    }
+
+    resizer.addEventListener('pointerdown', event => {
+        if (event.button !== 0 || !event.isPrimary) return;
+        updateBounds();
+        startX = event.clientX;
+        startWidth = sidebar.offsetWidth;
+        resizer.setPointerCapture(event.pointerId);
+        sidebar.classList.add('resizing');
+    });
+    resizer.addEventListener('pointermove', event => {
+        if (resizer.hasPointerCapture(event.pointerId)) setWidth(startWidth + event.clientX - startX);
+    });
+    resizer.addEventListener('lostpointercapture', () => {
+        sidebar.classList.remove('resizing');
+        saveWidth();
+    });
+    resizer.addEventListener('keydown', event => {
+        const width = +resizer.ariaValueNow;
+        const sizes = { ArrowLeft: width - 16, ArrowRight: width + 16, Home: +resizer.ariaValueMin, End: +resizer.ariaValueMax };
+        if (!Object.hasOwn(sizes, event.key)) return;
+        event.preventDefault();
+        setWidth(sizes[event.key]);
+        saveWidth();
+    });
+    new ResizeObserver(updateBounds).observe(sidebar);
+    window.addEventListener('resize', updateBounds);
+}
 
 function checkSession(callback) {
     fetch(window.AurvekEmbed?.sessionUrl || '/api/check-session')

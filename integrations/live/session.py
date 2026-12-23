@@ -27,10 +27,12 @@ from integrations.embed.models import EmbedError
 from integrations.telephony.channel_context import capture_non_phone_channel_turn
 from integrations.telephony.transport import iter_sse_payloads
 from .billing import LiveUsageMeter
+from .audio_gate import SpeechGate
 from .configuration import application_history, configuration, provider_configuration
 from .control import LiveSessionControl
 from .errors import LiveCaptureRetentionError, LiveContinuityError
 from .recording import PCMSpool, capture_wav, read_recovery, recovery_directory, retain_recovery
+from .tasks import wait_owned_task
 
 
 RENEWAL_MARGIN_SECONDS = 60
@@ -40,7 +42,7 @@ MAX_BUFFERED_AUDIO_BYTES = 32000 * 45
 MAX_BUFFERED_MEDIA_BYTES = 16 * 1024 * 1024
 MAX_FRAME_BYTES = 256 * 1024
 END_PLAYBACK_TIMEOUT_SECONDS = 90
-GPT_SILENCE_BYTES = 48000 * 1.5
+CONTINUOUS_KINDS = frozenset({"openai_live", "gemini_live_duplex"})
 
 
 def decode_frame(encoded):
@@ -65,6 +67,7 @@ class LiveMediaSession:
         self.audio_marks = {}
         self.acknowledged_marks = set()
         self.fragments = {"user": [], "bot": []}
+        self._deferred_user_fragments = []
         # PCM16 at the browser/device boundary: input 16 kHz, output 24 kHz.
         # Persist transcripts during the call, including long user utterances.
         self.audio = {"user": PCMSpool(), "bot": PCMSpool()}
@@ -86,13 +89,17 @@ class LiveMediaSession:
         self.input_state = None
         self.settings = self.client = self.meter = self.foreground = None
         self._persist_lock = asyncio.Lock()
+        self._media_lock = asyncio.Lock()
+        self._interrupting = False
         self._owner_user_id = user.id
         self._active = False
         self._disconnected = False
         self._tool_control = self._pending_end = None
         self._backend_task = None
         self._last_spoken_at = self._last_turn_completed_at = 0
-        self._last_audible_mark = self._silence_bytes = 0
+        self._interaction_idle = False
+        self._last_audible_mark = 0
+        self._gate = SpeechGate()
         self._turn_start_mark = 0
         self._last_checkpoint = time.monotonic()
         self._buffered_media = deque()
@@ -143,6 +150,7 @@ class LiveMediaSession:
         from integrations.devices.service import load_user_api_keys
         from integrations.telephony.openai_live import OpenAILiveClient
         from .gemini import GeminiLiveClient
+        from .gemini_duplex import GeminiLiveDuplexClient
         self.settings, principal = await self.check_access()
         self.model_id = self.settings["model"]["id"]
         self.foreground = await capture_non_phone_channel_turn(
@@ -154,15 +162,29 @@ class LiveMediaSession:
                                                        self.settings["model"]["machine"])
         byok = key is not None
         if not key and use_system:
-            key = gemini_key if self.settings["kind"] == "gemini_live" else openai_key
+            key = gemini_key if self.settings["kind"] in {"gemini_live", "gemini_live_duplex"} else openai_key
         if not key:
             raise EmbedError("live_credentials_unavailable", 503)
-        self._provider_factory = lambda: (GeminiLiveClient(api_key_provider=lambda: key, session_loader=self._load_configuration,
-                                       model=self.settings["model"]["model"],
-                                       preserve_full_context=self.settings["scope"] is not None,
-                                       resume_validator=self._validate_resumption)
-                       if self.settings["kind"] == "gemini_live"
-                       else OpenAILiveClient(api_key_provider=lambda: key, session_loader=self._load_configuration))
+        async def load_provider_configuration():
+            config = await self._load_configuration()
+            await self.meter.provider_started()
+            return config
+
+        def provider_factory():
+            if self.settings["kind"] == "gemini_live_duplex":
+                return GeminiLiveDuplexClient(api_key_provider=lambda: key, session_loader=load_provider_configuration,
+                    thinking_level=self.settings["selection"].reasoning["mode"],
+                    resume_validator=self._validate_resumption)
+            if self.settings["kind"] == "gemini_live":
+                return GeminiLiveClient(api_key_provider=lambda: key, session_loader=load_provider_configuration,
+                    model=self.settings["model"]["model"],
+                    thinking_level=self.settings["selection"].reasoning["mode"],
+                    preserve_full_context=self.settings["scope"] is not None,
+                    resume_validator=self._validate_resumption)
+            if self.settings["kind"] == "openai_live":
+                return OpenAILiveClient(api_key_provider=lambda: key, session_loader=load_provider_configuration)
+            raise ValueError("Unsupported native Live provider")
+        self._provider_factory = provider_factory
         self.client = self._provider_factory()
         self.meter = LiveUsageMeter(user_id=self.user.id, prompt_id=self.settings["conversation"]["prompt_id"],
                                     kind=self.settings["kind"], byok=byok)
@@ -173,7 +195,6 @@ class LiveMediaSession:
             try:
                 await self._restore_captures()
                 await self.meter.cover()
-                await self.meter.provider_started()
                 await self.client.connect()
                 self._active = True
                 await self.send("ready", input_rate=16000, output_rate=24000,
@@ -193,20 +214,30 @@ class LiveMediaSession:
                 self._active = False
                 self._cancel_end()
                 finalization = asyncio.create_task(self._finalize())
-                try:
-                    await asyncio.shield(finalization)
-                except asyncio.CancelledError:
-                    await asyncio.shield(finalization)
-                    raise
+                await wait_owned_task(finalization)
         if not self._disconnected:
             await self.send("ended")
 
     async def _finalize(self):
         usage_recorded = False
         try:
-            await self.client.close()
-            for event in self.client.drain_events():
-                await self._provider_event(event, draining=True)
+            try:
+                await self.client.close()
+            finally:
+                usage_error = None
+                for event in self.client.drain_events():
+                    try:
+                        await self._provider_event(event, draining=True)
+                    except (Exception, asyncio.CancelledError) as exc:
+                        if (event["type"] != "session.usage.updated"
+                                or isinstance(exc, asyncio.CancelledError) and asyncio.current_task().cancelling()):
+                            raise
+                        usage_error = usage_error or exc
+                    else:
+                        if event["type"] == "session.usage.updated":
+                            usage_error = None  # A later observation drained the same retained FIFO.
+                if usage_error is not None:
+                    raise usage_error
             if self.settings["kind"] == "openai_live" and self.client.final_usage_confirmed:
                 await self._observe_final_usage()
             usage_recorded = True
@@ -261,12 +292,16 @@ class LiveMediaSession:
                 raise ValueError("Expected a live control object")
             kind = event.get("event")
             if kind == "stop":
+                await self._deliver_buffered_media()
                 if self._buffered_media:
                     raise LiveContinuityError("Stopped with unsent media during renewal")
                 return
             if kind == "frame":
                 if not self.camera or not self.settings["vision"]:
                     raise ValueError("Camera is not enabled for this session")
+                if (self.settings["kind"] == "gemini_live_duplex"
+                        and (self._renewing or getattr(self.client, "media_paused", False) or self._buffered_media)):
+                    continue
                 now = time.monotonic()
                 if now - self.last_frame < .95:
                     # Network jitter or backend work can bunch up paced frames.
@@ -317,16 +352,27 @@ class LiveMediaSession:
             # Capture once at ingress, including input waiting for a renewal.
             # This is explicitly not proof that the provider received the audio.
             self.audio["user"].extend(media)
-        if self._renewing or getattr(self.client, "media_paused", False) or self._buffered_media:
-            self._buffered_media_bytes += len(media)
-            if kind == "audio":
-                self._buffered_audio_bytes += len(media)
-            if (self._buffered_audio_bytes > MAX_BUFFERED_AUDIO_BYTES
-                    or self._buffered_media_bytes > MAX_BUFFERED_MEDIA_BYTES):
-                raise LiveContinuityError("Native renewal media buffer exhausted")
-            self._buffered_media.append((kind, media))
+        async with self._media_lock:
+            await self._submit_media_locked(kind, media)
+
+    async def _submit_media_locked(self, kind, media):
+        if kind == "audio":
+            await self._deliver_buffered_media_locked()
+        paused = self._renewing or getattr(self.client, "media_paused", False) or self._buffered_media
+        if not paused:
+            accepted = await self._send_media(kind, media)
+            if accepted is not False or kind == "video":
+                return
+        if kind == "video" and self.settings["kind"] == "gemini_live_duplex":
+            # A camera frame must not outlive the access check at ingress.
             return
-        await self._send_media(kind, media)
+        self._buffered_media_bytes += len(media)
+        if kind == "audio":
+            self._buffered_audio_bytes += len(media)
+        if (self._buffered_audio_bytes > MAX_BUFFERED_AUDIO_BYTES
+                or self._buffered_media_bytes > MAX_BUFFERED_MEDIA_BYTES):
+            raise LiveContinuityError("Native renewal media buffer exhausted")
+        self._buffered_media.append((kind, media))
 
     async def _send_media(self, kind, media):
         if kind == "audio":
@@ -335,14 +381,19 @@ class LiveMediaSession:
                 if audioop.max(media, 2) != 0:
                     self._last_input_signal_ms = self._provider_input_samples * 1000 / 16000
                 media, self.input_state = audioop.ratecv(media, 2, 1, 16000, 24000, self.input_state)
-            await self.client.send_audio(media)
+            return await self.client.send_audio(media)
         else:
-            await self.client.send_video(media)
+            return await self.client.send_video(media)
 
     async def _deliver_buffered_media(self):
+        async with self._media_lock:
+            await self._deliver_buffered_media_locked()
+
+    async def _deliver_buffered_media_locked(self):
         while self._buffered_media and not self._renewing and not getattr(self.client, "media_paused", False):
             kind, media = self._buffered_media[0]
-            await self._send_media(kind, media)
+            if await self._send_media(kind, media) is False:
+                return
             self._buffered_media.popleft()
             self._buffered_media_bytes -= len(media)
             if kind == "audio":
@@ -424,7 +475,8 @@ class LiveMediaSession:
                     quiet = (not self.fragments["bot"] and not self.pending
                              and self.confirmed >= self._last_audible_mark
                              and time.monotonic() - self.last_transcript > 1.5
-                             and (self.sent == 0 or self._silence_bytes >= GPT_SILENCE_BYTES))
+                             and not self._gate.turn
+                             and time.monotonic() - self._last_spoken_at >= .5)
                     if not self.delegations.empty() or self._tool_control is not None or self._pending_end:
                         raise LiveContinuityError("Provider renewal requires unfinished backend work")
                     if quiet:
@@ -449,7 +501,8 @@ class LiveMediaSession:
                 await self.client.connect()
                 self.input_state = None
                 self._provider_input_samples = self._last_input_signal_ms = self._input_transcript_end_ms = 0
-                self._silence_bytes = 0
+                self._gate.reset()
+                self._turn_start_mark = self._last_audible_mark = self.sent
                 await self.send("resumed", input_unconfirmed=self._renewal_input_unconfirmed)
                 completed = True
         except TimeoutError:
@@ -467,46 +520,52 @@ class LiveMediaSession:
                 raise ValueError("Invalid native output audio")
             if draining:
                 # This tail never reached the device; keep it out of history.
-                if self.settings["kind"] != "openai_live" or audioop.rms(audio, 2) > 64:
+                if self.settings["kind"] not in CONTINUOUS_KINDS or audioop.rms(audio, 2) > 64:
                     self.fragments["bot"].clear()
                     self._unplayed_tail = True
                 return
-            self.sent += 1
-            # GPT Live emits continuous PCM, including silence, with no turn-done
-            # event. Use its actual trailing audio, not missing text or packets.
-            for offset in range(0, len(audio), 960):
-                frame = audio[offset:offset + 960]
-                if audioop.rms(frame, 2) > 64:
+            continuous = self.settings["kind"] in CONTINUOUS_KINDS
+            pieces = self._gate.feed(audio) if continuous else [("speech", "", audio)]
+            for event_type, _, pcm in pieces:
+                if event_type != "speech":
+                    continue
+                self.sent += 1
+                if continuous or any(audioop.rms(pcm[offset:offset + 960], 2) > 64
+                                     for offset in range(0, len(pcm), 960)):
                     self._last_audible_mark = self.sent
-                    self._silence_bytes = 0
                     if self._pending_end is not None:
                         self._pending_end.playout_target = None
-                else:
-                    self._silence_bytes += len(frame)
-            self._last_turn_completed_at = 0
-            self.output_bytes += len(audio)
-            if self.output_bytes - self.confirmed_bytes > 48000 * 30:
-                raise ValueError("Audio playback fell behind")
-            self.audio_marks[self.sent] = self.output_bytes
-            self.audio["bot"].extend(audio)
-            await self.send("audio", audio=event["delta"], id=self.sent)
+                if self.settings["kind"] != "gemini_live_duplex":
+                    self._last_turn_completed_at = 0
+                self.output_bytes += len(pcm)
+                if self.output_bytes - self.confirmed_bytes > 48000 * 30:
+                    raise ValueError("Audio playback fell behind")
+                self.audio_marks[self.sent] = self.output_bytes
+                self.audio["bot"].extend(pcm)
+                await self.send("audio", audio=base64.b64encode(pcm).decode("ascii"), id=self.sent)
         elif kind == "session.output_audio.interrupted":
-            self._cancel_end()
-            self.generation += 1
-            if not draining:
-                await self.send("interrupted")  # Stop playout before any disk I/O.
-            self.audio_marks.clear()
-            self.acknowledged_marks.clear()
-            self._silence_bytes = 0
-            self._last_turn_completed_at = 0
-            self._turn_start_mark = self.sent
-            async with self._persist_lock:
-                checkpoint = asyncio.create_task(self._persist_interruption())
-                try:
-                    await asyncio.shield(checkpoint)
-                except asyncio.CancelledError:
-                    await asyncio.shield(checkpoint)
-                    raise
+            self._interrupting = True
+            try:
+                self._cancel_end()
+                self.generation += 1
+                if not draining:
+                    await self.send("interrupted")  # Stop playout before any disk I/O.
+                self.audio_marks.clear()
+                self.acknowledged_marks.clear()
+                self._gate.reset()
+                self._interaction_idle = False
+                self._last_turn_completed_at = 0
+                self._turn_start_mark = self.sent
+                async with self._persist_lock:
+                    checkpoint = asyncio.create_task(self._persist_interruption())
+                    await wait_owned_task(checkpoint)
+                if self.settings["kind"] in CONTINUOUS_KINDS:
+                    # A new generation may reuse discarded IDs, but must never
+                    # turn canceled audio into confirmed playback.
+                    self.sent = self.confirmed
+                    self._turn_start_mark = self._last_audible_mark = self.sent
+            finally:
+                self._interrupting = False
         elif kind in {"session.input_transcript.delta", "session.output_transcript.delta"}:
             role = "user" if kind == "session.input_transcript.delta" else "bot"
             if draining and role == "bot" and getattr(self, "_unplayed_tail", False):
@@ -517,32 +576,62 @@ class LiveMediaSession:
             if not text:
                 return
             if role == "user":
-                if self.settings["kind"] == "openai_live":
+                continuous = self.settings["kind"] in CONTINUOUS_KINDS
+                if continuous:
                     end = event.get("end_ms")
                     start = event.get("start_ms")
                     if type(end) is int and type(start) is int and 0 <= start <= end:
                         self._input_transcript_end_ms = max(self._input_transcript_end_ms, end)
-                if self._pending_end is not None and self.settings["kind"] == "openai_live" and not draining:
-                    await self._provider_event({"type": "session.output_audio.interrupted"})
-                # A fresh utterance revokes the previous closing request; it is
-                # never interpreted as an action by matching spoken words.
+                duplex = self.settings["kind"] == "gemini_live_duplex"
+                heard = (continuous and (self._interaction_idle if duplex else not self._gate.turn)
+                         and self.sent == self.confirmed
+                         and self.sent > self._turn_start_mark and not self._unplayed_tail)
+                active_output = continuous and bool(
+                    self.sent > self.confirmed or self._pending_end is not None
+                    or (not self._interaction_idle and (self.sent > self._turn_start_mark or self.fragments["bot"])
+                        if duplex else self._gate.turn))
+                interrupted = active_output and not draining
+                boundary = continuous and bool(heard or self.pending or self._deferred_user_fragments
+                    or active_output and self.confirmed_bytes > self._capture_consumed["bot"])
+                # Keep the next question behind the previous checkpoint even
+                # if its write fails or this task is canceled before the lock.
+                target = self._deferred_user_fragments if boundary else self.fragments["user"]
+                target.append(text)
                 self._cancel_end()
+                if heard:
+                    # A fresh user utterance also closes a fully played idle
+                    # response whose final caption arrived after its audio.
+                    self._queue_bot_text(final=self.settings["kind"] == "gemini_live_duplex" and self._interaction_idle)
+                if interrupted:
+                    await self._provider_event({"type": "session.output_audio.interrupted"})
+                if boundary and not draining:
+                    await self._flush()
             else:
                 self._last_spoken_at = time.monotonic()
-                self._silence_bytes = 0
                 if self._pending_end is not None:
                     self._pending_end.playout_target = None
-            self.fragments[role].append(text)
-            if sum(map(len, self.fragments[role])) > 64000:
+                self.fragments["bot"].append(text)
+            if (sum(map(len, self.fragments[role]))
+                    + (sum(map(len, self._deferred_user_fragments)) if role == "user" else 0) > 64000):
                 raise ValueError("Live transcript limit exceeded")
             self.recent.append((role, text))
             self.recent = self.recent[-100:]
             self.last_transcript = time.monotonic()
             if not draining:
                 await self.send("transcript", role=role, text=text)
-        elif kind == "session.turn.completed":
-            self._last_turn_completed_at = time.monotonic()
+        elif kind in {"session.turn.completed", "session.segment.completed"}:
+            if kind == "session.turn.completed":
+                self._last_turn_completed_at = time.monotonic()
             self._queue_bot_text()
+        elif kind in {"session.interaction.active", "session.interaction.idle"}:
+            if kind.endswith(".active") and self._interaction_idle and not self._unplayed_tail:
+                self._queue_bot_text(final=True)
+            self._interaction_idle = kind.endswith(".idle")
+            self._last_turn_completed_at = time.monotonic() if self._interaction_idle else 0
+            if self._interaction_idle:
+                self._queue_bot_text()
+            elif self._pending_end is not None:
+                self._pending_end.playout_target = None
         elif kind == "session.usage.updated":
             if self.settings["kind"] == "openai_live":
                 event = {**event, "provider_session_id": getattr(self.client, "session_id", None)}
@@ -550,7 +639,13 @@ class LiveMediaSession:
             if not draining:
                 await self.meter.cover()
         elif kind in {"session.connection.renewing", "session.connection.resumed"} and not draining:
+            if kind.endswith(".resumed"):
+                await self._deliver_buffered_media()
+                if self._buffered_media or getattr(self.client, "media_paused", False):
+                    return
             await self._flush(capture_final=kind.endswith(".resumed"))
+            if kind.endswith(".resumed") and (self._buffered_media or getattr(self.client, "media_paused", False)):
+                return
             self._renewal_input_unconfirmed = bool(event.get("input_unconfirmed"))
             await self.send("renewing" if kind.endswith(".renewing") else "resumed",
                             input_unconfirmed=self._renewal_input_unconfirmed)
@@ -719,12 +814,14 @@ class LiveMediaSession:
         spoke = self._last_spoken_at > control.reply_started and self._last_audible_mark > control.start_mark
         complete = (self._last_turn_completed_at > control.reply_started
                     if self.settings["kind"] == "gemini_live"
-                    else self._silence_bytes >= GPT_SILENCE_BYTES and now - self._last_spoken_at >= .5)
+                    else not self._gate.turn and now - self._last_spoken_at >= .5)
+        if self.settings["kind"] == "gemini_live_duplex":
+            complete = complete and self._interaction_idle and self._last_turn_completed_at > control.reply_started
         if not spoke or not complete:
             control.playout_target = None
             return False
         if control.playout_target is None:
-            if self.settings["kind"] == "openai_live":
+            if self.settings["kind"] in CONTINUOUS_KINDS:
                 self._queue_bot_text()
             control.playout_target = self.sent
         if self.confirmed < control.playout_target:
@@ -738,7 +835,18 @@ class LiveMediaSession:
         await self.send("ending", reason="user_requested")
         return True
 
-    def _queue_bot_text(self):
+    def _queue_bot_text(self, *, final=False):
+        if not self.fragments["bot"]:
+            return
+        if self.settings["kind"] in CONTINUOUS_KINDS and self.sent <= self._turn_start_mark:
+            return  # Continuous providers can send text before its first audio.
+        if (self.settings["kind"] == "gemini_live_duplex" and final
+                and not self._interaction_idle):
+            return
+        if (self.settings["kind"] == "gemini_live_duplex" and not final
+                and not (self._interaction_idle and not self._gate.turn
+                         and time.monotonic() - self._last_spoken_at >= .5)):
+            return
         if self.fragments["bot"] and self.sent > self._turn_start_mark:
             self.pending.append((self.sent, "".join(self.fragments["bot"]), b""))
         self.fragments["bot"].clear()
@@ -753,7 +861,9 @@ class LiveMediaSession:
                 await self.check_access(generation=True)
                 await self.meter.cover()
             now = time.monotonic()
-            if self.pending or now - self.last_transcript > 1.5 or now - self._last_checkpoint >= CHECKPOINT_SECONDS:
+            if (self.pending or now - self.last_transcript > 1.5 or now - self._last_checkpoint >= CHECKPOINT_SECONDS
+                    or self._interaction_idle and self.fragments["bot"] and not self._gate.turn
+                    and now - self._last_spoken_at >= .5):
                 await self._flush()
                 self._last_checkpoint = now
             if await self._finish_requested_end():
@@ -764,7 +874,7 @@ class LiveMediaSession:
 
     async def _flush(self, *, final=False, user_only=False, capture_final=False):
         if (not self.settings or not self.foreground
-                or not (self.pending or self.fragments["user"] or self.fragments["bot"]
+                or not (self.pending or self.fragments["user"] or self.fragments["bot"] or self._deferred_user_fragments
                         or self.audio["user"] or self.audio["bot"])):
             return
         async with self._persist_lock:
@@ -773,15 +883,40 @@ class LiveMediaSession:
             # this lock, so finalization cannot duplicate the same batch.
             checkpoint = asyncio.create_task(self._flush_locked(
                 final=final, user_only=user_only, capture_final=capture_final))
-            try:
-                await asyncio.shield(checkpoint)
-            except asyncio.CancelledError:
-                await asyncio.shield(checkpoint)
-                raise
+            await wait_owned_task(checkpoint)
 
     async def _flush_locked(self, *, final, user_only, capture_final):
+        if (not user_only and self.fragments["bot"] and self.settings["kind"] in CONTINUOUS_KINDS
+                and (not self._gate.turn or final and self.settings["kind"] == "gemini_live_duplex"
+                     and self._interaction_idle and not self._unplayed_tail and self.sent == self.confirmed)
+                and (time.monotonic() - self._last_spoken_at >= .5
+                     or final and not self._unplayed_tail and self.sent == self.confirmed)):
+            self._queue_bot_text(final=final)
+        # Recovery must own the heard reply even if the preceding write fails.
         await self.check_access()
-        if self.fragments["user"]:
+        await self._flush_user_text(final=final)
+        if self.pending and self.pending[0][0] <= self.confirmed:
+            # Input may have completed while the earlier user prefix was being
+            # saved. Keep that tail ahead of the now-confirmed reply.
+            await self._flush_user_text(final=True)
+        while self.pending and self.pending[0][0] <= self.confirmed:
+            _, text, audio = self.pending[0]
+            await self._persist(text, "bot", audio=audio)
+            self.pending.pop(0)
+        if (not self._interrupting and (final or self.settings["kind"] != "gemini_live_duplex"
+                                       or not (self.fragments["bot"] or self.pending))):
+            self.fragments["user"].extend(self._deferred_user_fragments)
+            self._deferred_user_fragments.clear()
+        if final:
+            await self._flush_user_text(final=True)
+        await self._flush_captures(final=final or capture_final)
+        if final:
+            self.pending.clear()  # Unacknowledged audio is never recorded as heard.
+            self.audio["user"].clear()
+            self.audio["bot"].clear()
+
+    async def _flush_user_text(self, *, final=False):
+        while self.fragments["user"]:
             batch = self._text_batches.setdefault("user", {
                 "id": uuid4().hex, "text": "".join(self.fragments["user"]), "count": len(self.fragments["user"])})
             count, text = batch["count"], batch["text"]
@@ -790,19 +925,8 @@ class LiveMediaSession:
             # New input may arrive while the write awaits the DB. Only remove
             # the committed prefix; failed writes leave the batch intact.
             del self.fragments["user"][:count]
-        if (not user_only and self.fragments["bot"] and self.settings["kind"] == "openai_live"
-                and self._silence_bytes >= GPT_SILENCE_BYTES
-                and time.monotonic() - self._last_spoken_at > .5):
-            self._queue_bot_text()
-        while self.pending and self.pending[0][0] <= self.confirmed:
-            _, text, audio = self.pending[0]
-            await self._persist(text, "bot", audio=audio)
-            self.pending.pop(0)
-        await self._flush_captures(final=final or capture_final)
-        if final:
-            self.pending.clear()  # Unacknowledged audio is never recorded as heard.
-            self.audio["user"].clear()
-            self.audio["bot"].clear()
+            if not final:
+                break
 
     async def _flush_captures(self, *, final=False, only=None):
         for role in (only,) if only else ("user", "bot"):
@@ -842,6 +966,9 @@ class LiveMediaSession:
             if mark <= self.confirmed:
                 batch = self._text_batches.get("bot") if index == 0 else None
                 pending_text.append({**(batch or {"id": uuid4().hex, "text": text}), "role": "bot"})
+        if self._deferred_user_fragments:
+            pending_text.append({"id": uuid4().hex, "role": "user",
+                                 "text": "".join(self._deferred_user_fragments)})
         for role in ("user", "bot"):
             rate = 16000 if role == "user" else 24000
             available = len(self.audio[role])
@@ -899,6 +1026,8 @@ class LiveMediaSession:
             manifest.with_suffix(".pcm").unlink()
 
     async def _persist_interruption(self):
+        if self.confirmed_bytes > self._capture_consumed["bot"]:
+            await self._flush_user_text(final=True)
         await self._flush_captures(final=True, only="bot")
         self.audio["bot"].clear()
         self._capture_consumed["bot"] = self.output_bytes

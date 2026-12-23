@@ -11,9 +11,9 @@ keywords:
 required_role: public
 tool_visible: true
 approval_status: approved
-last_reviewed: 2026-03-22
+last_reviewed: 2026-12-22
 locale: de
-base_source_hash: 02f4c60deed951a190ce950ee0c89a2b4c401101b784da8ff25ad8dc609799f4
+base_source_hash: 0ba80fac3599ffb0c975d9a68609058bc790ee0f86888d13615b9d0663389dce
 ---
 
 ## Kurzantwort
@@ -29,6 +29,9 @@ Erstellen Sie Ordner in der Seitenleiste, um Chats zu gruppieren. Verschieben Si
 5. Name/Farbe im Dreipunktmenü des Ordners unter **Bearbeiten** ändern.
 6. Chat per **Aus Ordner entfernen** im Chatmenü oder durch Herausziehen entfernen.
 7. Ordner über dessen Dreipunktmenü **Löschen** entfernen. Alle enthaltenen Chats kehren zur Hauptliste zurück.
+8. Ziehen Sie einen Ordner am Namen an die markierte Stelle. Auch auf dem Smartphone können Sie im Dreipunktmenü **Nach oben** oder **Nach unten** wählen. Die Reihenfolge wird für Ihr Konto auf allen Geräten gespeichert.
+9. Klicken Sie auf das Symbol mit den vier Ecken neben **+**, um den gesamten Listenbereich für Ordner und Chats zu nutzen. Ein weiterer Klick zeigt die übrigen Bereiche wieder an.
+10. Ziehen Sie am Computer den rechten Rand der Seitenleiste oder wählen Sie ihn mit der Tabulatortaste aus und verwenden Sie die linke und rechte Pfeiltaste. Die Breite wird im Browser gespeichert und dem verfügbaren Platz angepasst.
 
 ## Hinweise
 

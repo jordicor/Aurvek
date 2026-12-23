@@ -59,6 +59,7 @@
   "attachment_not_found": "添付ファイルが見つかりません",
   "attachment_variant_not_found": "添付ファイルのこのバージョンが見つかりません",
   "attachment_deleted": "添付ファイルを削除しました",
+  "text_file_limit": "1 件のメッセージに添付できる異なるテキストファイルは {count} 個までです。",
   "upload_invalid": "添付ファイルを受け付けられませんでした。種類とサイズを確認して、添付し直してください。",
   "file_type_invalid": "ファイルの種類が無効です",
   "pdf_load_failed": "PDFの読み込みエラー",

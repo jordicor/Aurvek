@@ -229,14 +229,25 @@ def normalize_runtime_capability(
 
     provider = normalize_provider_key(provider_key)
     model = (model_id or "").strip().lower().removeprefix("models/")
-    if provider == "openai" and (model == "gpt-live-1" or model.startswith("gpt-live-1-")):
-        return {"kind": "openai_live", "channels": ["phone", "live", "device"]}
+    if provider == "openai" and any(
+        model == live_model or model.startswith(f"{live_model}-")
+        for live_model in ("gpt-live-1", "gpt-live-1.1", "gpt-live-1.2")
+    ):
+        from integrations.telephony.native_voices import OPENAI_LIVE_VOICES
+        return {"kind": "openai_live", "channels": ["phone", "live", "device"],
+                "voices": sorted(OPENAI_LIVE_VOICES), "default_voice": "marin"}
     if _is_openai_realtime_model(provider, model):
+        from integrations.telephony.native_voices import OPENAI_REALTIME_VOICES
         return {
             "kind": "openai_realtime",
             "channels": ["phone"],
+            "voices": sorted(OPENAI_REALTIME_VOICES), "default_voice": "marin",
         }
     if provider == "google":
+        if model == "gemini-live-duplex-1":
+            from integrations.telephony.native_voices import GEMINI_LIVE_VOICES
+            return {"kind": "gemini_live_duplex", "channels": ["live", "device"],
+                    "voices": sorted(GEMINI_LIVE_VOICES), "default_voice": "Kore"}
         raw = raw_metadata if isinstance(raw_metadata, dict) else {}
         methods = raw.get("supportedGenerationMethods") or (capabilities or {}).get(
             "supported_generation_methods", []
@@ -249,7 +260,8 @@ def normalize_runtime_capability(
             or ("bidiGenerateContent" in methods and "generateContent" not in methods)
         ):
             # Only models with a tested transport and modality pricing can be used.
-            channels = ["phone", "live", "device"] if model == "gemini-3.8-live" else []
+            from integrations.telephony.gemini_live_billing import SUPPORTED_GEMINI_BIDI_MODELS
+            channels = ["phone", "live", "device"] if model in SUPPORTED_GEMINI_BIDI_MODELS else []
             runtime = {"kind": "gemini_live", "channels": channels}
             if channels:
                 from integrations.telephony.native_voices import GEMINI_LIVE_VOICES
@@ -492,6 +504,12 @@ def _curated_reasoning(provider: str, model: str, capabilities: dict[str, Any]) 
         }
     if provider == "google" and model.removeprefix("models/") == "gemini-3.8-live-extended-thinking":
         return configurable("low", "medium", "high")
+    if provider == "google" and model.removeprefix("models/") == "gemini-4-live":
+        return configurable("minimal")
+    if provider == "google" and model.removeprefix("models/") == "gemini-live-1":
+        return configurable("minimal", "low", "medium", "high")
+    if provider == "google" and model.removeprefix("models/") == "gemini-live-duplex-1":
+        return {**configurable("low", "medium", "high"), "default_mode": "medium"}
     if provider == "google" and model.startswith("gemini-3"):
         if "pro" in model or "gemini-3.7-flash" in model:
             return configurable("low", "medium", "high")
@@ -576,6 +594,12 @@ def normalize_reasoning_capability(
     """Return the safe, UI-facing reasoning capability for one provider route."""
     provider = normalize_provider_key(provider_key)
     current = dict(capabilities or {})
+    model = (model_id or "").strip().lower()
+    if provider == "google" and model.removeprefix("models/") in {
+            "gemini-3.8-live", "gemini-4-live", "gemini-live-1", "gemini-live-duplex-1"}:
+        # The native transport's supported controls are authoritative even when
+        # catalog discovery reports generic text-model thinking capabilities.
+        return _curated_reasoning(provider, model, current)
     overrides = manual_overrides or {}
     manual = overrides.get("reasoning")
     if not isinstance(manual, dict):
@@ -1294,11 +1318,12 @@ async def _fetch_google_models() -> list[dict[str, Any]]:
     page_token = None
     seen_tokens = set()
     while True:
-        params = {"key": gemini_key, "pageSize": 100}
+        params = {"pageSize": 100}
         if page_token:
             params["pageToken"] = page_token
         data = await _request_json(
             "https://generativelanguage.googleapis.com/v1beta/models",
+            headers={"x-goog-api-key": gemini_key},
             params=params,
         )
         models.extend(_normalize_google_model(item) for item in data.get("models", []))

@@ -125,6 +125,28 @@ class ApplicationHTTPToolService:
                              (context.app_id, name))
         return bool(row and HTTPToolConfig.model_validate_json(row["config_json"]).ends_turn)
 
+    async def parallel_safe_tool_names(self, context: ApplicationContext) -> frozenset[str]:
+        """Return enabled read-only, non-turn-ending HTTP tools authorized for this assistant."""
+        async with self.store.connection(readonly=True) as connection:
+            live, assistant = await self._authorize(connection, context)
+            rows = await (await connection.execute(
+                "SELECT config_json FROM APPLICATION_HTTP_TOOLS WHERE app_id=? ORDER BY name",
+                (live.app_id,),
+            )).fetchall()
+        configs = [HTTPToolConfig.model_validate_json(row["config_json"]) for row in rows]
+        from .background_context import current_background
+        background = current_background()
+        return frozenset(
+            item.name
+            for item in configs
+            if item.enabled
+            and item.effect == "read"
+            and not item.ends_turn
+            and live.assistant_id in item.assistant_ids
+            and item.name in assistant.tools
+            and (background is None or (background.matches(live) and item.background_allowed))
+        )
+
     @staticmethod
     def _turn_result(config, result):
         data = result.get("data")

@@ -44,7 +44,10 @@ def localize_error_payload(payload: dict, translator: Translator) -> dict:
     result = dict(payload)
     result.pop("provider_message", None)
     result.pop("provider_health_message", None)
-    text = _error_text(translator, code)
+    if code == "text_file_limit" and isinstance(payload.get("limit"), int):
+        text = translator.t("chat_errors.text_file_limit", count=payload["limit"])
+    else:
+        text = _error_text(translator, code)
     for field in ("error", "message", "detail"):
         if field in result and isinstance(result[field], str):
             result[field] = text

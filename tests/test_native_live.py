@@ -283,3 +283,22 @@ async def test_interrupt_discards_unheard_reply_and_close_keeps_completed_heard_
     await session._provider_event({"type": "session.turn.completed"}, draining=True)
     await session._flush(final=True)
     assert session._persist.await_args.args == ("Final played answer.", "bot")
+
+
+@pytest.mark.asyncio
+async def test_camera_paused_at_receipt_cannot_become_fresh_during_access_check():
+    from tests.test_native_live_termination import session
+    live = session("gemini_live_duplex")
+    live.camera = live.settings["vision"] = True
+    live.client = SimpleNamespace(media_paused=True, send_video=AsyncMock())
+    image = io.BytesIO()
+    Image.new("RGB", (16, 16)).save(image, "JPEG")
+
+    async def access(**_):
+        live.client.media_paused = False
+
+    live.check_access.side_effect = access
+    live.websocket.control(event="frame", jpeg=base64.b64encode(image.getvalue()).decode())
+    live.websocket.control(event="stop")
+    await live._input()
+    live.client.send_video.assert_not_awaited()

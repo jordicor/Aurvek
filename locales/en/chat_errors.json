@@ -59,6 +59,7 @@
   "attachment_not_found": "Attachment not found",
   "attachment_variant_not_found": "Attachment variant not found",
   "attachment_deleted": "Attachment deleted",
+  "text_file_limit": "You can attach up to {count} different text files per message.",
   "upload_invalid": "The attachment could not be accepted. Check its type and size, then attach it again.",
   "file_type_invalid": "Invalid file type",
   "pdf_load_failed": "Error loading PDFs",

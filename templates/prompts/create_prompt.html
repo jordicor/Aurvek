@@ -264,6 +264,16 @@
                             <label for="realtimeReasoningBudget" class="form-label">{{ t('prompt_editor.text.thinking_token_budget') }}</label>
                             <input class="form-control" id="realtimeReasoningBudget" name="realtime_reasoning_budget_tokens" type="number">
                         </div>
+                        <div class="mb-3" id="realtimeSpeechEagernessWrap" hidden>
+                            <label for="realtimeSpeechEagerness" class="form-label">{{ t('prompt_editor.realtime.speech_eagerness') }}</label>
+                            <select class="form-select" id="realtimeSpeechEagerness" name="realtime_speech_eagerness" disabled>
+                                <option value="">{{ t('prompt_editor.realtime.speech_eagerness_default') }}</option>
+                                <option value="low">{{ t('prompt_editor.realtime.speech_eagerness_low') }}</option>
+                                <option value="medium">{{ t('prompt_editor.realtime.speech_eagerness_medium') }}</option>
+                                <option value="high">{{ t('prompt_editor.realtime.speech_eagerness_high') }}</option>
+                            </select>
+                            <small class="form-text text-muted">{{ t('prompt_editor.realtime.speech_eagerness_help') }}</small>
+                        </div>
                         <div class="mb-3" id="realtimeVoiceWrap" hidden>
                             <label for="realtimeVoice" class="form-label">
                                 {{ t('prompt_editor.realtime.voice') }}
@@ -282,6 +292,7 @@
                                 <option value="verse">{{ t('prompt_editor.text.verse') }}</option>
                             </select>
                             <small class="form-text text-muted">{{ t('prompt_editor.realtime.voice_description') }}</small>
+                            <small id="realtimeDuplexNote" class="form-text text-muted" hidden>{{ t('prompt_editor.realtime.duplex_language_note') }}</small>
                         </div>
                     </div>
                 </div>
@@ -950,18 +961,24 @@
         const voiceSelect = document.getElementById('realtimeVoice');
         const runtime = realtimeModel?.capabilities?.runtime;
         voiceSelect.openaiOptions ??= Array.from(voiceSelect.options, option => option.cloneNode(true));
-        const voiceProvider = runtime?.kind === 'gemini_live' ? 'gemini' : 'openai';
+        const voiceProvider = runtime?.kind || '';
         if (voiceSelect.dataset.provider !== voiceProvider) {
+            const selectedVoice = voiceSelect.value;
             const options = runtime?.voices
                 ? runtime.voices.map(voice => new Option(voice, voice))
                 : voiceSelect.openaiOptions.map(option => option.cloneNode(true));
             voiceSelect.replaceChildren(...options);
-            voiceSelect.value = runtime?.default_voice || 'marin';
+            voiceSelect.value = options.some(option => option.value === selectedVoice)
+                ? selectedVoice : runtime?.default_voice || 'marin';
             voiceSelect.dataset.provider = voiceProvider;
         }
-        voiceSelect.disabled = !['openai_realtime', 'openai_live', 'gemini_live'].includes(runtime?.kind);
+        voiceSelect.disabled = !['openai_realtime', 'openai_live', 'gemini_live', 'gemini_live_duplex'].includes(runtime?.kind);
         document.getElementById('realtimeVoiceWrap').hidden = voiceSelect.disabled;
-        const hasLiveBackend = ['openai_live', 'gemini_live'].includes(realtimeModel?.capabilities?.runtime?.kind);
+        document.getElementById('realtimeDuplexNote').hidden = runtime?.kind !== 'gemini_live_duplex';
+        const eagernessSelect = document.getElementById('realtimeSpeechEagerness');
+        eagernessSelect.disabled = runtime?.kind !== 'openai_live';
+        document.getElementById('realtimeSpeechEagernessWrap').hidden = eagernessSelect.disabled;
+        const hasLiveBackend = ['openai_live', 'gemini_live', 'gemini_live_duplex'].includes(realtimeModel?.capabilities?.runtime?.kind);
         document.getElementById('realtimeBackendWrap').hidden = !hasLiveBackend;
         document.getElementById('realtimeBackendLLM').disabled = !hasLiveBackend;
     }

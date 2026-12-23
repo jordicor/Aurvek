@@ -2,7 +2,7 @@ from integrations.applications.external_execution import provider_request
 from integrations.embed.models import EmbedError
 
 from ai_runtime.dependencies import *
-from ai_runtime.config import safe_log_headers, _log_truncated_response
+from ai_runtime.config import MAX_ADAPTER_TOOL_CALLS, safe_log_headers, _log_truncated_response
 from ai_runtime.errors import _extract_human_error_message, _human_exception_error, _provider_error_payload
 from ai_runtime.persistence.messages import persistence_error_payload, persistence_result_payload, save_content_to_db
 from ai_runtime.reasoning_tags import TaggedThinkingStreamParser
@@ -157,7 +157,8 @@ async def call_claude_api(messages, model, temperature, max_tokens, prompt, conv
                           strip_device_action_blocks: bool = False,
                           billing_reservation_id: str | None = None,
                           reasoning_selection: ReasoningSelection | dict | str | None = None,
-                          tool_choice: dict | None = None):
+                          tool_choice: dict | None = None,
+                          allow_parallel_tool_calls: bool = False):
     global stop_signals
     logger.debug("Entering call_claude_api")
 
@@ -201,9 +202,8 @@ async def call_claude_api(messages, model, temperature, max_tokens, prompt, conv
     if tools:
         data["tools"] = list(tools)
         data["tool_choice"] = dict(tool_choice or {"type": "auto"})
-        if data["tool_choice"]["type"] != "none":
-            # Aurvek executes one client tool per continuation. Request the
-            # same contract so every returned tool_use receives a tool_result.
+        if data["tool_choice"]["type"] != "none" and not allow_parallel_tool_calls:
+            # Request single-tool output unless parallel calls are explicitly enabled.
             data["tool_choice"]["disable_parallel_tool_use"] = True
 
     # Add native web search server tool when in native mode
@@ -269,10 +269,10 @@ async def call_claude_api(messages, model, temperature, max_tokens, prompt, conv
             message_stopped = False
             request_usage = {}
             # Client tool state belongs to this HTTP request, never to a paused predecessor.
-            tool_use_name = tool_use_id = tool_use_input_buffer = stop_reason = ""
-            tool_seen = multiple_tool_calls = tool_block_complete = tool_arguments_invalid = False
-            tool_use_index = None
-            tool_use_block = None
+            stop_reason = ""
+            tool_seen = multiple_tool_calls = too_many_tool_calls = False
+            tool_use_blocks: dict[int, dict] = {}
+            tool_use_order: list[dict] = []
             block_types = {}
             response_content_blocks = []
             current_block = None
@@ -309,10 +309,13 @@ async def call_claude_api(messages, model, temperature, max_tokens, prompt, conv
                                             if delta_type == "input_json_delta":
                                                 partial_json = delta.get("partial_json", "")
                                                 if current_block_type == "tool_use":
-                                                    if block_index == tool_use_index:
-                                                        tool_use_input_buffer += partial_json
-                                                    else:
+                                                    entry = tool_use_blocks.get(block_index)
+                                                    if entry is not None and not entry["complete"]:
+                                                        entry["input_buffer"] += partial_json
+                                                    elif not allow_parallel_tool_calls:
                                                         multiple_tool_calls = True
+                                                    else:
+                                                        search_stream_valid = False
                                                 elif current_block_type == "server_tool_use":
                                                     # Server tool input (search query) - accumulate to extract query
                                                     server_tool_input_buffer += partial_json
@@ -411,16 +414,29 @@ async def call_claude_api(messages, model, temperature, max_tokens, prompt, conv
                                                     current_block.setdefault("thinking", "")
                                                 yield f"data: {orjson.dumps({'type': 'thinking_start'}).decode()}\n\n"
                                             elif block_type == "tool_use":
-                                                if tool_seen:
+                                                if tool_seen and not allow_parallel_tool_calls:
                                                     # Even identical function names can be separate calls.
                                                     multiple_tool_calls = True
+                                                    current_block = dict(content_block)
                                                 else:
+                                                    if current_block is not None or block_index in tool_use_blocks:
+                                                        search_stream_valid = False
                                                     tool_seen = True
-                                                    tool_use_index = block_index
-                                                    tool_use_name = content_block.get("name", "")
-                                                    tool_use_id = content_block.get("id", "")
-                                                    tool_use_block = dict(content_block)
-                                                current_block = dict(content_block) if multiple_tool_calls else tool_use_block
+                                                    if len(tool_use_order) >= MAX_ADAPTER_TOOL_CALLS:
+                                                        too_many_tool_calls = True
+                                                        current_block = dict(content_block)
+                                                    else:
+                                                        block_copy = dict(content_block)
+                                                        entry = {
+                                                            "index": block_index,
+                                                            "block": block_copy,
+                                                            "input_buffer": "",
+                                                            "complete": False,
+                                                            "invalid_args": False,
+                                                        }
+                                                        tool_use_blocks[block_index] = entry
+                                                        tool_use_order.append(entry)
+                                                        current_block = block_copy
                                                 logger.info(f"[call_claude_api] - Tool use started: {content_block.get('name', '')}")
                                             elif block_type == "server_tool_use":
                                                 # Claude decided to search the web (server-side)
@@ -451,17 +467,24 @@ async def call_claude_api(messages, model, temperature, max_tokens, prompt, conv
                                             stopped_block_type = block_types.get(block_index, "")
                                             if stopped_block_type in {"thinking", "redacted_thinking"}:
                                                 yield f"data: {orjson.dumps({'type': 'thinking_end'}).decode()}\n\n"
-                                            elif stopped_block_type == "tool_use" and block_index == tool_use_index:
-                                                tool_block_complete = True
-                                                try:
-                                                    parsed_input = (orjson.loads(tool_use_input_buffer)
-                                                                    if tool_use_input_buffer else tool_use_block.get("input"))
-                                                    if not isinstance(parsed_input, dict):
-                                                        tool_arguments_invalid = True
-                                                    else:
-                                                        tool_use_block["input"] = parsed_input
-                                                except (orjson.JSONDecodeError, TypeError):
-                                                    tool_arguments_invalid = True
+                                            elif stopped_block_type == "tool_use":
+                                                entry = tool_use_blocks.get(block_index)
+                                                if entry is not None and not entry["complete"]:
+                                                    entry["complete"] = True
+                                                    try:
+                                                        parsed_input = (
+                                                            orjson.loads(entry["input_buffer"])
+                                                            if entry["input_buffer"]
+                                                            else entry["block"].get("input")
+                                                        )
+                                                        if not isinstance(parsed_input, dict):
+                                                            entry["invalid_args"] = True
+                                                        else:
+                                                            entry["block"]["input"] = parsed_input
+                                                    except (orjson.JSONDecodeError, TypeError):
+                                                        entry["invalid_args"] = True
+                                                elif allow_parallel_tool_calls:
+                                                    search_stream_valid = False
                                             elif stopped_block_type == "server_tool_use":
                                                 # Extract search query from accumulated input
                                                 if server_tool_input_buffer:
@@ -650,7 +673,11 @@ async def call_claude_api(messages, model, temperature, max_tokens, prompt, conv
                         reported_input_tokens=input_tokens,
                         reported_output_tokens=output_tokens,
                         input_payload=(prompt, messages),
-                        output_payload=(content, tool_use_name, tool_use_input_buffer),
+                        output_payload=(
+                            (content, tool_use_order[0]["block"].get("name", ""), tool_use_order[0]["input_buffer"])
+                            if len(tool_use_order) == 1
+                            else (content, [(e["block"].get("name", ""), e["input_buffer"]) for e in tool_use_order])
+                        ),
                         input_token_fallback=input_token_fallback,
                         output_token_cap=max_tokens,
                         llm_id=llm_id,
@@ -674,29 +701,43 @@ async def call_claude_api(messages, model, temperature, max_tokens, prompt, conv
     # message_delta(stop_reason) is not the final message_stop event.
     if (tool_seen or stop_reason == "tool_use") and save_to_db:
         tool_error = None
+        seen_ids = [e["block"].get("id", "") for e in tool_use_order]
         if multiple_tool_calls:
             tool_error = "multiple_tool_calls_unsupported"
-        elif (error_yielded or not search_stream_valid or not message_stopped or not tool_block_complete
-              or current_block is not None
-              or stop_reason != "tool_use" or not tool_use_name or not tool_use_id
+        elif too_many_tool_calls:
+            tool_error = "too_many_tool_calls"
+        elif (error_yielded or not search_stream_valid or not message_stopped
+              or not tool_use_order or current_block is not None
+              or stop_reason != "tool_use"
+              or any(not e["complete"] or not e["block"].get("name") or not e["block"].get("id") for e in tool_use_order)
+              or len(set(seen_ids)) != len(seen_ids)
               or stop_signals.get(conversation_id, False)):
             tool_error = "tool_call_incomplete"
-        elif tool_arguments_invalid:
+        elif any(e["invalid_args"] for e in tool_use_order):
             tool_error = "invalid_tool_arguments"
         if tool_error:
             if not error_yielded:
                 await record_provider_error_for_label("Claude", message=tool_error, model=model, byok=byok)
                 yield f"data: {orjson.dumps({'error': tool_error, 'error_code': tool_error}).decode()}\n\n"
             return
-        parsed_args = tool_use_block["input"]
 
-        logger.info(f"[call_claude_api] - Tool use detected: {tool_use_name}, pre_tool_content length: {len(content)}")
-
-        # Include any text Claude generated before calling the tool
+        # Include any text Claude generated before calling the tool(s)
         await record_provider_success_for_label("Claude", model=model, byok=byok)
         if stop_signals.get(conversation_id, False):
             return
-        yield f"data: {orjson.dumps({'tool_call': {'name': tool_use_name, 'arguments': parsed_args, 'id': tool_use_id, 'claude_content_blocks': [*paused_content_blocks, *response_content_blocks], '_billing_usage': {'input_tokens': billing_input_tokens, 'output_tokens': billing_output_tokens}}, 'pre_tool_content': content}).decode()}\n\n"
+        claude_blocks = [*paused_content_blocks, *response_content_blocks]
+        usage_payload = {'input_tokens': billing_input_tokens, 'output_tokens': billing_output_tokens}
+        if len(tool_use_order) == 1:
+            block0 = tool_use_order[0]["block"]
+            logger.info(f"[call_claude_api] - Tool use detected: {block0['name']}, pre_tool_content length: {len(content)}")
+            yield f"data: {orjson.dumps({'tool_call': {'name': block0['name'], 'arguments': block0['input'], 'id': block0['id'], 'claude_content_blocks': claude_blocks, '_billing_usage': usage_payload}, 'pre_tool_content': content}).decode()}\n\n"
+        else:
+            calls_payload = [
+                {'name': e["block"]["name"], 'arguments': e["block"]["input"], 'id': e["block"]["id"]}
+                for e in tool_use_order
+            ]
+            logger.info(f"[call_claude_api] - Parallel tool uses ({len(calls_payload)}): {[c['name'] for c in calls_payload]}")
+            yield f"data: {orjson.dumps({'tool_calls': calls_payload, 'claude_content_blocks': claude_blocks, '_billing_usage': usage_payload, 'pre_tool_content': content}).decode()}\n\n"
         yield f"data: {orjson.dumps({'tool_call_pending': True}).decode()}\n\n"
         return  # Don't save to DB - handler will do it
 

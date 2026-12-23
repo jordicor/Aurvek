@@ -20,15 +20,16 @@ from typing import Optional
 from ai_runtime.providers.claude_capabilities import claude_supports_temperature
 from ai_runtime.providers.openai_capabilities import openai_supports_temperature
 from ai_runtime.providers.gemini_capabilities import gemini_supports_temperature
+from common import claude_key, gemini_key, openai_key, xai_key
 from database import get_db_connection
 
 logger = logging.getLogger(__name__)
 
-# Get API keys from environment
-ANTHROPIC_API_KEY = os.getenv('ANTHROPIC_API_KEY', '')
-OPENAI_API_KEY = os.getenv('OPENAI_API_KEY', '')
-GOOGLE_API_KEY = os.getenv('GOOGLE_API_KEY', '')
-XAI_API_KEY = os.getenv('XAI_API_KEY', '')
+# Use the application's configured keys, retaining the guard's older aliases.
+ANTHROPIC_API_KEY = claude_key or ''
+OPENAI_API_KEY = openai_key or os.getenv('OPENAI_API_KEY', '')
+GOOGLE_API_KEY = gemini_key or os.getenv('GOOGLE_API_KEY', '')
+XAI_API_KEY = xai_key or os.getenv('XAI_API_KEY', '')
 
 # System prompt for security analysis
 SECURITY_GUARD_SYSTEM_PROMPT = """You are a security analyst specialized in detecting malicious inputs targeting AI systems and web applications.
@@ -223,9 +224,10 @@ async def _call_openai_security_check(model: str, user_input: str) -> str:
 
 async def _call_gemini_security_check(model: str, user_input: str) -> str:
     """Call Gemini API for security check."""
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GOOGLE_API_KEY}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     headers = {
-        "Content-Type": "application/json"
+        "Content-Type": "application/json",
+        "x-goog-api-key": GOOGLE_API_KEY,
     }
 
     # Combine system and user prompts for Gemini
@@ -379,6 +381,17 @@ async def check_security(user_input: str) -> dict:
 
     try:
         # Call appropriate API based on provider
+        provider_keys = {
+            "Claude": (ANTHROPIC_API_KEY, "ANTHROPIC_API_KEY"),
+            "GPT": (OPENAI_API_KEY, "OPENAI_KEY"),
+            "O1": (OPENAI_API_KEY, "OPENAI_KEY"),
+            "Gemini": (GOOGLE_API_KEY, "GEMINI_KEY"),
+            "xAI": (XAI_API_KEY, "XAI_KEY"),
+        }
+        if provider in provider_keys:
+            api_key, variable = provider_keys[provider]
+            if not api_key:
+                raise ValueError(f"{variable} is not configured")
         if provider == "Claude":
             response_text = await _call_claude_security_check(model, user_input)
         elif provider in ["GPT", "O1"]:

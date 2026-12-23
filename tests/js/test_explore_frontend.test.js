@@ -6,16 +6,16 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-const explorePath = path.resolve(__dirname, '../data/static/js/explore.js');
+const explorePath = path.resolve(__dirname, '../../data/static/js/explore.js');
 const exploreSource = fs.readFileSync(explorePath, 'utf8');
-const { create: createI18n } = require('../data/static/js/common/i18n.js');
+const { create: createI18n } = require('../../data/static/js/common/i18n.js');
 const localeRegions = {en: 'en-US', es: 'es-ES', ja: 'ja-JP', fr: 'fr-FR', pt: 'pt-PT', it: 'it-IT', de: 'de-DE'};
 
 function translator(language) {
     const resources = {};
     for (const code of new Set(['en', language])) {
         resources[code] = Object.fromEntries(['marketplace', 'common'].map(domain => [domain,
-            JSON.parse(fs.readFileSync(path.resolve(__dirname, `../locales/${code}/${domain}.json`), 'utf8'))
+            JSON.parse(fs.readFileSync(path.resolve(__dirname, `../../locales/${code}/${domain}.json`), 'utf8'))
         ]));
     }
     const runtime = createI18n({version: 1, language, locales: localeRegions, resources});

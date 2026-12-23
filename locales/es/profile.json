@@ -234,6 +234,8 @@
   "language.removed": "Se ha quitado {language}.",
   "language.search": "Buscar idiomas",
   "language.search_automatic": "Buscar idiomas (automático si se deja en blanco)",
+  "memory.chat_time": "Contexto temporal de la conversación",
+  "memory.chat_time_help": "La IA recibe la fecha y la hora al inicio y al final de cada bloque. Se abre otro al cambiar de día o tras dos horas sin actividad. Si lo desactivas, la IA sigue conociendo la hora actual y tú sigues viendo las fechas en el chat.",
   "memory.cross_chat": "Memoria entre chats",
   "memory.cross_chat_help": "Permite que Aurvek recuerde contexto útil entre conversaciones.",
   "memory.degraded": "La memoria funciona de forma limitada temporalmente. Las respuestas podrían no utilizar la memoria a largo plazo guardada.",

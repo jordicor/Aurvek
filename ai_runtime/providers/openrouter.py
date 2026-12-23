@@ -30,7 +30,8 @@ async def call_openrouter_api(messages, model, temperature, max_tokens, prompt, 
                               pending_attachment_refs: Optional[list[str]] = None,
                               strip_device_action_blocks: bool = False,
                               billing_reservation_id: str | None = None,
-                              reasoning_selection: ReasoningSelection | dict | str | None = None):
+                              reasoning_selection: ReasoningSelection | dict | str | None = None,
+                              allow_parallel_tool_calls: bool = False):
     """
     Call OpenRouter unified API - 100% OpenAI compatible.
 
@@ -100,5 +101,6 @@ async def call_openrouter_api(messages, model, temperature, max_tokens, prompt, 
         pending_attachment_refs=pending_attachment_refs,
         strip_device_action_blocks=strip_device_action_blocks,
         billing_reservation_id=billing_reservation_id,
+        allow_parallel_tool_calls=allow_parallel_tool_calls,
     ):
         yield chunk

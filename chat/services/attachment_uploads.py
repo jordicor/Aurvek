@@ -391,5 +391,6 @@ async def load_pending_attachment_files(
             "content_type": str(content_type).lower(),
             "filename": attachment.get("original_filename") or attachment.get("display_name") or "attachment",
             "attachment_ref": ref,
+            "attachment_record": attachment,
         })
     return files

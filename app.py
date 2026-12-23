@@ -9,7 +9,6 @@ import html
 import pytz
 import zlib
 import time
-import httpx
 import openai
 import base64
 import ffmpeg
@@ -161,6 +160,7 @@ from phone_verification import (
     PURPOSE_PROFILE_PHONE_CHANGE,
     PhoneVerificationError,
     PhoneVerificationRateLimitError,
+    PhoneVerificationLimits,
     consume_phone_verification,
     normalize_phone_number,
     request_phone_verification,
@@ -350,6 +350,7 @@ async def lifespan(app: FastAPI):
     _nginx_blocklist_reconcile_task = None
     _telephony_runtime = None
     _telephony_unregister = None
+    PhoneVerificationLimits.from_env()
     await _initialize_tts_billing()
 
     # Check which system to use based on configuration
@@ -1557,7 +1558,7 @@ async def settings_page(request: Request, current_user: User = Depends(get_curre
         cursor = await conn.cursor()
 
         # Profile data
-        await cursor.execute("SELECT username, phone_number, phone_verified, email, user_info, profile_picture, timezone_name FROM USERS WHERE id = ?", (current_user.id,))
+        await cursor.execute("SELECT username, phone_number, phone_verified, email, user_info, profile_picture, timezone_name, chat_time_context_enabled FROM USERS WHERE id = ?", (current_user.id,))
         user_data = await cursor.fetchone()
         preferred_languages = await load_user_preferred_languages(conn, current_user.id)
         await cursor.execute("SELECT balance, voice_id, current_alter_ego_id, home_preferences FROM USER_DETAILS WHERE user_id = ?", (current_user.id,))
@@ -1643,6 +1644,7 @@ async def settings_page(request: Request, current_user: User = Depends(get_curre
         "alter_egos": alter_ego_list,
         "current_alter_ego_id": current_alter_ego_id,
         "home_preferences": home_preferences,
+        "chat_time_context_enabled": bool(user_data[7]),
         "timezone_options": selectable_user_timezones(),
         "language_options": selectable_user_languages(get_translator(request, current_user).language),
         "can_change_password": current_user.should_show_change_password(),
@@ -4981,14 +4983,17 @@ async def dashboard(request: Request, current_user: User = Depends(get_current_u
         return templates.TemplateResponse("index.html", base_ctx)
 
 
-@app.get("/api/get-ip-info")
-async def get_ip_info(request: Request, current_user: User = Depends(get_current_user)):
+@app.get("/api/client-country")
+async def get_client_country(request: Request, current_user: User = Depends(get_current_user)):
     if current_user is None:
-        return templates.TemplateResponse("login.html", {"request": request, "captcha": get_captcha_config(), "google_oauth_available": bool(GOOGLE_CLIENT_ID)})
+        return JSONResponse(content={"detail": "Authentication required"}, status_code=401)
 
-    async with httpx.AsyncClient() as client:
-        response = await client.get("https://ipinfo.io/json")
-        return JSONResponse(content=response.json())
+    # Cloudflare supplies the visitor's country. This is only a UI default,
+    # never an authorization or billing decision.
+    country = request.headers.get("cf-ipcountry", "").strip().upper()
+    if not re.fullmatch(r"[A-Z]{2}", country) or country == "XX":
+        country = None
+    return JSONResponse(content={"country": country})
 
 # /login route — consolidated in custom_domain_login() near custom domain routes
 
@@ -8149,7 +8154,7 @@ async def admin_gransabio_post(request: Request, current_user: User = Depends(ge
     t = translator.t
     if current_user is None or not await current_user.is_admin:
         return JSONResponse(content={"success": False, "message": t("ai_config.admin_only")}, status_code=403)
-    from gransabio_config import validate_gransabio_url, invalidate_gransabio_config_cache, validate_extra_allowed_ips, get_gransabio_config
+    from gransabio_config import validate_gransabio_url, invalidate_gransabio_config_cache, validate_extra_allowed_ips, get_gransabio_config, read_gransabio_config
 
     try:
         data = await request.json()
@@ -8207,13 +8212,9 @@ async def admin_gransabio_post(request: Request, current_user: User = Depends(ge
     if updates.get("gransabio_enabled") == "true":
         try:
             from gransabio_service import merge_gransabio_config, validate_merged_config
-            # Build a preview config by overlaying updates onto current defaults
-            preview = dict(GRANSABIO_DEFAULTS) if 'GRANSABIO_DEFAULTS' in dir() else {}
-            try:
-                current = await get_gransabio_config()
-                preview.update(current)
-            except Exception:
-                pass
+            # Activation must validate durable settings, never stale/default
+            # settings returned by the normal runtime cache on a read failure.
+            preview = await read_gransabio_config()
             preview.update(updates)
             merged = merge_gransabio_config({}, preview)
             valid, err = validate_merged_config(merged, translator=translator)
@@ -8222,8 +8223,6 @@ async def admin_gransabio_post(request: Request, current_user: User = Depends(ge
                     "success": False,
                     "message": t("ai_config.enable_invalid", error=err),
                 }, status_code=400)
-        except ImportError:
-            logger.warning("GranSabio modules not available, skipping pre-validation")
         except Exception as e:
             logger.warning("GranSabio admin validation failed", exc_info=True)
             # Fail-closed: if validation can't complete, don't allow enabling
@@ -8262,7 +8261,7 @@ async def admin_gransabio_post(request: Request, current_user: User = Depends(ge
                     "message": t("ai_config.validation_warning", error=err),
                 })
         except Exception:
-            pass
+            logger.warning("GranSabio post-save validation failed", exc_info=True)
 
     return JSONResponse(content={"success": True, "message": t("ai_config.config_saved")})
 

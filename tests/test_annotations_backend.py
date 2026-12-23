@@ -790,7 +790,7 @@ async def test_warmup_watchdog_memory_backfill_and_exports(env, monkeypatch):
 
     # 1. Warmup loads annotations into context messages.
     warmup_msgs = await runtime_warmup._load_warmup_context_messages(
-        conv_id, datetime(2026, 1, 1, tzinfo=timezone.utc)
+        conv_id, max_tokens=128_000
     )
     assert warmup_msgs[0]["has_annotations"] is True
     assert "Tighten bass threshold" in warmup_msgs[0]["message"]
@@ -1152,6 +1152,7 @@ async def test_annotations_polish_fts_audio_literal_json_watchdog_and_live(env, 
                 },
                 "scope": None,
                 "kind": "openai_live",
+                "selection": SimpleNamespace(speech_eagerness=None),
                 "voice": "alloy",
                 "model": {"model": "gpt-realtime"},
             },

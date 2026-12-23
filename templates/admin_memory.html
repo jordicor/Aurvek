@@ -230,11 +230,11 @@
         <i class="fas fa-clock-rotate-left"></i> Local Context When Memory Is Off
     </div>
     <p class="field-note">
-        Aurvek still starts from the recent local chat history, currently the last 60 days, then fills from the newest messages backward until this token budget is reached. The effective budget is also capped by the selected model's input window after the system prompt and current user message.
+        Aurvek includes the most recent messages that fit, regardless of age. The model's input and context limits also apply after allowing for the prompt, current message, tools, and response.
     </p>
     <div class="mb-3">
         <label class="form-label" for="noneContextMaxTokens">Global history context max tokens</label>
-        <input class="form-control" type="number" id="noneContextMaxTokens" min="0" max="2000000" step="1000"
+        <input class="form-control" type="number" id="noneContextMaxTokens" min="0" max="2000000" step="1"
                value="{{ memory_config.none_context.max_tokens }}">
         <p class="field-note">Use 0 to send no historical chat context when durable memory is off.</p>
     </div>
@@ -243,7 +243,7 @@
         <i class="fas fa-list-check"></i> Exceptions
     </div>
     <p class="field-note">
-        Prompt exceptions override model exceptions when both match. Each exception can raise or lower the global budget, subject to the model's maximum input window.
+        Prompt overrides take priority over model overrides. A user limit can only lower the resulting budget. Set it to zero to exclude history for that user, or remove the limit to restore the usual budget.
     </p>
     <div class="row align-items-end">
         <div class="col-md-3 mb-3">
@@ -251,27 +251,23 @@
             <select class="form-select" id="exceptionType" onchange="updateExceptionTargetSelects()">
                 <option value="prompt">Prompt</option>
                 <option value="llm">Model</option>
+                <option value="user">User limit</option>
             </select>
         </div>
-        <div class="col-md-5 mb-3" id="promptExceptionTargetWrap">
-            <label class="form-label" for="promptExceptionTarget">Prompt</label>
-            <select class="form-select" id="promptExceptionTarget">
-                {% for prompt in prompt_options %}
-                <option value="{{ prompt.id }}">{{ prompt.label }}</option>
+        {% for kind, title in [('prompt', 'Prompt'), ('llm', 'Model'), ('user', 'User')] %}
+        <div class="col-md-5 mb-3" data-exception-target="{{ kind }}" {% if kind != 'prompt' %}hidden{% endif %}>
+            <label class="form-label" for="{{ kind }}ExceptionTarget">{{ title }}</label>
+            <select class="form-select" id="{{ kind }}ExceptionTarget">
+                {% if kind == 'user' %}<option value="">Select a user</option>{% endif %}
+                {% for item in exception_options[kind] %}
+                <option value="{{ item.id }}">{{ item.label|e }}{% if kind == 'user' %} (#{{ item.id }}){% endif %}</option>
                 {% endfor %}
             </select>
         </div>
-        <div class="col-md-5 mb-3" id="llmExceptionTargetWrap">
-            <label class="form-label" for="llmExceptionTarget">Model</label>
-            <select class="form-select" id="llmExceptionTarget">
-                {% for llm in llm_options %}
-                <option value="{{ llm.id }}">{{ llm.label }}</option>
-                {% endfor %}
-            </select>
-        </div>
+        {% endfor %}
         <div class="col-md-3 mb-3">
             <label class="form-label" for="exceptionMaxTokens">Max tokens</label>
-            <input class="form-control" type="number" id="exceptionMaxTokens" min="0" max="2000000" step="1000">
+            <input class="form-control" type="number" id="exceptionMaxTokens" min="0" max="2000000" step="1">
         </div>
         <div class="col-md-1 mb-3">
             <button type="button" class="btn btn-outline-secondary w-100" onclick="addContextException()" title="Add exception">
@@ -343,8 +339,6 @@
 {% block scripts %}
 <script>
     var contextExceptions = {{ memory_config.none_context.exceptions|tojson }};
-    var llmOptions = {{ llm_options|tojson }};
-    var promptOptions = {{ prompt_options|tojson }};
     var memoryHealthState = null;
 
     function selectedValue(name) {
@@ -440,8 +434,9 @@
 
     function updateExceptionTargetSelects() {
         var type = document.getElementById('exceptionType').value;
-        document.getElementById('promptExceptionTargetWrap').style.display = type === 'prompt' ? 'block' : 'none';
-        document.getElementById('llmExceptionTargetWrap').style.display = type === 'llm' ? 'block' : 'none';
+        document.querySelectorAll('[data-exception-target]').forEach(function(target) {
+            target.hidden = target.dataset.exceptionTarget !== type;
+        });
     }
 
     function renderContextExceptions() {
@@ -451,7 +446,7 @@
             return;
         }
         container.innerHTML = contextExceptions.map(function(item, index) {
-            var typeLabel = item.type === 'prompt' ? 'Prompt' : 'Model';
+            var typeLabel = {prompt: 'Prompt', llm: 'Model', user: 'User limit'}[item.type];
             return '<div class="context-exception-row">' +
                 '<div>' +
                     '<div class="context-exception-label">' + escapeHtml(item.label || typeLabel + ' ' + item.id) + '</div>' +
@@ -467,15 +462,12 @@
 
     function addContextException() {
         var type = document.getElementById('exceptionType').value;
-        var targetId = type === 'prompt'
-            ? document.getElementById('promptExceptionTarget').value
-            : document.getElementById('llmExceptionTarget').value;
-        var label = type === 'prompt'
-            ? selectedOptionText('promptExceptionTarget')
-            : selectedOptionText('llmExceptionTarget');
-        var maxTokens = Number(document.getElementById('exceptionMaxTokens').value);
+        var selectId = type + 'ExceptionTarget';
+        var targetId = document.getElementById(selectId).value;
+        var label = selectedOptionText(selectId);
+        var maxTokens = document.getElementById('exceptionMaxTokens').valueAsNumber;
         if (!targetId) {
-            showAlert('danger', 'Select a prompt or model for the exception.');
+            showAlert('danger', 'Select a prompt, model, or user.');
             return;
         }
         if (!Number.isInteger(maxTokens) || maxTokens < 0 || maxTokens > 2000000) {
@@ -533,7 +525,7 @@
 
     async function saveNoMemoryContextConfig() {
         try {
-            var maxTokens = Number(document.getElementById('noneContextMaxTokens').value);
+            var maxTokens = document.getElementById('noneContextMaxTokens').valueAsNumber;
             if (!Number.isInteger(maxTokens) || maxTokens < 0 || maxTokens > 2000000) {
                 throw new Error('Global max tokens must be a whole number from 0 to 2000000.');
             }

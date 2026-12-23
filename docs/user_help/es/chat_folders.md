@@ -10,9 +10,9 @@ keywords:
 required_role: public
 tool_visible: true
 approval_status: approved
-last_reviewed: 2026-03-22
+last_reviewed: 2026-12-22
 locale: es
-base_source_hash: 02f4c60deed951a190ce950ee0c89a2b4c401101b784da8ff25ad8dc609799f4
+base_source_hash: 0ba80fac3599ffb0c975d9a68609058bc790ee0f86888d13615b9d0663389dce
 ---
 
 ## Respuesta breve
@@ -28,6 +28,9 @@ Puedes crear carpetas en la barra lateral para agrupar conversaciones. Arrastra 
 5. Usa **Editar** en su menú para cambiar nombre o color.
 6. Usa **Quitar de la carpeta** o arrastra el chat fuera para sacarlo.
 7. Usa **Eliminar** para borrar la carpeta; sus conversaciones vuelven a la lista principal.
+8. Arrastra una carpeta por el nombre y suéltala donde aparezca la línea. También puedes elegir **Subir** o **Bajar** en el menú de tres puntos, incluso en el móvil. El orden se guarda en tu cuenta y se mantiene en todos tus dispositivos.
+9. Pulsa el icono de las cuatro esquinas junto a **+** para dedicar toda la lista a las carpetas y sus chats. Vuelve a pulsarlo para recuperar las demás secciones.
+10. En el ordenador, arrastra el borde derecho de la barra lateral o selecciónalo con el tabulador y usa las flechas izquierda y derecha. El ancho se guarda en este navegador y se ajusta al espacio disponible.
 
 ## Notas
 

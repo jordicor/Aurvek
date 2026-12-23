@@ -123,6 +123,7 @@ CREATE TABLE USERS (
     session_version INTEGER NOT NULL DEFAULT 1,
     ui_language TEXT NOT NULL DEFAULT 'en',
     timezone_name TEXT,
+    chat_time_context_enabled INTEGER NOT NULL DEFAULT 1 CHECK (chat_time_context_enabled IN (0, 1)),
     preferred_languages_json TEXT,
     FOREIGN KEY (role_id) REFERENCES USER_ROLES(id)
 );
@@ -209,6 +210,7 @@ CREATE TABLE PROMPTS (
     geo_policy TEXT DEFAULT NULL,
     gransabio_enabled INTEGER DEFAULT 0,
     gransabio_config TEXT DEFAULT NULL,
+    realtime_speech_eagerness TEXT DEFAULT NULL,
     FOREIGN KEY (voice_id) REFERENCES VOICES (id),
     FOREIGN KEY (created_by_user_id) REFERENCES USERS (id)
 );
@@ -561,7 +563,7 @@ WHERE external_message_id IS NOT NULL;
 -- trg_messages_fts_delete  - AFTER DELETE: removes entry from FTS index
 
 -- Complementary performance indices:
--- CREATE INDEX IF NOT EXISTS idx_messages_conv_id_id ON MESSAGES(conversation_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_conv_id_id ON MESSAGES(conversation_id, id DESC);
 -- CREATE INDEX IF NOT EXISTS idx_messages_user_bookmark ON MESSAGES(user_id, is_bookmarked);
 
 CREATE TABLE MAGIC_LINKS (
@@ -795,6 +797,7 @@ CREATE TABLE CHAT_FOLDERS (
                 color TEXT DEFAULT '#3B82F6',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                sort_order INTEGER,
                 FOREIGN KEY (user_id) REFERENCES USERS(id),
                 UNIQUE(name, user_id)
             );

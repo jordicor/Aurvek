@@ -228,6 +228,8 @@
   "language.removed": "{language}を削除しました。",
   "language.search": "言語を検索",
   "language.search_automatic": "言語を検索（空欄の場合は自動）",
+  "memory.chat_time": "会話の時間情報",
+  "memory.chat_time_help": "メッセージのまとまりごとに開始と終了の日時を AI に伝えます。日付が変わるか、2 時間やり取りがないと新しいまとまりが始まります。オフにしても AI は現在時刻を把握でき、チャットの日付表示も変わりません。",
   "memory.cross_chat": "チャット間のメモリ",
   "memory.cross_chat_help": "Aurvekが会話をまたいで役立つ情報を記憶できるようにします。",
   "memory.degraded": "メモリ機能が一時的に低下しています。保存された長期記憶が返信に反映されない場合があります。",

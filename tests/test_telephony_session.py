@@ -203,6 +203,21 @@ def make_session(*, call_context=None, **overrides):
     return PhoneMediaSession(call_context or context(), **values)
 
 
+def openai_live_session():
+    from unittest.mock import AsyncMock
+    from integrations.telephony.live_session import NativeLivePhoneSession
+
+    ctx = context()
+    ctx = replace(ctx, call_snapshot={
+        **ctx.call_snapshot, "runtime_kind": "openai_live", "runtime_model": "gpt-live-1",
+        "runtime_llm_id": 9, "phone_realtime_voice": "marin", "backend_llm_id": 1,
+    })
+    return NativeLivePhoneSession(
+        ctx, openai_api_key_provider=lambda: "test", repository=FakeRepository(),
+        current_user_loader=AsyncMock(), hangup_call=AsyncMock(),
+    )
+
+
 def realtime_context():
     call_context = context()
     return replace(

@@ -13,7 +13,9 @@ from ai_runtime.memory.context import MemoryContextDecision, _context_messages_f
 async def test_prompt_memory_input_tools_and_output_leave_only_recent_fitting_history(monkeypatch, active, provider):
     monkeypatch.setattr(history, "estimate_message_tokens", len)
     monkeypatch.setattr(history, "resolve_no_memory_context_max_tokens", AsyncMock(return_value=(10000, "test")))
-    monkeypatch.setattr(history, "model_input_token_limit", AsyncMock(return_value=500))
+    monkeypatch.setattr(history, "get_llm_info", AsyncMock(return_value={
+        "max_input_tokens": 480, "context_window_tokens": 500,
+    }))
     context = [{"type": "user" if i % 2 else "bot", "message": str(i) + "x" * 30} for i in range(100)]
     decision = MemoryContextDecision("prompt-and-permitted-memory" * 3, active, "partial" if active else "error", provider)
     retained = _context_messages_for_memory_provider(context, decision)
@@ -33,7 +35,7 @@ async def test_prompt_memory_input_tools_and_output_leave_only_recent_fitting_hi
 async def test_oversized_prompt_and_current_material_never_add_old_history(monkeypatch):
     monkeypatch.setattr(history, "estimate_message_tokens", len)
     monkeypatch.setattr(history, "resolve_no_memory_context_max_tokens", AsyncMock(return_value=(1000, "test")))
-    monkeypatch.setattr(history, "model_input_token_limit", AsyncMock(return_value=200))
+    monkeypatch.setattr(history, "get_llm_info", AsyncMock(return_value={"max_input_tokens": 200}))
     result = await history.apply_no_memory_context_budget([{"message": "old"}], llm_id=1, prompt_id=1,
         full_prompt="x" * 180, current_message="y" * 60, tools=[{"name": "a"}], output_tokens=50)
     assert result == []
@@ -145,7 +147,9 @@ async def test_locked_history_counts_tool_schemas_for_every_provider(monkeypatch
     tools = [{"name": call["name"], "description": "Read permitted information " * 30}]
     required = budget._tokens(budget.ApplicationToolBudget(prefix, call, machine, 0)._messages("x " * 512))
     limit = required + budget._tokens(tools) + budget.estimate_message_tokens("Prompt") + 128 + 256
-    monkeypatch.setattr(budget, "model_input_token_limit", AsyncMock(return_value=limit - shortfall))
+    monkeypatch.setattr(history, "get_llm_info", AsyncMock(return_value={
+        "context_window_tokens": limit - shortfall,
+    }))
     kwargs = dict(machine=machine, full_prompt="Prompt", llm_id=1, max_tokens=128, provider_tools=tools)
 
     if shortfall:

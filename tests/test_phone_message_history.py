@@ -453,10 +453,11 @@ async def test_messages_route_preserves_non_phone_contract_and_owner_gate(
     conn.executescript(
         """
         CREATE TABLE USERS(id INTEGER PRIMARY KEY,username TEXT);
+        CREATE TABLE USER_DETAILS(user_id INTEGER PRIMARY KEY,current_prompt_id INTEGER);
         CREATE TABLE PROMPTS(
             id INTEGER PRIMARY KEY,name TEXT,image TEXT,description TEXT,
             extensions_enabled INTEGER,extensions_free_selection INTEGER,
-            is_paid INTEGER
+            is_paid INTEGER,gransabio_enabled INTEGER
         );
         CREATE TABLE LLM(id INTEGER PRIMARY KEY,machine TEXT,model TEXT,enabled INTEGER DEFAULT 1);
         CREATE TABLE CONVERSATIONS(
@@ -495,7 +496,7 @@ async def test_messages_route_preserves_non_phone_contract_and_owner_gate(
             assistant_path TEXT,mixed_path TEXT
         );
         INSERT INTO USERS VALUES(1,'owner'),(2,'other');
-        INSERT INTO PROMPTS VALUES(1,'Prompt',NULL,'Description',0,1,0);
+        INSERT INTO PROMPTS VALUES(1,'Prompt',NULL,'Description',0,1,0,0);
         INSERT INTO LLM(id,machine,model) VALUES(1,'OpenAI','model');
         INSERT INTO CONVERSATIONS VALUES
             (10,1,1,1,NULL,0,0,0,0,NULL,0),
@@ -545,6 +546,8 @@ async def test_messages_route_preserves_non_phone_contract_and_owner_gate(
         return message
 
     monkeypatch.setattr(messages_module, "get_db_connection", route_factory)
+    monkeypatch.setattr("integrations.messaging_voice_notes.service.get_db_connection", route_factory)
+    monkeypatch.setattr("integrations.elevenlabs.service.get_db_connection", route_factory)
     monkeypatch.setattr(messages_module, "ensure_conversation_privacy_schema", no_op)
     monkeypatch.setattr(
         messages_module,

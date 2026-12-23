@@ -21,6 +21,7 @@ from integrations.telephony.greetings import (
     PHONE_CACHE_MP3_FORMAT,
     normalize_phone_cache_tts_profile,
 )
+from integrations.telephony.native_voices import OPENAI_LIVE_VOICES, OPENAI_REALTIME_VOICES
 from tools.tts_config import TTSProfile, VALID_FORMATS, get_tts_profile
 
 
@@ -29,20 +30,6 @@ _VALID_OUTPUT_FORMATS = frozenset(item[0] for item in VALID_FORMATS)
 ELEVENLABS_PHONE_TTS_MODEL_ID = "eleven_flash_v2_5"
 ELEVENLABS_PHONE_TTS_OUTPUT_FORMAT = "ulaw_8000"
 OPENAI_REALTIME_DEFAULT_VOICE = "marin"
-OPENAI_REALTIME_VOICES = frozenset(
-    {
-        "alloy",
-        "ash",
-        "ballad",
-        "coral",
-        "echo",
-        "sage",
-        "shimmer",
-        "verse",
-        "marin",
-        "cedar",
-    }
-)
 
 
 class PhoneSnapshotError(ValueError):
@@ -78,6 +65,7 @@ class ConversationPhoneSnapshot:
     audio_revision: int
     captured_at: str
     backend_llm_id: int | None = None
+    realtime_speech_eagerness: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         voice = asdict(self.canonical_voice)
@@ -100,6 +88,7 @@ class ConversationPhoneSnapshot:
             "backend_llm_id": self.backend_llm_id,
             "reasoning_selection": dict(self.reasoning_selection),
             "phone_realtime_voice": self.phone_realtime_voice,
+            "realtime_speech_eagerness": self.realtime_speech_eagerness,
             "canonical_voice": voice,
             "provider_key": self.canonical_voice.provider,
             "provider_voice_id": self.canonical_voice.voice_code,
@@ -181,6 +170,7 @@ async def _build_snapshot(
         reasoning_selection,
         phone_realtime_voice,
         backend_llm_id,
+        realtime_speech_eagerness,
     ) = await _resolve_phone_model_selection(
         conn,
         prompt_id=prompt_id,
@@ -217,6 +207,7 @@ async def _build_snapshot(
         reasoning_selection=reasoning_selection,
         phone_realtime_voice=phone_realtime_voice,
         backend_llm_id=backend_llm_id,
+        realtime_speech_eagerness=realtime_speech_eagerness,
         canonical_voice=voice,
         tts_profile=profile,
         phone_settings=phone_settings.as_dict(),
@@ -229,7 +220,7 @@ async def _build_snapshot(
 
 async def _resolve_phone_model_selection(
     conn: Any, *, prompt_id: int, conversation_llm_id: int,
-) -> tuple[int, str, str, dict[str, Any], str | None, int | None]:
+) -> tuple[int, str, str, dict[str, Any], str | None, int | None, str | None]:
     from integrations.realtime.configuration import RealtimeConfigurationError, resolve_selection
     try:
         selection = await resolve_selection(conn, prompt_id=prompt_id,
@@ -239,7 +230,7 @@ async def _resolve_phone_model_selection(
         raise error(str(exc)) from exc
     return (selection.model["id"], selection.kind, selection.model["model"],
             selection.reasoning, selection.voice,
-            selection.backend["id"] if selection.backend else None)
+            selection.backend["id"] if selection.backend else None, selection.speech_eagerness)
 
 
 async def _resolve_active_audio_revision(conn: Any, prompt_id: int) -> int:
@@ -337,9 +328,18 @@ def realtime_voice_from_snapshot(values: Mapping[str, Any]) -> str | None:
     voice = str(
         values.get("phone_realtime_voice") or OPENAI_REALTIME_DEFAULT_VOICE
     ).strip().lower()
-    if voice not in OPENAI_REALTIME_VOICES:
+    voices = OPENAI_LIVE_VOICES if runtime_kind_from_snapshot(values) == "openai_live" else OPENAI_REALTIME_VOICES
+    if voice not in voices:
         raise PhoneSnapshotError("Call snapshot Realtime voice is invalid")
     return voice
+
+
+def speech_eagerness_from_snapshot(values: Mapping[str, Any]) -> str | None:
+    from integrations.realtime.configuration import validate_speech_eagerness
+    try:
+        return validate_speech_eagerness(runtime_kind_from_snapshot(values), values.get("realtime_speech_eagerness"))
+    except ValueError as exc:
+        raise PhoneSnapshotError(str(exc)) from exc
 
 
 def reasoning_selection_from_snapshot(values: Mapping[str, Any]) -> dict[str, Any]:

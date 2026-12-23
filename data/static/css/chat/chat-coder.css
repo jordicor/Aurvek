@@ -2413,15 +2413,6 @@ body {
 
 /* Mobile responsive adjustments */
 @media (max-width: 768px) {
-    .model-dropdown-menu {
-        position: fixed;
-        top: auto;
-        bottom: 80px;
-        left: 10px;
-        right: 10px;
-        max-height: 50vh;
-    }
-    
     .model-item {
         padding: 14px 16px;
         font-size: 14px;
@@ -2430,10 +2421,6 @@ body {
     .model-dropdown-header {
         padding: 14px 16px;
         font-size: 12px;
-    }
-    
-    .model-dropdown-content {
-        max-height: calc(50vh - 60px);
     }
     
     .vision-badge {

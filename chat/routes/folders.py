@@ -1,10 +1,12 @@
-from fastapi import APIRouter, Depends, Request
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Body, Depends, Request
+from fastapi.responses import JSONResponse, Response
+from pydantic import StrictInt
 
 from auth import get_current_user, unauthenticated_response
 from database import get_db_connection
 from log_config import logger
 from models import User
+from chat.services.folders import list_chat_folders
 from chat.services.privacy import ensure_conversation_privacy_schema
 from chat.services.scratchpad import SCRATCHPAD_UNAVAILABLE_CODE, is_scratchpad_conversation
 from integrations.applications.listing import blocked_application_conversation_ids
@@ -23,38 +25,9 @@ async def get_chat_folders(current_user: User = Depends(get_current_user)):
         await ensure_conversation_privacy_schema()
         async with get_db_connection(readonly=True) as conn:
             blocked_ids = await blocked_application_conversation_ids(conn, current_user.id)
-            application_filter = ("AND c.id NOT IN (" + ",".join("?" for _ in blocked_ids) + ")") if blocked_ids else ""
             async with conn.cursor() as cursor:
-                await cursor.execute(
-                    f"""
-                    SELECT cf.id, cf.name, cf.color, cf.created_at, cf.updated_at,
-                           COUNT(c.id) as conversation_count
-                    FROM CHAT_FOLDERS cf
-                    LEFT JOIN CONVERSATIONS c
-                      ON cf.id = c.folder_id
-                     AND COALESCE(c.hidden_from_history, 0) = 0
-                     AND COALESCE(c.is_scratchpad, 0) = 0
-                     {application_filter}
-                    WHERE cf.user_id = ?
-                    GROUP BY cf.id, cf.name, cf.color, cf.created_at, cf.updated_at
-                    ORDER BY cf.created_at ASC
-                    """,
-                    (*blocked_ids, current_user.id),
-                )
-                folders = await cursor.fetchall()
-                return JSONResponse(content={
-                    "folders": [
-                        {
-                            "id": folder[0],
-                            "name": folder[1],
-                            "color": folder[2],
-                            "created_at": folder[3],
-                            "updated_at": folder[4],
-                            "conversation_count": folder[5],
-                        }
-                        for folder in folders
-                    ]
-                })
+                folders = await list_chat_folders(cursor, current_user.id, blocked_ids)
+                return JSONResponse(content={"folders": folders})
     except Exception as exc:
         logger.error("Error getting chat folders: %s", exc)
         return JSONResponse(content={"error": chat_text(current_user, "folders_load_failed")}, status_code=500)
@@ -93,6 +66,38 @@ async def create_chat_folder(request: Request, current_user: User = Depends(get_
     except Exception as exc:
         logger.error("Error creating chat folder: %s", exc)
         return JSONResponse(content={"error": chat_text(current_user, "folder_create_failed")}, status_code=500)
+
+
+@router.put("/api/chat-folders/order", status_code=204)
+async def reorder_chat_folders(
+    folder_ids: list[StrictInt] = Body(embed=True),
+    current_user: User = Depends(get_current_user),
+):
+    if current_user is None:
+        return unauthenticated_response()
+
+    try:
+        async with get_db_connection() as conn:
+            # Validate and write the complete permutation under the same lock.
+            await conn.execute("BEGIN IMMEDIATE")
+            rows = await conn.execute_fetchall(
+                "SELECT id FROM CHAT_FOLDERS WHERE user_id = ?", (current_user.id,)
+            )
+            if len(folder_ids) != len(rows) or set(folder_ids) != {row[0] for row in rows}:
+                return JSONResponse(
+                    content={"error": chat_text(current_user, "folder_update_failed")},
+                    status_code=409,
+                )
+
+            await conn.executemany(
+                "UPDATE CHAT_FOLDERS SET sort_order = ? WHERE id = ? AND user_id = ?",
+                ((position, folder_id, current_user.id) for position, folder_id in enumerate(folder_ids)),
+            )
+            await conn.commit()
+        return Response(status_code=204)
+    except Exception as exc:
+        logger.error("Error reordering chat folders: %s", exc)
+        return JSONResponse(content={"error": chat_text(current_user, "folder_update_failed")}, status_code=500)
 
 
 @router.put("/api/chat-folders/{folder_id}")

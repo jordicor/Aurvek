@@ -7,10 +7,11 @@ from dataclasses import replace
 import json
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 from fastapi.responses import StreamingResponse
 import pytest
@@ -20,6 +21,7 @@ from integrations.embed.models import EmbedError
 from integrations.live.control import LiveSessionControl, live_tools_for_context
 from integrations.live.session import LiveMediaSession
 from tests.test_application_runtime import application
+from tests.financial_fixtures import billing_db
 
 
 class Socket:
@@ -47,6 +49,7 @@ def session(kind="gemini_live", channel="web"):
     live = LiveMediaSession(Socket(), conversation_id=1, user=SimpleNamespace(id=5, is_enabled=True),
         request=None, check_identity=AsyncMock(), channel=channel)
     live.settings = {"kind": kind, "scope": None, "vision": False,
+                     "selection": SimpleNamespace(reasoning={"mode": "default"}),
                      "conversation": {"llm_id": 2, "prompt_id": 10},
                      "backend": {"id": 2}, "model": {"id": 3, "model": "live-test", "machine": "Gemini"}}
     live.client = SimpleNamespace(_aurvek_internal_realtime_bridge=True, commentary=AsyncMock(return_value=True))
@@ -177,14 +180,20 @@ async def test_application_lifecycle_catalog_rechecks_voice_scope_without_busine
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["gemini_live", "openai_live"])
+@pytest.mark.parametrize("kind", ["gemini_live", "openai_live", "gemini_live_duplex"])
 async def test_closing_requires_new_speech_complete_audio_and_contiguous_playback(kind):
     live = session(kind)
     await audio(live)
     await ack(live, 1)
     await spoken(live, "An earlier answer.")
     await live._provider_event({"type": "session.turn.completed"})
+    if kind == "gemini_live_duplex":
+        await audio(live, bytes(24000))
+        await ack(live, *live.audio_marks)
+        live._last_spoken_at -= 1
+        await live._provider_event({"type": "session.interaction.idle"})
     await live._flush()
+    previous = live.confirmed
     control = await closing(live)
     control.start_mark = live.sent
     live._last_spoken_at = control.reply_started - 1
@@ -201,11 +210,21 @@ async def test_closing_requires_new_speech_complete_audio_and_contiguous_playbac
         # Missing text or audio packets alone cannot complete a GPT Live reply.
         assert not await live._finish_requested_end()
         await audio(live, b"\x00" * 72000)
+        if kind == "gemini_live_duplex":
+            assert not await live._finish_requested_end()
+            await live._provider_event({"type": "session.interaction.idle"})
     assert not await live._finish_requested_end()
     await ack(live, live.sent)
-    assert live.confirmed == 1
+    assert live.confirmed == previous
     assert not await live._finish_requested_end()
-    await ack(live, *range(2, live.sent))
+    await ack(live, *range(previous + 1, live.sent))
+    if kind == "gemini_live_duplex":
+        async def resume_during_access_check(**_):
+            await live._provider_event({"type": "session.interaction.active"})
+        live.check_access.side_effect = resume_during_access_check
+        assert not await live._finish_requested_end()
+        live.check_access.side_effect = None
+        await live._provider_event({"type": "session.interaction.idle"})
     assert await live._finish_requested_end()
     await live._flush(final=True)
     assert live._persist.await_args.args == ("The verified answer is seven. Goodbye.", "bot")
@@ -213,24 +232,32 @@ async def test_closing_requires_new_speech_complete_audio_and_contiguous_playbac
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["gemini_live", "openai_live"])
+@pytest.mark.parametrize("kind", ["gemini_live", "openai_live", "gemini_live_duplex"])
 async def test_interruption_discards_unheard_farewell_and_stale_ack(kind):
     live = session(kind)
     control = await closing(live)
     await spoken(live)
     mark = await audio(live)
     await live._provider_event({"type": "session.turn.completed"})
+    if kind == "gemini_live_duplex":
+        await live._provider_event({"type": "session.interaction.idle"})
     if kind == "gemini_live":
         await live._provider_event({"type": "session.output_audio.interrupted"})
     else:
         await live._provider_event({"type": "session.input_transcript.delta", "delta": "Wait, I have another question."})
     await ack(live, mark, generation=0)
     assert control.canceled and live.confirmed == 0 and live.generation == 1
+    assert not live._interaction_idle
     assert not await live._finish_requested_end()
     await spoken(live, "I am listening.")
     new_mark = await audio(live)
     await live._provider_event({"type": "session.turn.completed"})
-    await ack(live, new_mark)
+    if kind == "gemini_live_duplex":
+        await audio(live, bytes(24000))
+        await live._provider_event({"type": "session.interaction.idle"})
+        await ack(live, *live.audio_marks)
+    else:
+        await ack(live, new_mark)
     await live._flush(final=True)
     assert ("The verified answer is seven. Goodbye.", "bot") not in [call.args for call in live._persist.await_args_list]
     assert live._persist.await_args.args == ("I am listening.", "bot")
@@ -455,14 +482,151 @@ async def test_transcript_commit_failure_is_reported_instead_of_confirming_false
 
 
 @pytest.mark.asyncio
-async def test_failed_final_usage_recording_keeps_reservation_unconfirmed():
-    live = session("openai_live")
+@pytest.mark.parametrize("kind", ["openai_live", "gemini_live_duplex"])
+async def test_failed_final_usage_recording_keeps_reservation_unconfirmed(kind):
+    live = session(kind)
     live.client = SimpleNamespace(close=AsyncMock(), final_usage_confirmed=True, usage_seconds=9.5,
-                                  drain_events=lambda: iter([]))
+        drain_events=lambda: iter([{"type": "session.usage.updated", "usage": {}}]
+                                 if kind == "gemini_live_duplex" else []))
     live.meter = SimpleNamespace(observe=AsyncMock(side_effect=RuntimeError("Ledger unavailable")), close=AsyncMock())
     with pytest.raises(RuntimeError, match="Ledger unavailable"):
         await live._finalize()
     live.meter.close.assert_awaited_once_with(confirmed=False)
+
+
+@pytest.mark.asyncio
+async def test_duplex_renewal_keeps_microphone_once_and_never_replays_camera():
+    live = session("gemini_live_duplex")
+    live.client = SimpleNamespace(media_paused=True, send_audio=AsyncMock(side_effect=[False, True]),
+                                  send_video=AsyncMock())
+    pcm = b"\x00\x10" * 320
+    await live._submit_media("video", b"paused-frame")
+    await live._submit_media("audio", pcm)
+    live.client.media_paused = False
+    await live._provider_event({"type": "session.connection.resumed"})  # Paused again during drain.
+    assert not any(e["event"] == "resumed" for e in live.websocket.sent)
+    await live._submit_media("video", b"buffered-frame")
+    assert list(live._buffered_media) == [("audio", pcm)]
+    await live._provider_event({"type": "session.connection.resumed"})
+    assert any(e["event"] == "resumed" for e in live.websocket.sent)
+    assert not live._buffered_media and live._buffered_audio_bytes == 0
+    assert live._persist_capture.await_args.args[0] == pcm
+    live.client.send_video.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caption_after_idle", [False, True])
+@pytest.mark.parametrize("next_input", [False, True])
+async def test_duplex_idle_reply_survives_late_caption_and_quick_next_input(caption_after_idle, next_input):
+    live = session("gemini_live_duplex")
+    await audio(live)
+    await ack(live, *live.audio_marks)
+    assert live._gate.turn  # Stop or new input can precede the 500 ms hangover.
+    if not caption_after_idle:
+        await spoken(live, "Heard reply.")
+    await live._provider_event({"type": "session.interaction.idle"})
+    if caption_after_idle:
+        await spoken(live, "Heard reply.")
+    if next_input:
+        await live._provider_event({"type": "session.interaction.active"})
+        await live._provider_event({"type": "session.input_transcript.delta", "delta": "Next question."})
+    await live._flush(final=True)
+    assert [(c.args[0], c.args[1]) for c in live._persist.await_args_list] == (
+        [("Heard reply.", "bot"), ("Next question.", "user")] if next_input else [("Heard reply.", "bot")])
+    assert not any(e["event"] == "interrupted" for e in live.websocket.sent)
+
+
+@pytest.mark.asyncio
+async def test_duplex_active_unfinished_caption_is_not_confirmed_by_previous_audio():
+    live = session("gemini_live_duplex")
+    live.client.final_usage_confirmed = True  # Billing completion is not spoken delivery.
+    await audio(live)
+    await audio(live, bytes(24000))
+    await ack(live, *live.audio_marks)
+    await spoken(live, "Words ahead of their audio.")
+    await live._flush(final=True)
+    live._persist.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_duplex_idle_reply_acknowledged_after_next_activity_is_preserved():
+    live = session("gemini_live_duplex")
+    await audio(live)
+    await spoken(live, "Heard question.")
+    await live._provider_event({"type": "session.interaction.idle"})
+    await live._provider_event({"type": "session.interaction.active"})
+    await ack(live, *live.audio_marks)
+    await live._provider_event({"type": "session.input_transcript.delta", "delta": "Answer."})
+    await live._flush(final=True)
+    assert [(c.args[0], c.args[1]) for c in live._persist.await_args_list] == [
+        ("Heard question.", "bot"), ("Answer.", "user")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [RuntimeError, asyncio.CancelledError])
+@pytest.mark.parametrize("recovers", [False, True])
+async def test_final_usage_failure_still_drains_idle_and_literal_transcripts(failure, recovers):
+    live = session("gemini_live_duplex")
+    await audio(live)
+    await audio(live, bytes(24000))
+    await ack(live, *live.audio_marks)
+    await spoken(live, "Heard reply.")
+    live.client = SimpleNamespace(close=AsyncMock(), final_usage_confirmed=True,
+        drain_events=lambda: iter([
+            {"type": "session.usage.updated", "usage": {}},
+            {"type": "session.interaction.idle"},
+            {"type": "session.input_transcript.delta", "delta": "Final words."},
+            *([{"type": "session.usage.updated", "usage": {}}] if recovers else [])]))
+    live.meter = SimpleNamespace(observe=AsyncMock(side_effect=[failure("Ledger unavailable"), None]), close=AsyncMock())
+    if recovers:
+        await live._finalize()
+    else:
+        with pytest.raises(failure, match="Ledger unavailable"):
+            await live._finalize()
+    assert [(c.args[0], c.args[1]) for c in live._persist.await_args_list] == [
+        ("Heard reply.", "bot"), ("Final words.", "user")]
+    live.meter.close.assert_awaited_once_with(confirmed=recovers)
+
+
+@pytest.mark.asyncio
+async def test_resume_notice_checks_pause_again_after_checkpoint():
+    live = session("gemini_live_duplex")
+    live.client.media_paused = False
+
+    async def checkpoint(**_):
+        live.client.media_paused = True
+
+    live._flush = AsyncMock(side_effect=checkpoint)
+    await live._provider_event({"type": "session.connection.resumed"})
+    assert not any(e["event"] == "resumed" for e in live.websocket.sent)
+
+
+@pytest.mark.asyncio
+async def test_duplex_resume_drain_and_new_input_cannot_duplicate_or_reorder_audio():
+    live = session("gemini_live_duplex")
+    entered, release = asyncio.Event(), asyncio.Event()
+    delivered = []
+
+    async def send_audio(pcm):
+        if not delivered:
+            entered.set()
+            await release.wait()
+        delivered.append(pcm)
+        return True
+
+    live.client = SimpleNamespace(media_paused=True, send_audio=send_audio)
+    await live._submit_media("audio", b"\x01\x00" * 320)
+    live.client.media_paused = False
+    resumed = asyncio.create_task(live._provider_event({"type": "session.connection.resumed"}))
+    await entered.wait()
+    incoming = asyncio.create_task(live._submit_media("audio", b"\x02\x00" * 320))
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.gather(resumed, incoming)
+    live.websocket.control(event="stop")
+    await live._input()
+    assert delivered == [b"\x01\x00" * 320, b"\x02\x00" * 320]
+    assert not live._buffered_media
 
 
 @pytest.mark.asyncio
@@ -520,15 +684,16 @@ async def test_backend_status_brackets_real_delegation_and_completes_on_error(mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["gemini_live", "openai_live"])
+@pytest.mark.parametrize("kind", ["gemini_live", "openai_live", "gemini_live_duplex"])
 @pytest.mark.parametrize("exit_mode", ["stop", "disconnect", "cancel_during_close"])
 async def test_session_shutdown_drains_final_usage_and_preserves_only_played_text(monkeypatch, kind, exit_mode):
     import common
     from integrations.devices import service
-    from integrations.live import session as runtime, gemini
+    from integrations.live import session as runtime, gemini, gemini_duplex
     from integrations.telephony import openai_live
     live = session(kind)
     live._active = False
+    live._load_configuration = AsyncMock(return_value={"instructions": "Fixture", "input": []})
     events = asyncio.Queue()
     close_started, close_release = asyncio.Event(), asyncio.Event()
     order = []
@@ -537,6 +702,7 @@ async def test_session_shutdown_drains_final_usage_and_preserves_only_played_tex
         final_usage_confirmed = False
         usage_seconds = 0
         async def connect(self):
+            await self.loader()
             return self
         async def events(self):
             while True:
@@ -559,11 +725,22 @@ async def test_session_shutdown_drains_final_usage_and_preserves_only_played_tex
     meter = SimpleNamespace(cover=AsyncMock(), provider_started=AsyncMock(), observe=observe, close=AsyncMock(side_effect=settle))
     monkeypatch.setattr(service, "load_user_api_keys", AsyncMock(return_value={}))
     monkeypatch.setattr(common, "get_user_api_key_mode", AsyncMock(return_value="system_only"))
-    monkeypatch.setattr(common, "resolve_api_key_for_provider", lambda *args: ("synthetic-test-key", False))
+    monkeypatch.setattr(common, "resolve_api_key_for_provider", lambda *args: (None, True))
+    monkeypatch.setattr(common, "gemini_key", "synthetic-google-key")
+    monkeypatch.setattr(common, "openai_key", "synthetic-openai-key")
     monkeypatch.setattr(runtime, "capture_non_phone_channel_turn", AsyncMock(return_value=live.foreground))
     monkeypatch.setattr(runtime, "LiveUsageMeter", lambda **kwargs: meter)
-    monkeypatch.setattr(gemini, "GeminiLiveClient", lambda **kwargs: provider)
-    monkeypatch.setattr(openai_live, "OpenAILiveClient", lambda **kwargs: provider)
+    def provider_factory(**kwargs):
+        provider.loader = kwargs["session_loader"]
+        assert kwargs["api_key_provider"]() == (
+            "synthetic-openai-key" if kind == "openai_live" else "synthetic-google-key")
+        if kind != "openai_live":
+            assert kwargs["resume_validator"] == live._validate_resumption
+            assert kwargs["thinking_level"] == "default"
+        return provider
+    monkeypatch.setattr(gemini, "GeminiLiveClient", provider_factory)
+    monkeypatch.setattr(gemini_duplex, "GeminiLiveDuplexClient", provider_factory)
+    monkeypatch.setattr(openai_live, "OpenAILiveClient", provider_factory)
     runner = asyncio.create_task(live.run())
     await asyncio.wait_for(live.websocket.ready.wait(), 1)
     # One completed heard message plus an incomplete, unplayed farewell.
@@ -577,6 +754,9 @@ async def test_session_shutdown_drains_final_usage_and_preserves_only_played_tex
     if exit_mode == "cancel_during_close":
         runner.cancel()
         await asyncio.sleep(0)
+        runner.cancel()
+        await asyncio.sleep(0)
+        assert not runner.done()
         meter.close.assert_not_awaited()
     close_release.set()
     if exit_mode == "cancel_during_close":
@@ -586,7 +766,42 @@ async def test_session_shutdown_drains_final_usage_and_preserves_only_played_tex
         await asyncio.wait_for(runner, 1)
     live._persist.assert_awaited_once_with("Heard.", "bot", audio=b"heard")
     meter.close.assert_awaited_once_with(confirmed=True)
+    meter.provider_started.assert_awaited_once()
     assert order[-1] == "settled" and not live._active
+
+
+@pytest.mark.asyncio
+async def test_local_configuration_failure_refunds_before_any_provider_contact(billing_db, monkeypatch):
+    import common
+    from billing import usage_reservations as ledger
+    from integrations.devices import service
+    from integrations.live import session as runtime, gemini_duplex
+
+    live = session("gemini_live_duplex")
+    live.user.id = live._owner_user_id = 1
+    live.settings["conversation"]["prompt_id"] = None
+    live.settings["selection"].reasoning = {"mode": "medium"}
+    live._restore_captures = AsyncMock()
+    live._load_configuration = AsyncMock(side_effect=ValueError("Invalid local configuration"))
+    monkeypatch.setattr(service, "load_user_api_keys", AsyncMock(return_value={}))
+    monkeypatch.setattr(common, "get_user_api_key_mode", AsyncMock(return_value="system_only"))
+    monkeypatch.setattr(common, "resolve_api_key_for_provider", lambda *args: (None, True))
+    monkeypatch.setattr(common, "gemini_key", "synthetic-google-key")
+    monkeypatch.setattr(common, "get_db_connection", ledger.get_db_connection)
+    monkeypatch.setattr(common, "get_pricing_config", AsyncMock(return_value={
+        "margin_free": 0, "margin_paid": 0, "margin_personal": 0, "commission": 0, "min_payout": 50}))
+    monkeypatch.setattr(runtime, "capture_non_phone_channel_turn", AsyncMock(return_value=live.foreground))
+    http = Mock(side_effect=AssertionError("No provider contact expected"))
+    monkeypatch.setattr(gemini_duplex.aiohttp, "ClientSession", http)
+    with pytest.raises(ValueError, match="Invalid local configuration"):
+        await live.run()
+    assert live.meter.reservation is not None and not live.meter.started
+    http.assert_not_called()
+    with sqlite3.connect(billing_db) as db:
+        balance = db.execute("SELECT balance FROM USER_DETAILS WHERE user_id=1").fetchone()[0]
+        status = db.execute("SELECT status FROM BILLING_USAGE_RESERVATIONS WHERE id=?",
+                            (live.meter.reservation,)).fetchone()[0]
+    assert balance == 1 and status == "refunded"
 
 
 @pytest.mark.parametrize("embedded", [False, True])

@@ -262,7 +262,7 @@ MAX_PDFS_PER_MESSAGE = int(os.getenv('MAX_PDFS_PER_MESSAGE', 3))
 
 # Text file upload limits
 MAX_TEXT_FILE_SIZE_MB = int(os.getenv('MAX_TEXT_FILE_SIZE_MB', 2))
-MAX_TEXT_FILES_PER_MESSAGE = int(os.getenv('MAX_TEXT_FILES_PER_MESSAGE', 3))
+MAX_TEXT_FILES_PER_MESSAGE = int(os.getenv('MAX_TEXT_FILES_PER_MESSAGE', 10))
 
 # OpenRouter model ID mapping for GPT/xAI redirect (used when PDF files are present)
 OPENROUTER_MODEL_MAP = {

@@ -1,7 +1,5 @@
 # tools/__init__.py
 
-import os
-import importlib
 from typing import List, Dict, Any, Callable
 
 tools: List[Dict[str, Any]] = []
@@ -26,11 +24,16 @@ def register_dramatiq_task(name: str, task):
 def register_function_handler(function_name: str, handler: Callable):
     function_handlers[function_name] = handler
 
-# Automatically import all modules in the tools folder
-for filename in os.listdir(os.path.dirname(__file__)):
-    if filename.endswith('.py') and filename != '__init__.py':
-        module_name = filename[:-3]
-        module = importlib.import_module(f'tools.{module_name}')
+# Register the same product tools and actors in the app and worker. Maintenance
+# and diagnostic CLI modules must not execute merely because tools is imported.
+from tools import (  # noqa: E402,F401
+    generate_images,
+    generate_videos,
+    perplexity,
+    platform_help,
+    qr_code,
+    watchdog,
+)
 
 # Expose all Dramatiq tasks
 globals().update(dramatiq_tasks)

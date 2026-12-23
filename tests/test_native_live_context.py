@@ -32,6 +32,7 @@ async def context_db(tmp_path, monkeypatch):
             CREATE TABLE PROMPTS(id INTEGER PRIMARY KEY, name TEXT, prompt TEXT,
                 realtime_llm_id INTEGER, realtime_voice TEXT, realtime_backend_llm_id INTEGER,
                 realtime_reasoning_json TEXT, forced_llm_id INTEGER, forced_reasoning_json TEXT,
+                realtime_speech_eagerness TEXT,
                 extensions_enabled INTEGER, extensions_auto_advance INTEGER,
                 extensions_free_selection INTEGER DEFAULT 1, gransabio_config TEXT,
                 watchdog_config TEXT, disable_web_search INTEGER DEFAULT 1);

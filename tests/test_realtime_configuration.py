@@ -16,6 +16,145 @@ from tests.test_native_live_context import context_db
 
 
 @pytest.mark.asyncio
+async def test_duplex_uses_live_channels_gemini_voice_and_scoped_camera(context_db, monkeypatch):
+    from integrations.realtime.configuration import RealtimeConfigurationError, save_settings, validate_settings
+
+    await context_db.execute("UPDATE LLM SET model='gemini-live-duplex-1' WHERE id=2")
+    await save_settings(context_db, 10, llm_id=2, backend_llm_id=1,
+                        realtime_voice="Kore", reasoning_selection={"mode": "high"})
+    selections = [await resolve_selection(context_db, prompt_id=10, conversation_llm_id=1, channel=channel)
+                  for channel in ("live", "device")]
+    assert selections[0].matches(selections[1]) and selections[0].kind == "gemini_live_duplex"
+    assert selections[0].model["capabilities"]["reasoning"] == {
+        "behavior": "configurable", "modes": ["default", "low", "medium", "high"],
+        "default_mode": "medium", "source": "curated"}
+    assert selections[0].voice == "Kore" and selections[0].reasoning["mode"] == "high"
+    with pytest.raises(RealtimeConfigurationError, match="cannot run"):
+        await resolve_selection(context_db, prompt_id=10, conversation_llm_id=1, channel="phone")
+    with pytest.raises(ValueError):
+        await validate_settings(context_db, llm_id=2, reasoning_selection={"mode": "minimal"})
+    with pytest.raises(ValueError, match="Speech eagerness requires"):
+        await validate_settings(context_db, llm_id=2, realtime_speech_eagerness="low")
+    settings = await live.configuration(context_db, 1, 5)
+    assert settings["vision"]
+    configuration = await live.provider_configuration(context_db, settings, 1)
+    assert configuration["audio"]["output"]["voice"] == "Kore"
+    for camera in (False, True):
+        scope = SimpleNamespace(capabilities={"text": True, "voice": True, "stt": True,
+                                             "tts": True, "attachments": camera})
+        monkeypatch.setattr(live, "authorize_application_read", AsyncMock(return_value=scope))
+        assert (await live.configuration(context_db, 1, 5))["vision"] is camera
+    await context_db.execute("UPDATE PROMPTS SET realtime_backend_llm_id=NULL")
+    await context_db.execute("UPDATE CONVERSATIONS SET llm_id=2")
+    with pytest.raises(EmbedError, match="live_backend_unavailable"):
+        await live.configuration(context_db, 1, 5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model,allowed,rejected", [
+    ("gemini-3.8-live", "default", "minimal"),
+    ("gemini-4-live", "minimal", "medium"),
+    ("gemini-live-1", "medium", "xhigh"),
+])
+async def test_gemini_native_reasoning_selection_is_shared_and_validated(context_db, model, allowed, rejected):
+    from integrations.realtime.configuration import save_settings, validate_settings
+
+    await context_db.execute("UPDATE LLM SET model=? WHERE id=2", (model,))
+    await save_settings(context_db, 10, llm_id=2, backend_llm_id=1,
+                        realtime_voice="Kore", reasoning_selection={"mode": allowed})
+    choices = [await resolve_selection(context_db, prompt_id=10, conversation_llm_id=1, channel=channel)
+               for channel in ("phone", "live", "device")]
+    assert all(choice.matches(choices[0]) for choice in choices)
+    assert choices[0].reasoning["mode"] == allowed
+    with pytest.raises(ValueError):
+        await validate_settings(context_db, llm_id=2, reasoning_selection={"mode": rejected})
+
+
+@pytest.mark.parametrize("model", ["gpt-live-1", "gpt-live-1.1", "gpt-live-1.2", "gpt-live-1.2-2026-12-18"])
+def test_live_catalog_and_voices_are_distinct_from_realtime(model):
+    from llm_catalog import normalize_runtime_capability
+    from integrations.realtime.configuration import model_voice
+    from integrations.telephony.snapshot import PhoneSnapshotError, realtime_voice_from_snapshot
+
+    live_runtime = normalize_runtime_capability("openai", model)
+    assert live_runtime["kind"] == "openai_live"
+    assert live_runtime["channels"] == ["phone", "live", "device"]
+    realtime = normalize_runtime_capability("openai", "gpt-realtime-2.1")
+    assert realtime["channels"] == ["phone"] and len(realtime["voices"]) == 10
+    for voice in ("senda", "lino", "quartz", "vesper"):
+        assert voice in live_runtime["voices"] and voice not in realtime["voices"]
+        assert model_voice("openai_live", voice) == voice
+        assert realtime_voice_from_snapshot({"runtime_kind": "openai_live", "phone_realtime_voice": voice}) == voice
+        with pytest.raises(PhoneSnapshotError):
+            realtime_voice_from_snapshot({"runtime_kind": "openai_realtime", "phone_realtime_voice": voice})
+        with pytest.raises(ValueError):
+            model_voice("gemini_live", voice)
+
+
+@pytest.mark.asyncio
+async def test_speech_eagerness_persists_and_reaches_web_and_phone(context_db):
+    from integrations.realtime.configuration import save_settings, validate_settings
+    from integrations.telephony.live_session import NativeLivePhoneSession
+    from integrations.telephony.snapshot import _resolve_phone_model_selection
+
+    await context_db.execute("UPDATE LLM SET model='gpt-live-1.2' WHERE id=3")
+    saved = await save_settings(context_db, 10, llm_id=3, backend_llm_id=1,
+                                realtime_voice="senda", realtime_speech_eagerness="low")
+    assert saved["realtime_speech_eagerness"] == "low"
+    selections = [await resolve_selection(context_db, prompt_id=10, conversation_llm_id=1, channel=channel)
+                  for channel in ("phone", "live", "device")]
+    assert all(choice.matches(selections[0]) for choice in selections)
+    settings = await live.configuration(context_db, 1, 5)
+    configuration = await live.provider_configuration(context_db, settings, 1)
+    assert configuration["model"] == "gpt-live-1.2"
+    assert configuration["speech_eagerness"] == "low"
+    assert configuration["audio"]["output"]["voice"] == "senda"
+    assert configuration["delegation"] == {"type": "client"} and configuration["store"] is False
+    resolved = await _resolve_phone_model_selection(context_db, prompt_id=10, conversation_llm_id=1)
+    assert resolved[-1] == "low"
+
+    @asynccontextmanager
+    async def connection(**_kwargs):
+        yield context_db
+
+    phone = object.__new__(NativeLivePhoneSession)
+    phone.repository = SimpleNamespace(connection_factory=connection)
+    phone.context = SimpleNamespace(conversation_id=1, owner_user_id=5, call_snapshot={
+        "runtime_llm_id": 3, "runtime_model": "gpt-live-1.2", "runtime_kind": "openai_live",
+        "backend_llm_id": 1, "phone_realtime_voice": "senda", "realtime_speech_eagerness": "low",
+    })
+    phone.settings = SimpleNamespace(stt_locale=None)
+    phone._gemini = False
+    phone_config = await phone._configuration()
+    assert phone_config["model"] == "gpt-live-1.2" and phone_config["speech_eagerness"] == "low"
+
+    await save_settings(context_db, 10, llm_id=3, backend_llm_id=1,
+                        realtime_voice="senda", realtime_speech_eagerness="high")
+    changed = await resolve_selection(context_db, prompt_id=10, conversation_llm_id=1, channel="live")
+    assert not selections[0].matches(changed)
+    with pytest.raises(ValueError, match="Speech eagerness requires"):
+        await validate_settings(context_db, llm_id=2, realtime_speech_eagerness="low")
+    with pytest.raises(ValueError, match="must be"):
+        await validate_settings(context_db, llm_id=3, realtime_speech_eagerness="invalid")
+
+
+@pytest.mark.asyncio
+async def test_prompt_creation_captures_speech_eagerness(context_db, monkeypatch):
+    import prompts
+
+    @asynccontextmanager
+    async def connection(**_kwargs):
+        yield context_db
+
+    monkeypatch.setattr(prompts, "get_db_connection", connection)
+    values = await prompts._validate_realtime_ai_selection(realtime_llm_id=3,
+        realtime_reasoning_mode="inherit", realtime_reasoning_budget_tokens=None,
+        realtime_voice="lino", inherited_llm_id=None, realtime_backend_llm_id=1,
+        realtime_speech_eagerness="low")
+    assert values == (3, None, "lino", "low")
+
+
+@pytest.mark.asyncio
 async def test_phone_browser_and_device_share_selection_with_disabled_subscription_chat(context_db):
     await context_db.execute("INSERT INTO LLM VALUES(4,'GPTSub','gpt-5.6-luna',0,'{}')")
     await context_db.execute("UPDATE CONVERSATIONS SET llm_id=4")
@@ -61,7 +200,7 @@ async def test_prompt_creation_validates_inherited_standard_and_gemini_settings(
         realtime_reasoning_mode="inherit", realtime_reasoning_budget_tokens=None,
         realtime_voice="Puck" if model_id == 2 else None, inherited_llm_id=None,
         realtime_backend_llm_id=1 if model_id == 2 else None)
-    assert result == (model_id, None, "Puck" if model_id == 2 else None)
+    assert result == (model_id, None, "Puck" if model_id == 2 else None, None)
 
 
 @pytest.mark.asyncio

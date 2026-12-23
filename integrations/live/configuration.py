@@ -84,7 +84,8 @@ async def configuration(connection, conversation_id, user_id, model_id=None, *, 
     return {"scope": scope, "conversation": dict(row), "model": model,
             "backend": selection.backend, "selection": selection,
             "kind": selection.kind, "voice": selection.voice,
-            "vision": selection.kind == "gemini_live" and (scope is None or bool(scope.capabilities.get("attachments")))}
+            "vision": selection.kind in {"gemini_live", "gemini_live_duplex"}
+            and (scope is None or bool(scope.capabilities.get("attachments")))}
 
 
 async def application_history(connection, settings, conversation_id, *, previous=None):
@@ -277,6 +278,6 @@ async def provider_configuration(connection, settings, conversation_id, *, appli
     if scope is not None and settings["kind"] == "openai_live":
         validate_openai_startup_history(history)
     config = live_session_configuration(instructions=instructions, history=history,
-                                         voice=settings["voice"], pcm=True)
-    config["model"] = settings["model"]["model"]
+        voice=settings["voice"], pcm=True, model=settings["model"]["model"],
+        speech_eagerness=settings["selection"].speech_eagerness)
     return config

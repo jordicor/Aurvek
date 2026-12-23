@@ -192,12 +192,18 @@ class OpenAILiveClient:
         self._closed.set()
 
 
-def live_session_configuration(*, instructions: str, history: list, voice: str = "marin", pcm: bool = False) -> dict[str, Any]:
-    return {
-        "model": LIVE_MODEL,
+def live_session_configuration(*, instructions: str, history: list, voice: str = "marin",
+                               pcm: bool = False, model: str = LIVE_MODEL,
+                               speech_eagerness: str | None = None) -> dict[str, Any]:
+    configuration = {
+        "model": model,
         "instructions": instructions,
         "input": history,
         "audio": {"format": {"type": "audio/pcm", "rate": 24000} if pcm else {"type": "audio/pcmu", "rate": 8000}, "output": {"voice": voice}},
         "delegation": {"type": "client"},
         "store": False,
     }
+    if speech_eagerness is not None:
+        from integrations.realtime.configuration import validate_speech_eagerness
+        configuration["speech_eagerness"] = validate_speech_eagerness("openai_live", speech_eagerness)
+    return configuration

@@ -128,11 +128,12 @@ async def pack_purchase_success_page(
                 stripe.checkout.Session.retrieve,
                 session_id,
             )
+            session = session.to_dict()
             purchase_state = purchase_session_state(session, current_user.id, "pack")
             if purchase_state != "unverified":
                 if purchase_state == "paid":
-                    payment_amount = float(session.metadata.get('final_amount', 0))
-                pid = session.metadata.get('pack_id')
+                    payment_amount = float(session['metadata'].get('final_amount', 0))
+                pid = session['metadata'].get('pack_id')
                 if pid:
                     pack_id = int(pid)
                     async with get_db_connection(readonly=True) as conn:
@@ -460,11 +461,12 @@ async def prompt_purchase_success_page(
                 stripe.checkout.Session.retrieve,
                 session_id,
             )
+            session = session.to_dict()
             purchase_state = purchase_session_state(session, current_user.id, "prompt")
             if purchase_state != "unverified":
                 if purchase_state == "paid":
-                    payment_amount = float(session.metadata.get('final_amount', 0))
-                pid = session.metadata.get('prompt_id')
+                    payment_amount = float(session['metadata'].get('final_amount', 0))
+                pid = session['metadata'].get('prompt_id')
                 if pid:
                     prompt_id = int(pid)
                     async with get_db_connection(readonly=True) as conn:

@@ -37,11 +37,11 @@ def ensure_security_wal_mode():
 async def get_security_db():
     """Async context manager for security.db connections."""
     conn = await aiosqlite.connect(SECURITY_DB_PATH, timeout=5.0)
-    conn.row_factory = aiosqlite.Row
-    await conn.execute("PRAGMA busy_timeout=5000")
-    await conn.execute("PRAGMA synchronous=NORMAL")
-    await conn.execute("PRAGMA temp_store=MEMORY")
     try:
+        conn.row_factory = aiosqlite.Row
+        await conn.execute("PRAGMA busy_timeout=5000")
+        await conn.execute("PRAGMA synchronous=NORMAL")
+        await conn.execute("PRAGMA temp_store=MEMORY")
         yield conn
     finally:
         await conn.close()

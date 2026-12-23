@@ -30,6 +30,7 @@ from integrations.telephony.config import TelephonyConfig, load_telephony_config
 from integrations.telephony.ffmpeg import is_ffmpeg_available
 from integrations.telephony.memory_outbox import PhoneMemoryOutboxWorker
 from integrations.telephony.purge import (
+    PhoneDataPurgeRuntimeLeaseHeld,
     PhoneDataPurgeWorker,
     create_phone_data_purge_worker,
 )
@@ -65,6 +66,9 @@ PurgeWorkerFactory = Callable[[], PhoneDataPurgeWorker]
 _RUNTIME_SHUTDOWN_GRACE_SECONDS = 5.0
 _VOICE_CLIENT_CLOSE_GRACE_SECONDS = 2.0
 _PURGE_STARTUP_GRACE_SECONDS = 5.0
+_PURGE_LEASE_POLL_SECONDS = 0.01
+# Retry slightly after a held purge lease expires so the expiry check passes.
+_PURGE_LEASE_RETRY_MARGIN_SECONDS = 1.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,6 +144,7 @@ class TelephonyRuntime:
         self._purge_worker: PhoneDataPurgeWorker | None = None
         self._purge_worker_task: asyncio.Task[None] | None = None
         self._purge_stop_event: asyncio.Event | None = None
+        self._purge_lease_retry_task: asyncio.Task[None] | None = None
         self._active_config: TelephonyConfig | None = None
         self._voice_client_closed = False
         self._stopping = False
@@ -508,13 +513,68 @@ class TelephonyRuntime:
         except asyncio.CancelledError:
             await asyncio.shield(self._stop_purge_locked())
             raise
+        except PhoneDataPurgeRuntimeLeaseHeld as exc:
+            await self._stop_purge_locked()
+            delay = await self._schedule_purge_lease_retry_locked(exc.lease_until)
+            logger.warning(
+                "Telephone data purge runtime lease is held until %s by another "
+                "owner (a hard-killed process or a concurrent one); retrying in "
+                "%.1f s",
+                exc.lease_until.isoformat(),
+                delay,
+            )
+            return "purge_worker_lease_held"
         except Exception as exc:
             logger.exception("Telephone data purge worker failed to start")
             await self._stop_purge_locked()
             return f"purge_worker_startup_failed:{type(exc).__name__}"
 
+        await self._cancel_purge_lease_retry_locked()
         self._status = replace(self._status, purge_worker_running=True)
         return None
+
+    async def _schedule_purge_lease_retry_locked(self, lease_until: datetime) -> float:
+        """Own one deferred start that runs once the held lease expires.
+
+        The previous owner's lease outlives a hard kill by up to its TTL, so a
+        quick restart resumes the interrupted startup then (including the
+        memoized stale recovery) instead of staying fail-closed until an admin
+        reconcile. Shutdown cancels the pending retry.
+        """
+
+        await self._cancel_purge_lease_retry_locked()
+        delay = (
+            max(0.0, (lease_until - datetime.now(UTC)).total_seconds())
+            + _PURGE_LEASE_RETRY_MARGIN_SECONDS
+        )
+        self._purge_lease_retry_task = asyncio.create_task(
+            self._start_after_purge_lease_expiry(delay),
+            name="aurvek-phone-data-purge-lease-retry",
+        )
+        return delay
+
+    async def _cancel_purge_lease_retry_locked(self) -> None:
+        task = self._purge_lease_retry_task
+        self._purge_lease_retry_task = None
+        if task is not None:
+            # A retry that is itself starting is the current task and is
+            # skipped; any other pending retry is sleeping or waiting for the
+            # lifecycle lock, so it cancels at once.
+            await cancel_and_join_tasks(
+                (task,),
+                deadline=(
+                    asyncio.get_running_loop().time()
+                    + _RUNTIME_SHUTDOWN_GRACE_SECONDS
+                ),
+            )
+
+    async def _start_after_purge_lease_expiry(self, delay: float) -> None:
+        await asyncio.sleep(delay)
+        try:
+            await self.start()
+        except Exception:
+            # Detached task: report here; the runtime status stays fail-closed.
+            logger.exception("Telephone data purge lease retry failed")
 
     def _purge_worker_operational(self) -> bool:
         task = self._purge_worker_task
@@ -531,13 +591,19 @@ class TelephonyRuntime:
         worker: PhoneDataPurgeWorker,
         task: asyncio.Task[None],
     ) -> None:
-        """Wait boundedly until the worker exposes its acquired runtime lease."""
+        """Wait boundedly until the worker exposes its acquired runtime lease.
+
+        ``_runtime_token`` stays the single source of truth for the lease (the
+        heartbeat clears it asynchronously), so poll it at a short interval
+        instead of spinning the event loop; a worker that exits during startup
+        wakes the wait at once. ``asyncio.wait`` never cancels the worker task.
+        """
 
         while getattr(worker, "_runtime_token", None) is None:
             if task.done():
                 task.result()
                 raise RuntimeError("phone data purge worker stopped during startup")
-            await asyncio.sleep(0)
+            await asyncio.wait((task,), timeout=_PURGE_LEASE_POLL_SECONDS)
         if task.done():
             task.result()
 
@@ -555,6 +621,7 @@ class TelephonyRuntime:
         """Quiesce workers and close the shared provider client for final shutdown."""
 
         async with self._lifecycle_lock:
+            await self._cancel_purge_lease_retry_locked()
             conversational_stopped = await self._stop_locked()
             await self._stop_purge_locked()
             if not conversational_stopped:

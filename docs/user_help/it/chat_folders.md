@@ -10,9 +10,9 @@ keywords:
 required_role: public
 tool_visible: true
 approval_status: approved
-last_reviewed: 2026-03-22
+last_reviewed: 2026-12-22
 locale: it
-base_source_hash: 02f4c60deed951a190ce950ee0c89a2b4c401101b784da8ff25ad8dc609799f4
+base_source_hash: 0ba80fac3599ffb0c975d9a68609058bc790ee0f86888d13615b9d0663389dce
 ---
 
 ## Risposta breve
@@ -25,6 +25,9 @@ Crea cartelle con nome e colore nella barra laterale, poi spostaci le conversazi
 2. Trascina una conversazione sulla cartella o scegli **Sposta nella cartella** dal menu a tre punti.
 3. Premi la cartella per espanderla o comprimerla. Dal menu puoi **Modificare** nome/colore o **Eliminare** la cartella.
 4. Per estrarre una chat scegli **Rimuovi dalla cartella** o trascinala fuori. Eliminare la cartella riporta tutte le chat nell’elenco principale.
+5. Trascina una cartella dal nome e rilasciala sulla linea. Anche da mobile puoi scegliere **Sposta su** o **Sposta giù** nel menu a tre punti. Il tuo account conserva lo stesso ordine su tutti i dispositivi.
+6. Premi l’icona con i quattro angoli accanto a **+** per dedicare tutto lo spazio dell’elenco alle cartelle e alle chat. Premila di nuovo per ripristinare le altre sezioni.
+7. Sul computer trascina il bordo destro della barra laterale oppure selezionalo con Tab e usa le frecce sinistra e destra. La larghezza viene salvata nel browser e si adatta allo spazio disponibile.
 
 ## Note
 

@@ -7,11 +7,12 @@ from ai_runtime.reasoning import parse_reasoning_selection, resolve_and_validate
 from llm_catalog import row_to_dict
 
 
-NATIVE_KINDS = frozenset({"gemini_live", "openai_live"})
+NATIVE_KINDS = frozenset({"gemini_live", "gemini_live_duplex", "openai_live"})
 BLOCKED_MACHINES = frozenset({"GPTSub", "GranSabio", "O1"})
 CONFIG_COLUMNS = (
     "realtime_llm_id", "realtime_reasoning_json", "realtime_voice",
     "realtime_backend_llm_id", "forced_llm_id", "forced_reasoning_json",
+    "realtime_speech_eagerness",
 )
 
 
@@ -46,16 +47,26 @@ async def load_model(connection, model_id, *, backend=False):
 
 
 def model_voice(kind, value):
-    if kind == "gemini_live":
+    if kind in {"gemini_live", "gemini_live_duplex"}:
         from integrations.telephony.native_voices import normalize_gemini_voice
         return normalize_gemini_voice(value)
     if kind in {"openai_realtime", "openai_live"}:
-        from integrations.telephony.openai_realtime import OPENAI_REALTIME_VOICES
+        from integrations.telephony.native_voices import OPENAI_LIVE_VOICES, OPENAI_REALTIME_VOICES
         voice = str(value or "marin").strip().lower()
-        if voice not in OPENAI_REALTIME_VOICES:
+        voices = OPENAI_LIVE_VOICES if kind == "openai_live" else OPENAI_REALTIME_VOICES
+        if voice not in voices:
             raise ValueError("Select a supported OpenAI voice in Real-time settings.")
         return voice
     return None
+
+
+def validate_speech_eagerness(kind, value):
+    if value is not None:
+        if kind != "openai_live":
+            raise ValueError("Speech eagerness requires an OpenAI Live model.")
+        if not isinstance(value, str) or value not in {"low", "medium", "high"}:
+            raise ValueError("Speech eagerness must be low, medium, high, or null.")
+    return value
 
 
 @dataclass(frozen=True)
@@ -65,6 +76,7 @@ class RealtimeSelection:
     reasoning: dict
     voice: str | None
     configuration: dict
+    speech_eagerness: str | None = None
 
     @property
     def kind(self):
@@ -83,6 +95,7 @@ class RealtimeSelection:
             )), capabilities.get("runtime"), reasoning, capabilities.get("vision"))
 
         return (self.configuration == other.configuration and self.voice == other.voice
+                and self.speech_eagerness == other.speech_eagerness
                 and self.reasoning == other.reasoning and identity(self.model) == identity(other.model)
                 and identity(self.backend) == identity(other.backend))
 
@@ -109,14 +122,19 @@ async def resolve_selection(connection, *, prompt_id, conversation_llm_id, chann
     except (ValueError, TypeError) as exc:
         raise RealtimeConfigurationError("live_voice_unavailable", str(exc)) from exc
     backend = None
+    try:
+        speech_eagerness = validate_speech_eagerness(runtime["kind"], config["realtime_speech_eagerness"])
+    except ValueError as exc:
+        raise RealtimeConfigurationError("live_speech_eagerness_unavailable", str(exc)) from exc
     if runtime["kind"] in NATIVE_KINDS:
         backend = await load_model(connection, config["realtime_backend_llm_id"]
                                    or config["forced_llm_id"] or conversation_llm_id, backend=True)
-    return RealtimeSelection(model, backend, reasoning, voice, config)
+    return RealtimeSelection(model, backend, reasoning, voice, config, speech_eagerness)
 
 
 async def validate_settings(connection, *, llm_id=None, backend_llm_id=None,
-                            reasoning_selection=None, realtime_voice=None, inherited_llm_id=None):
+                            reasoning_selection=None, realtime_voice=None, inherited_llm_id=None,
+                            realtime_speech_eagerness=None):
     model = await load_model(connection, llm_id) if llm_id is not None else None
     if model is not None and not {"phone", "live", "device"}.intersection(model["capabilities"]["runtime"]["channels"]):
         raise RealtimeConfigurationError("live_model_incompatible", "This model has no supported real-time transport.")
@@ -136,6 +154,7 @@ async def validate_settings(connection, *, llm_id=None, backend_llm_id=None,
     return {
         "realtime_llm_id": llm_id, "realtime_backend_llm_id": backend_llm_id,
         "realtime_reasoning_selection": reasoning, "realtime_voice": model_voice(kind, realtime_voice),
+        "realtime_speech_eagerness": validate_speech_eagerness(kind, realtime_speech_eagerness),
     }
 
 
@@ -145,6 +164,7 @@ async def settings_response(connection, prompt_id):
         "realtime_llm_id": config["realtime_llm_id"],
         "realtime_backend_llm_id": config["realtime_backend_llm_id"],
         "realtime_voice": config["realtime_voice"],
+        "realtime_speech_eagerness": config["realtime_speech_eagerness"],
         "realtime_reasoning_selection": json.loads(config["realtime_reasoning_json"]) if config["realtime_reasoning_json"] else None,
         "inherited_llm_id": config["forced_llm_id"],
     }
@@ -156,9 +176,10 @@ async def save_settings(connection, prompt_id, **values):
     reasoning = normalized["realtime_reasoning_selection"]
     await connection.execute(
         "UPDATE PROMPTS SET realtime_llm_id=?,realtime_backend_llm_id=?,"
-        "realtime_reasoning_json=?,realtime_voice=? WHERE id=?",
+        "realtime_reasoning_json=?,realtime_voice=?,realtime_speech_eagerness=? WHERE id=?",
         (normalized["realtime_llm_id"], normalized["realtime_backend_llm_id"],
-         json.dumps(reasoning) if reasoning is not None else None, normalized["realtime_voice"], prompt_id),
+         json.dumps(reasoning) if reasoning is not None else None, normalized["realtime_voice"],
+         normalized["realtime_speech_eagerness"], prompt_id),
     )
     await connection.commit()
     return await settings_response(connection, prompt_id)

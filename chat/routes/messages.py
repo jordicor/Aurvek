@@ -329,6 +329,7 @@ async def get_messages(
             SELECT c.id, c.role_id, c.active_extension_id,
                    p.name AS prompt_name, p.image AS bot_picture, p.description AS prompt_description,
                    p.extensions_enabled, p.extensions_free_selection,
+                   COALESCE(p.gransabio_enabled, 0) AS gransabio_enabled,
                    l.machine, l.model, c.llm_id,
                    CASE WHEN l.id IS NULL THEN 0 ELSE COALESCE(l.enabled, 1) END AS llm_enabled,
                    COALESCE(p.is_paid, 0) AS is_paid,
@@ -337,7 +338,9 @@ async def get_messages(
                    COALESCE(c.purge_on_close, 0) AS purge_on_close,
                    COALESCE(c.is_scratchpad, 0) AS is_scratchpad
             FROM CONVERSATIONS c
-            LEFT JOIN PROMPTS p ON c.role_id = p.id
+            LEFT JOIN USER_DETAILS ud ON ud.user_id = c.user_id AND c.role_id IS NULL
+                AND COALESCE(c.is_scratchpad, 0) = 0
+            LEFT JOIN PROMPTS p ON p.id = COALESCE(c.role_id, ud.current_prompt_id)
             LEFT JOIN LLM l ON c.llm_id = l.id
             WHERE c.id = ?
             """,
@@ -480,6 +483,7 @@ async def get_messages(
         "model": conv_row["model"],
         "llm_id": conv_row["llm_id"],
         "llm_enabled": bool(conv_row["llm_enabled"]),
+        "gransabio_enabled": bool(conv_row["gransabio_enabled"]),
         "provider_health": touch_provider_activity(provider_from_machine(conv_row["machine"], conv_row["model"])),
         **bot_avatar_urls,
         "prompt_description": conv_row["prompt_description"],

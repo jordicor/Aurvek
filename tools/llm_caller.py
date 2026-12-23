@@ -221,11 +221,8 @@ async def _call_gemini(
     if not api_key:
         raise ValueError("Gemini API key not configured")
 
-    url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/{model}"
-        f":generateContent?key={api_key}"
-    )
-    headers = {"Content-Type": "application/json"}
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
     combined_prompt = f"{system_prompt}\n\n{user_message}"
     data = {
         "contents": [{"parts": [{"text": combined_prompt}]}],

@@ -16,11 +16,8 @@ import aiosqlite
 import pytest
 import pytest_asyncio
 
-# Tests must not inherit production cookie policy or attempt a real Redis
-# backend merely because the developer's .env points at production-like hosts.
-os.environ.setdefault("ENVIRONMENT", "test")
-os.environ.setdefault("SECURITY_REDIS_MODE", "off")
-os.environ.setdefault("USE_EMAIL_SERVICE", "false")
+# The repository-root conftest protects both tests/ and application_saas/tests
+# before application modules are imported. Individual fixtures set their own data.
 
 # ---------------------------------------------------------------------------
 # Event loop
@@ -50,7 +47,7 @@ CREATE TABLE IF NOT EXISTS PROMPTS (
     created_by_user_id INTEGER,
     forced_llm_id INTEGER, forced_reasoning_json TEXT,
     realtime_llm_id INTEGER, realtime_backend_llm_id INTEGER,
-    realtime_reasoning_json TEXT, realtime_voice TEXT
+    realtime_reasoning_json TEXT, realtime_voice TEXT, realtime_speech_eagerness TEXT
 );
 
 CREATE TABLE IF NOT EXISTS LLM (

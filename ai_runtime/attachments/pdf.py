@@ -91,6 +91,7 @@ def _extract_pdf_metadata_from_saved_message(user_message) -> dict | None:
     if not isinstance(parsed, list):
         return None
     pdf_blocks = []
+    seen_hashes = set()
     has_other_attachments = False
     for block in parsed:
         if not isinstance(block, dict):
@@ -101,12 +102,18 @@ def _extract_pdf_metadata_from_saved_message(user_message) -> dict | None:
                 has_other_attachments = True
             continue
         info = block.get("document_url") or {}
+        # Saved messages retain every upload. The request sends identical PDFs once.
+        file_hash = info.get("file_hash")
+        if isinstance(file_hash, str) and file_hash:
+            if file_hash in seen_hashes:
+                continue
+            seen_hashes.add(file_hash)
         retry_source_hash = info.get("retry_source_hash")
         retry_source_pages = info.get("retry_source_pages")
         pdf_blocks.append({
             "filename": info.get("filename") or "document.pdf",
             "pages": info.get("pages") or 0,
-            "file_hash": info.get("file_hash") or _extract_pdf_file_hash_from_url(info.get("url")),
+            "file_hash": file_hash or _extract_pdf_file_hash_from_url(info.get("url")),
             "retry_source_hash": retry_source_hash,
             "retry_source_pages": retry_source_pages,
         })

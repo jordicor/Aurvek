@@ -32,6 +32,7 @@ from ai_runtime.attachments.pdf import (
     _extract_pdf_metadata_from_context_messages,
     _extract_pdf_metadata_from_saved_message,
     _merge_pdf_error_metadata,
+    _messages_have_saved_pdfs,
     _pdf_upload_too_large_payload,
     _ranged_pdf_warning_text,
     _validate_pdf_retry_upload,
@@ -68,13 +69,12 @@ from ai_runtime.context.assembly import (
     run_input_moderation,
     update_chat_name_if_empty,
 )
-from ai_runtime.context.formatting import (
-    _format_messages_for_provider,
-    filter_invalid_context_messages,
-    flatten_multi_ai_context,
-    parse_stored_message,
+from ai_runtime.context.formatting import _format_messages_for_provider
+from ai_runtime.context.history import (
+    apply_no_memory_context_budget, deduplicate_history_attachments, expand_history_text_files,
+    local_history_limits, mark_repeated_attachment, read_chat_history,
 )
-from ai_runtime.context.history import apply_no_memory_context_budget
+from ai_runtime.context.history_time import history_zone, time_guidance
 from ai_runtime.context.message_provenance import (
     merge_internal_turn_context,
     prepare_trusted_input_context,
@@ -109,11 +109,9 @@ from chat.services.annotations import (
     AnnotationValidationError,
     build_annotations_system_instruction,
     context_messages_have_annotations,
-    deserialize_annotations,
     extract_annotation_preview_text,
     format_message_with_annotations,
     has_annotations_column,
-    inject_annotations_into_context_message,
     parse_and_validate_annotations,
     serialize_annotations,
 )
@@ -135,14 +133,22 @@ from ai_runtime.providers.xai import call_xai_responses_api
 from ai_runtime.streaming import _stream_with_sse_keepalives
 from ai_runtime.tooling.catalog import tools_in_app
 from ai_runtime.tooling.execution import (
+    APPLICATION_HTTP_TIMEOUT_SECONDS,
+    MAX_HELP_LOOKUP_CALLS,
     MAX_NATIVE_SEARCH_ROUNDS,
+    MAX_PARALLEL_TOOL_CALLS,
     MAX_SCRATCHPAD_SEARCH_ROUNDS,
+    PARALLEL_SAFE_TOOLS,
     REPEATED_TOOL_CALL_RESULT,
     TOOL_CALL_SERIALIZATION_BYTES_PER_OUTPUT_TOKEN,
     TOOL_RESULT_MAX_BYTES,
     ToolLoop,
+    _build_tool_batch_response_messages,
     _build_tool_response_messages,
     _resolve_tool_call_billing_usage,
+    attach_tool_budget_notice,
+    build_tool_call_budget_guidance,
+    extract_tool_batch_from_event,
     finish_pending_realtime_tool_output,
     handle_function_call,
     truncate_tool_result_for_ai,
@@ -449,11 +455,6 @@ async def process_save_message(
         if guard_response is not None:
             return guard_response
 
-    context_months = 2
-    start_date = (
-        datetime.now(timezone.utc) - timedelta(days=context_months * 30)
-    ).strftime("%Y-%m-%d %H:%M:%S.%f")
-
     global stop_signals, MAX_TOKENS
     # NOTE: stop_signals reset is deferred until AFTER the DB query resolves
     # gransabio_enabled_early. GranSabio resets inside generate_via_gransabio()
@@ -568,8 +569,11 @@ async def process_save_message(
                    COALESCE(ep.is_paid, 0) AS is_paid,
                    COALESCE(ep.gransabio_enabled, 0) AS gransabio_enabled,
                    COALESCE(c.is_incognito, 0) AS is_incognito,
-                   COALESCE(L.enabled, 1) AS llm_enabled
+                   COALESCE(L.enabled, 1) AS llm_enabled,
+                   u.chat_time_context_enabled, u.timezone_name,
+                   L.max_input_tokens, L.context_window_tokens
             FROM conversations c
+            LEFT JOIN USERS u ON u.id = c.user_id
             JOIN LLM L ON c.llm_id = L.id
             LEFT JOIN USER_DETAILS ud ON ud.user_id = c.user_id
             LEFT JOIN PROMPTS ep ON ep.id = COALESCE(c.role_id, ud.current_prompt_id)
@@ -598,7 +602,12 @@ async def process_save_message(
                 gransabio_enabled_col,
                 conversation_incognito,
                 llm_enabled,
+                time_enabled,
+                timezone_name,
+                max_input_tokens,
+                context_window_tokens,
             ) = conversation_row
+            model_info = {"max_input_tokens": max_input_tokens, "context_window_tokens": context_window_tokens}
             conversation_model_fence_id = int(conversation_llm_id)
             perf_trace.mark(
                 "conversation_loaded",
@@ -886,6 +895,7 @@ async def process_save_message(
                 )
             # From this point onward the existing provider, token budgeting,
             # billing and persistence path must use the authorized runtime model.
+            model_info = runtime_model
             conversation_llm_id = int(runtime_model["id"])
             machine = runtime_model["machine"]
             model = runtime_model["model"]
@@ -1057,8 +1067,24 @@ async def process_save_message(
                 return await _attachment_error_response('PDF range retry expired. Please resend the original PDF and wait for the range prompt again.')
 
         if files:
+            priced_uploads = set()
+            distinct_text_files = 0
             for f in files:
+                if len(files) > 1 and not f["content_type"].startswith("image/"):
+                    # A direct upload has no blob ID yet. Compare the actual bytes.
+                    key = (f["content_type"] == "application/pdf", f["data"])
+                    if key in priced_uploads:
+                        continue
+                    priced_uploads.add(key)
                 if is_text_file(f['content_type'], f['filename']):
+                    distinct_text_files += 1
+                    if distinct_text_files > MAX_TEXT_FILES_PER_MESSAGE:
+                        return await _attachment_json_error_response({
+                            "success": False,
+                            "error_code": "text_file_limit",
+                            "limit": MAX_TEXT_FILES_PER_MESSAGE,
+                            "message": ui_translator.t("chat_errors.text_file_limit", count=MAX_TEXT_FILES_PER_MESSAGE),
+                        }, status_code=400)
                     input_tokens += int(len(f['data']) / 4 * 1.1 + 0.5)
                 elif f['content_type'] == 'application/pdf':
                     if len(f['data']) > MAX_PDF_SIZE_MB * 1024 * 1024:
@@ -1129,74 +1155,78 @@ async def process_save_message(
                 and pdf_retry_payload.get("allow_skip_context_pdfs")
             )
 
-        if not skip_context_pdfs_for_retry and (not conversation_scratchpad or thread_id is not None):
-            if conversation_scratchpad:
-                pdf_preflight_sql = '''
-                SELECT message
-                FROM messages
-                WHERE conversation_id = ?
-                AND thread_id = ?
-                AND message LIKE '%"document_url"%'
-                ORDER BY id ASC, date ASC
-                '''
-                pdf_preflight_params = (conversation_id, int(thread_id))
+        annotations_col_exists = await has_annotations_column(conn_ro)
+        if parsed_annotations and not annotations_col_exists:
+            return await _attachment_json_error_response(
+                {"success": False, "error_code": "persistence_error",
+                 "message": "Annotations storage is not initialized yet."},
+                status_code=503,
+            )
+
+        history_limit = None
+        time_zone = None
+        warmup_hit = False
+        if conversation_scratchpad:
+            context_messages_dicts = [] if thread_id is None else await read_chat_history(
+                conn_ro, conversation_id, max_tokens=None, thread_id=int(thread_id),
+                annotations_available=annotations_col_exists,
+            )
+        elif channel_context.ingest_only:
+            context_messages_dicts = []
+        else:
+            limits = await local_history_limits(
+                current_user.id, effective_prompt_id, [conversation_llm_id],
+                specialized=bool(gransabio_enabled_col and not channel_context.bypass_gransabio)
+                or channel_context.application is not None,
+            )
+            if limits is not None:
+                history_limit = limits[conversation_llm_id]
+                if time_enabled:
+                    time_zone = history_zone(timezone_name)
+            warmup_key = _build_warmup_cache_key_from_state(
+                {"llm_id": conversation_llm_id, "effective_prompt_id": effective_prompt_id,
+                 "active_extension_id": active_extension_id, "last_message_id": last_message_id,
+                 "is_incognito": conversation_incognito},
+                current_user.id, conversation_id,
+            )
+            context_messages_dicts = _copy_warmup_context_messages(
+                get_warmup_snapshot(warmup_key), history_limit,
+            )
+            if context_messages_dicts is None:
+                context_messages_dicts = await read_chat_history(
+                    conn_ro, conversation_id, max_tokens=history_limit,
+                    annotations_available=annotations_col_exists,
+                )
             else:
-                pdf_preflight_sql = '''
-                SELECT message
-                FROM messages
-                WHERE conversation_id = ?
-                AND date >= ?
-                AND message LIKE '%"document_url"%'
-                ORDER BY id ASC, date ASC
-                '''
-                pdf_preflight_params = (conversation_id, start_date)
+                warmup_hit = True
+                mark_warmup_consumed()
 
-            async with conn_ro.execute(
-                pdf_preflight_sql,
-                pdf_preflight_params,
-            ) as cursor:
-                context_pdf_rows = await cursor.fetchall()
+        if skip_context_pdfs_for_retry:
+            context_messages_dicts = _drop_pdf_blocks_from_context(context_messages_dicts)
+        history_blobs = await deduplicate_history_attachments(
+            conn_ro, context_messages_dicts, current_user.id, conversation_id, uploads=files,
+            preflight_pdfs=history_limit is None and pdf_file_count > 0 and not pdf_range_requested_preflight,
+        )
+        perf_trace.mark("history_loaded", warmup_hit=warmup_hit, context_messages=len(context_messages_dicts))
 
-            context_pdf_pages = 0
-            context_pdf_count = 0
-            for row in context_pdf_rows:
-                try:
-                    stored_message = parse_stored_message(custom_unescape(row[0]))
-                except Exception as exc:
-                    logger.warning(
-                        "[process_save_message] Could not estimate stored PDF tokens for conversation_id=%s: %s",
-                        conversation_id,
-                        exc,
-                    )
-                    continue
-                if not isinstance(stored_message, list):
-                    continue
-                for block in stored_message:
-                    if not isinstance(block, dict) or block.get("type") != "document_url":
-                        continue
-                    pdf_info = block.get("document_url") or {}
-                    try:
-                        page_count_for_cost = int(pdf_info.get("pages") or 0)
-                    except (TypeError, ValueError):
-                        page_count_for_cost = 0
-                    context_pdf_count += 1
-                    context_pdf_pages += page_count_for_cost
-                    if context_pdf_pages + pdf_pages_in_request > MAX_PDF_PAGES:
-                        return await _attachment_json_error_response(
-                            _pdf_upload_too_large_payload(
-                                f'PDF page total exceeds {MAX_PDF_PAGES} page limit ({context_pdf_pages + pdf_pages_in_request} pages including conversation context)',
-                                pdf_file_count,
-                                pdf_pages_in_request,
-                                context_pdf_count=context_pdf_count,
-                                context_pages=context_pdf_pages,
-                                filename=pdf_filename_for_retry if pdf_file_count == 1 else None,
-                                current_user=current_user,
-                                conversation_id=conversation_id,
-                                retry_file_hash=pdf_file_hash_for_retry,
-                            ),
-                            status_code=400
-                        )
-                    input_tokens += _estimate_pdf_input_tokens_for_preflight(page_count_for_cost, machine)
+        # Local history still has to fit the final prompt and tools. Only validate
+        # its PDFs after that selection, before hydration and provider dispatch.
+        stored_pdfs = _extract_pdf_metadata_from_context_messages(context_messages_dicts)
+        if history_limit is None and stored_pdfs:
+            pages = stored_pdfs["pages"]
+            if pages + pdf_pages_in_request > MAX_PDF_PAGES:
+                return await _attachment_json_error_response(
+                    _pdf_upload_too_large_payload(
+                        f'PDF page total exceeds {MAX_PDF_PAGES} page limit ({pages + pdf_pages_in_request} pages including conversation context)',
+                        pdf_file_count, pdf_pages_in_request,
+                        context_pdf_count=stored_pdfs["pdf_count"], context_pages=pages,
+                        filename=pdf_filename_for_retry if pdf_file_count == 1 else None,
+                        current_user=current_user, conversation_id=conversation_id,
+                        retry_file_hash=pdf_file_hash_for_retry,
+                    ),
+                    status_code=400,
+                )
+            input_tokens += _estimate_pdf_input_tokens_for_preflight(pages, machine)
 
         from integrations.applications.external_execution import (
             current as external_execution,
@@ -1257,32 +1287,21 @@ async def process_save_message(
                 current_balance=current_balance,
             )
         else:
-            # Detect if PDF redirect will happen (GPT/xAI + PDFs present)
-            pdf_redirect_will_happen = False
-            if machine in ("GPT", "xAI"):
-                # Check new files for PDFs
-                if files:
-                    pdf_redirect_will_happen = any(f['content_type'] == 'application/pdf' for f in files)
-                # Check conversation history for existing PDFs
-                if not pdf_redirect_will_happen and (not conversation_scratchpad or thread_id is not None):
-                    async with get_db_connection(readonly=True) as conn_pdf:
-                        if conversation_scratchpad:
-                            cursor_pdf = await conn_pdf.execute(
-                                "SELECT 1 FROM messages WHERE conversation_id = ? AND thread_id = ? AND message LIKE '%\"document_url\"%' LIMIT 1",
-                                (conversation_id, int(thread_id)),
-                            )
-                        else:
-                            cursor_pdf = await conn_pdf.execute(
-                                "SELECT 1 FROM messages WHERE conversation_id = ? AND date >= ? AND message LIKE '%\"document_url\"%' LIMIT 1",
-                                (conversation_id, start_date),
-                            )
-                        pdf_redirect_will_happen = (await cursor_pdf.fetchone()) is not None
+            pdf_redirect_will_happen = machine in ("GPT", "xAI") and (
+                pdf_file_count > 0 or (history_limit is None and bool(stored_pdfs))
+            )
+            defer_pdf_routing = (
+                machine in ("GPT", "xAI") and history_limit is not None
+                and not pdf_file_count and bool(stored_pdfs)
+            )
 
             # Determine if this call will use BYOK (user's own API key)
             from common import resolve_api_key_for_provider, get_user_api_key_mode, API_KEY_MODE_SYSTEM_ONLY, BYOK_MIN_BALANCE_PAID_PROMPT
-            api_key_mode_preflight = await get_user_api_key_mode(current_user.id)
             preflight_provider = "OpenRouter" if pdf_redirect_will_happen else machine
-            if channel_context.ingest_only:
+            if defer_pdf_routing:
+                # Resolve the actual key mode and reserve funds after selecting history.
+                is_byok = False
+            elif channel_context.ingest_only:
                 is_byok = True
             elif machine == "GPTSub":
                 # GPTSub uses the user's ChatGPT subscription: text inference is free and
@@ -1305,7 +1324,7 @@ async def process_save_message(
             else:
                 preflight_key, preflight_use_system = resolve_api_key_for_provider(
                     user_api_keys or {},
-                    api_key_mode_preflight,
+                    await get_user_api_key_mode(current_user.id),
                     preflight_provider,
                 )
                 if (
@@ -1319,9 +1338,9 @@ async def process_save_message(
                     return await _attachment_error_response(f'API key required for {preflight_provider}.')
                 is_byok = preflight_key is not None
 
-            if external_operation is not None:
-                # The remote execution already holds its entire budget.
-                # Its physical request gate checks the final token bound.
+            if external_operation is not None or defer_pdf_routing:
+                # External execution holds its own budget. With a historical PDF,
+                # pricing depends on whether the selected history needs OpenRouter.
                 output_tokens = model_output_cap
                 billing_preflight_amount = 0.0
             elif is_byok:
@@ -1422,115 +1441,20 @@ async def process_save_message(
             byok=bool(is_byok),
         )
 
-        annotations_col_exists = await has_annotations_column(conn_ro)
-        if parsed_annotations and not annotations_col_exists:
-            logger.error(
-                "[process_save_message] Rejecting annotated message for conversation %s: MESSAGES.annotations_json column missing",
-                conversation_id,
-            )
-            return await _attachment_json_error_response(
-                {
-                    "success": False,
-                    "error_code": "persistence_error",
-                    "message": "Annotations storage is not initialized yet.",
-                },
-                status_code=503,
-            )
-        annotations_select = (
-            "annotations_json" if annotations_col_exists else "NULL AS annotations_json"
-        )
-        if conversation_scratchpad:
-            warmup_hit = False
-            if thread_id is None:
-                context_messages_dicts = []
-            else:
-                async with conn_ro.execute(
-                    f'''
-                    SELECT id, message, type, {annotations_select}
-                    FROM messages
-                    WHERE conversation_id = ?
-                    AND thread_id = ?
-                    ORDER BY id ASC, date ASC
-                    ''',
-                    (conversation_id, int(thread_id)),
-                ) as cursor:
-                    context_messages = await cursor.fetchall()
-
-                context_messages_dicts = []
-                for msg in context_messages:
-                    parsed_msg = parse_stored_message(custom_unescape(msg[1]))
-                    row_anns = msg[3] if msg[2] == "user" else None
-                    has_row_anns = bool(deserialize_annotations(row_anns))
-                    if has_row_anns:
-                        parsed_msg = inject_annotations_into_context_message(parsed_msg, row_anns)
-                    context_messages_dicts.append(
-                        {
-                            "id": int(msg[0]),
-                            "message": parsed_msg,
-                            "type": msg[2],
-                            "has_annotations": has_row_anns,
-                        }
-                    )
-                context_messages_dicts = flatten_multi_ai_context(context_messages_dicts)
-        else:
-            warmup_state = {
-                "llm_id": conversation_llm_id,
-                "effective_prompt_id": effective_prompt_id,
-                "active_extension_id": active_extension_id,
-                "last_message_id": last_message_id or 0,
-                "is_incognito": conversation_incognito,
-            }
-            warmup_key = _build_warmup_cache_key_from_state(
-                warmup_state,
-                current_user.id,
-                conversation_id,
-                mode="single",
-            )
-            warmup_snapshot = get_warmup_snapshot(warmup_key)
-            context_messages_dicts = _copy_warmup_context_messages(warmup_snapshot)
-            warmup_hit = context_messages_dicts is not None
-            if context_messages_dicts is not None:
-                mark_warmup_consumed()
-                logger.debug(
-                    "[process_save_message] Reused warm-up context for conversation_id=%s",
-                    conversation_id,
-                )
-            else:
-                async with conn_ro.execute(
-                    f'''
-                    SELECT id, message, type, {annotations_select}
-                    FROM messages
-                    WHERE conversation_id = ?
-                    AND date >= ?
-                    ORDER BY id ASC, date ASC
-                    ''', (conversation_id, start_date)
-                ) as cursor:
-                    context_messages = await cursor.fetchall()
-
-                context_messages_dicts = []
-                for msg in context_messages:
-                    parsed_msg = parse_stored_message(custom_unescape(msg[1]))
-                    row_anns = msg[3] if msg[2] == "user" else None
-                    has_row_anns = bool(deserialize_annotations(row_anns))
-                    if has_row_anns:
-                        parsed_msg = inject_annotations_into_context_message(parsed_msg, row_anns)
-                    context_messages_dicts.append(
-                        {
-                            "id": int(msg[0]),
-                            "message": parsed_msg,
-                            "type": msg[2],
-                            "has_annotations": has_row_anns,
-                        }
-                    )
-                context_messages_dicts = flatten_multi_ai_context(context_messages_dicts)
-        perf_trace.mark(
-            "history_loaded",
-            warmup_hit=warmup_hit,
-            context_messages=len(context_messages_dicts or []),
-        )
-
     if files:
         logger.debug("Has files")
+        sent_blobs = set()
+
+        def include_upload(blob_id: int) -> bool:
+            # Save every occurrence, but send each file just once.
+            previous = history_blobs.pop(blob_id, None)
+            if previous is not None:
+                mark_repeated_attachment(previous)
+            if blob_id in sent_blobs:
+                return False
+            sent_blobs.add(blob_id)
+            return True
+
         MAX_IMAGES_PER_MESSAGE = 10     # Reasonable per-message upload limit
 
         # Classify files by type
@@ -1589,21 +1513,11 @@ async def process_save_message(
                         pdf_page_end,
                         original_page_count,
                     )
-                pdf_pages_in_request += page_count
-                if pdf_pages_in_request > MAX_PDF_PAGES:
-                    return await _attachment_error_response(
-                        f'PDF page total exceeds {MAX_PDF_PAGES} page limit ({pdf_pages_in_request} pages)'
-                    )
             except ValueError as exc:
                 return await _attachment_error_response(str(exc))
 
-            pdf_b64, extracted_text = await asyncio.to_thread(
-                _encode_pdf_data_for_message,
-                pdf_data,
-                machine == "O1",
-            )
-
             if existing_ref and existing_attachment and not pdf_range_requested:
+                blob_id = existing_attachment["blob_id"]
                 pending_attachment_refs.append(existing_ref)
                 discardable_attachment_refs.append(existing_ref)
                 save_block = attachment_record_to_block(existing_attachment, data=pdf_data)
@@ -1630,13 +1544,24 @@ async def process_save_message(
                 if existing_ref:
                     discardable_attachment_refs.append(existing_ref)
                 save_block = pending_pdf.block
+                blob_id = pending_pdf.blob_id
+            message_list_to_save.append(save_block)
+            if not include_upload(blob_id):
+                continue
+            pdf_pages_in_request += page_count
+            if pdf_pages_in_request > MAX_PDF_PAGES:
+                return await _attachment_error_response(
+                    f'PDF page total exceeds {MAX_PDF_PAGES} page limit ({pdf_pages_in_request} pages)'
+                )
+            pdf_b64, extracted_text = await asyncio.to_thread(
+                _encode_pdf_data_for_message, pdf_data, machine == "O1",
+            )
             _, content_to_send = format_pdf_for_provider(
                 machine, "", pdf_b64, filename, page_count, extracted_text
             )
             if pdf_range_requested:
                 save_block["document_url"]["retry_source_hash"] = original_pdf_hash
                 save_block["document_url"]["retry_source_pages"] = original_page_count
-            message_list_to_save.append(save_block)
             if pdf_range_requested:
                 message_list_to_send.append({
                     "type": "text",
@@ -1651,9 +1576,6 @@ async def process_save_message(
 
         # Validate and process text files
         if text_files:
-            if len(text_files) > MAX_TEXT_FILES_PER_MESSAGE:
-                return await _attachment_error_response(f'Maximum {MAX_TEXT_FILES_PER_MESSAGE} text files per message')
-
             for tf in text_files:
                 size_mb = len(tf['data']) / (1024 * 1024)
                 if size_mb > MAX_TEXT_FILE_SIZE_MB:
@@ -1674,6 +1596,7 @@ async def process_save_message(
                 existing_attachment = tf.get('attachment_record')
 
                 if existing_ref and existing_attachment:
+                    blob_id = existing_attachment["blob_id"]
                     pending_attachment_refs.append(existing_ref)
                     discardable_attachment_refs.append(existing_ref)
                     message_list_to_save.append(attachment_record_to_block(existing_attachment, data=tf['data']))
@@ -1696,7 +1619,10 @@ async def process_save_message(
                     pending_attachment_refs.append(pending_text.public_id)
                     discardable_attachment_refs.append(pending_text.public_id)
                     message_list_to_save.append(pending_text.block)
+                    blob_id = pending_text.blob_id
 
+                if not include_upload(blob_id):
+                    continue
                 content_to_send = {
                     "type": "text",
                     "text": f"[Content of uploaded file: {filename} ({line_count} lines)]\n\n{text_content}"
@@ -1740,10 +1666,8 @@ async def process_save_message(
                 f"{actual_format}, {w}x{h}, {len(image_data)} bytes, provider={machine}"
             )
 
-            # Base64 encode (fast, stays on event loop)
-            image1_data = base64.b64encode(image_data).decode("utf-8")
-
             if existing_ref and existing_attachment:
+                blob_id = existing_attachment["blob_id"]
                 pending_attachment_refs.append(existing_ref)
                 discardable_attachment_refs.append(existing_ref)
                 save_block = attachment_record_to_block(existing_attachment, data=image_data)
@@ -1769,7 +1693,12 @@ async def process_save_message(
                 pending_attachment_refs.append(pending_image.public_id)
                 discardable_attachment_refs.append(pending_image.public_id)
                 save_block = pending_image.block
+                blob_id = pending_image.blob_id
 
+            message_list_to_save.append(save_block)
+            if not include_upload(blob_id):
+                continue
+            image1_data = base64.b64encode(image_data).decode("utf-8")
             # Format for provider (in thread -- xAI may need Pillow JPEG conversion)
             # NOTE: image_media_type here is the Pillow-detected/compression-derived type,
             # NOT the client-reported MIME. This is correct and intentional.
@@ -1781,7 +1710,6 @@ async def process_save_message(
             except ValueError:
                 return await _attachment_error_response(f'Unsupported AI provider for images: {machine}')
 
-            message_list_to_save.append(save_block)
             message_list_to_send.append(image_content_to_send)
 
         if user_message:
@@ -2092,7 +2020,9 @@ async def process_save_message(
                     output_tokens,
                     user_message=message_to_save,
                     input_token_fallback=input_tokens,
-                    skip_context_pdfs=skip_context_pdfs_for_retry,
+                    history_limit=history_limit,
+                    history_time_zone=time_zone,
+                    model_info=model_info,
                     reasoning_selection=reasoning_selection,
                     user_api_keys=user_api_keys,
                     llm_id=conversation_llm_id,
@@ -2101,6 +2031,7 @@ async def process_save_message(
                     perf_trace=perf_trace,
                     strip_device_action_blocks=strip_device_action_blocks,
                     billing_preflight_amount=billing_preflight_amount,
+                    prompt_is_paid=bool(prompt_is_paid),
                     input_token_cost_per_million=input_token_cost,
                     output_token_cost_per_million=output_token_cost,
                     allow_gransabio=not channel_context.bypass_gransabio and not conversation_scratchpad,
@@ -2268,7 +2199,9 @@ async def get_ai_response(
     temperature=0.7,
     user_message=None,
     input_token_fallback=None,
-    skip_context_pdfs: bool = False,
+    history_limit: int | None = None,
+    history_time_zone=None,
+    model_info: dict | None = None,
     reasoning_selection: ReasoningSelection | None = None,
     thinking_budget_tokens=None,
     user_api_keys: Optional[dict] = None,
@@ -2279,6 +2212,7 @@ async def get_ai_response(
     perf_trace: ChatPerfTrace | None = None,
     strip_device_action_blocks: bool = False,
     billing_preflight_amount: float = 0.0,
+    prompt_is_paid: bool = False,
     input_token_cost_per_million: float | None = None,
     output_token_cost_per_million: float | None = None,
     allow_gransabio: bool = True,
@@ -2329,8 +2263,6 @@ async def get_ai_response(
     scratchpad_turn_token = None
     conversation_scratchpad = False
     logger.debug(f"User ID: {user_id}")
-    context_messages = flatten_multi_ai_context(context_messages)
-    context_messages = filter_invalid_context_messages(context_messages)
     if perf_trace:
         event = perf_trace.sse(
             "get_ai_response_start",
@@ -2750,11 +2682,25 @@ async def get_ai_response(
                             tool_history = await ApplicationHTTPToolService(
                                 ApplicationService(get_embed_store())).history_context(bound_input_turn.context.application)
                             context_messages = [*context_messages, *tool_history]
+                    turn_time = datetime.now(timezone.utc)
+                    prompt_before_history = full_prompt
+                    turn_before_history = internal_turn_context
+                    if history_limit is not None and context_messages:
+                        context_messages = await expand_history_text_files(
+                            context_messages, current_user, conversation_id, history_limit,
+                        )
+                        if history_time_zone and memory_decision.provider == "none" and not embed_interview:
+                            internal_turn_context = merge_internal_turn_context(
+                                internal_turn_context, time_guidance(history_time_zone, turn_time),
+                            )
+                        else:
+                            history_time_zone = None
                     full_prompt, context_messages = (
                         await prepare_trusted_input_context(
                             full_prompt,
                             context_messages,
                             current_turn_context=internal_turn_context,
+                            connection=conn_ro,
                         )
                     )
                     memory_health = get_user_memory_health_snapshot(
@@ -2766,12 +2712,95 @@ async def get_ai_response(
                     )
                     if should_surface_memory_health(memory_health):
                         yield f"data: {orjson.dumps({'type': 'memory_health', 'memory_health': memory_health}).decode()}\n\n"
+                    has_pdfs_in_message = isinstance(message, list) and any(
+                        isinstance(block, dict) and block.get("type") in ("file", "document_bytes")
+                        for block in message
+                    )
+                    pdf_search_tool = None
+                    filtered_tools = None
+                    if not (gransabio_enabled and allow_gransabio):
+                        # Filter tools based on web search settings
+                        # Priority: disable_web_search > force_web_search > user preference > mode selection
+                        filtered_tools = list(tools)
+                        bound_channel = current_channel_turn()
+                        if bound_channel is not None:
+                            filtered_tools.extend(
+                                phone_tools_for_context(bound_channel.context)
+                            )
+                            filtered_tools.extend(live_tools_for_context(
+                                bound_channel.context, user_id=current_user.id,
+                                conversation_id=conversation_id))
+                        if not bool(getattr(current_user, "can_generate_images", False)):
+                            filtered_tools = [
+                                tool
+                                for tool in filtered_tools
+                                if tool.get("function", {}).get("name")
+                                not in {"generateImage", "generateVideo"}
+                            ]
+                        if disable_web_search or (not force_web_search and not user_web_search_enabled):
+                            web_search_mode = None
+                        elif force_web_search and web_search_mode in (None, "", "none"):
+                            web_search_mode = "native"
+                        if web_search_mode == "native" and (
+                            runtime_kind == "openai_realtime" or machine not in NATIVE_SEARCH_PROVIDERS
+                        ):
+                            web_search_mode = "perplexity"
+
+                        # Filter advanceExtension tool: only include when extensions + auto_advance are active
+                        if not (extensions_enabled and extensions_auto_advance and has_extensions):
+                            filtered_tools = [t for t in filtered_tools if t.get("function", {}).get("name") != "advanceExtension"]
+
+                        from integrations.applications.tools import application_tool_catalog, application_search_catalog
+                        application_tool_context, filtered_tools = await application_tool_catalog(
+                            current_user.id, conversation_id, filtered_tools)
+                        if application_tool_context is not None and not (
+                                application_tool_context.capabilities.get("tools")
+                                and application_tool_context.capabilities.get("web_search")):
+                            web_search_mode = None
+
+                        if web_search_mode != "perplexity":
+                            # Native search is unavailable on a PDF redirect. Only retain
+                            # a connector already authorized by the application catalog.
+                            if (web_search_mode == "native" and machine in ("GPT", "xAI")
+                                    and (has_pdfs_in_message or _messages_have_saved_pdfs(context_messages))):
+                                pdf_search_tool = next((t for t in filtered_tools
+                                    if t["function"]["name"] == "query_perplexity"), None)
+                            filtered_tools = [t for t in filtered_tools if t["function"]["name"] != "query_perplexity"]
+
+                        web_search_mode, filtered_tools = await application_search_catalog(
+                            current_user.id, conversation_id, machine, model, web_search_mode,
+                            application_tool_context, filtered_tools, tools)
+
+                        is_external_channel = (
+                            bound_channel is not None
+                            and bound_channel.context.input_origin != "web.message"
+                        )
+                        allow_scratchpad_search = bool(
+                            conversation_scratchpad
+                            and application_tool_context is None
+                            and not is_external_channel
+                        )
+                        if conversation_scratchpad:
+                            # Scratchpad is non-deletable and thread-isolated: never lock it
+                            # permanently or read across all threads via dream_of_consciousness.
+                            filtered_tools = [
+                                t
+                                for t in filtered_tools
+                                if t.get("function", {}).get("name")
+                                not in {"zipItDrEvil", "dream_of_consciousness"}
+                            ]
+                        if not allow_scratchpad_search:
+                            filtered_tools = [
+                                t
+                                for t in filtered_tools
+                                if t.get("function", {}).get("name") != "search_scratchpad_history"
+                            ]
+
                     application_scope = (bound_input_turn.context.application if bound_input_turn else None)
                     if application_scope is not None or not memory_decision.active:
-                        budget_tools = None
-                        if application_scope is not None:
-                            from integrations.applications.tools import application_tool_catalog
-                            _, budget_tools = await application_tool_catalog(user_id, conversation_id, list(tools))
+                        budget_tools = None if machine in ("O1", "GPTSub") else filtered_tools
+                        if pdf_search_tool and web_search_mode == "native":
+                            budget_tools = [*filtered_tools, pdf_search_tool]
                         context_messages = await apply_no_memory_context_budget(
                             context_messages,
                             llm_id=llm_id,
@@ -2779,10 +2808,16 @@ async def get_ai_response(
                             full_prompt=full_prompt,
                             current_message=message,
                             tools=budget_tools,
-                            output_tokens=max_tokens if application_scope is not None else 0,
+                            output_tokens=max_tokens,
+                            history_limit=history_limit,
+                            model_info=model_info,
+                            machine=machine if history_limit is not None else None,
+                            time_zone=history_time_zone,
+                            now=turn_time,
+                            current_tokens=input_token_fallback if history_limit is not None else None,
                         )
-                    if skip_context_pdfs:
-                        context_messages = _drop_pdf_blocks_from_context(context_messages)
+                        if history_limit is not None and not context_messages:
+                            full_prompt = merge_internal_turn_context(prompt_before_history, turn_before_history)
                     if perf_trace:
                         event = perf_trace.sse(
                             "prompt_context_ready",
@@ -2803,17 +2838,9 @@ async def get_ai_response(
                 # ========================================
                 # When PDFs are present, redirect GPT/xAI calls through OpenRouter
                 # BEFORE message formatting so the entire pipeline uses OpenRouter format
-                has_pdfs_in_message = any(
-                    isinstance(block, dict) and block.get("type") in ("file", "document_bytes")
-                    for block in (message if isinstance(message, list) else [])
-                )
-                has_pdfs_in_context = any(
-                    isinstance(block, dict) and block.get("type") == "document_url"
-                    for msg in context_messages
-                    for block in (msg.get("message", []) if isinstance(msg.get("message"), list) else [])
-                )
                 current_pdf_error_metadata = _extract_pdf_metadata_from_saved_message(user_message)
                 context_pdf_error_metadata = _extract_pdf_metadata_from_context_messages(context_messages)
+                has_pdfs_in_context = bool(context_pdf_error_metadata)
                 pdf_error_metadata = _merge_pdf_error_metadata(
                     current_pdf_error_metadata,
                     context_pdf_error_metadata,
@@ -2821,6 +2848,20 @@ async def get_ai_response(
                 if pdf_error_metadata:
                     current_pdf_count = int((current_pdf_error_metadata or {}).get("pdf_count") or 0)
                     context_pdf_count = int((context_pdf_error_metadata or {}).get("pdf_count") or 0)
+                    if history_limit is not None and context_pdf_error_metadata:
+                        pages = context_pdf_error_metadata["pages"]
+                        if pdf_error_metadata["pages"] > MAX_PDF_PAGES:
+                            current_pdf = current_pdf_error_metadata or {}
+                            payload = _pdf_upload_too_large_payload(
+                                f"PDF page total exceeds {MAX_PDF_PAGES} page limit ({pdf_error_metadata['pages']} pages including conversation context)",
+                                current_pdf_count, current_pdf.get("pages", 0), context_pdf_count, pages,
+                                filename=current_pdf.get("filename"), current_user=current_user,
+                                conversation_id=conversation_id,
+                                retry_file_hash=current_pdf.get("retry_source_hash") or current_pdf.get("file_hash"),
+                            )
+                            yield f"data: {orjson.dumps(payload).decode()}\n\n"
+                            return
+                        input_token_fallback = int(input_token_fallback or 0) + _estimate_pdf_input_tokens_for_preflight(pages, machine)
                     pdf_error_metadata["current_pdf_count"] = current_pdf_count
                     pdf_error_metadata["context_pdf_count"] = context_pdf_count
                     pdf_error_metadata["range_retry_available"] = current_pdf_count == 1
@@ -2851,9 +2892,10 @@ async def get_ai_response(
                     # Keep original model for billing, pass remapped model via api_model
                     # (api_model is set after kwargs construction below)
 
-                    # Web search: Responses API features not available via OpenRouter
-                    if web_search_mode == 'native':
-                        web_search_mode = None
+                    if web_search_mode == "native":
+                        web_search_mode = "perplexity" if pdf_search_tool else None
+                        if pdf_search_tool:
+                            filtered_tools.append(pdf_search_tool)
 
                     logger.info(f"PDF redirect: {original_machine}/{original_model} -> OpenRouter/{openrouter_model_id}")
 
@@ -3091,99 +3133,6 @@ async def get_ai_response(
                 # Use global 'tools' list which contains all registered tools
                 # (generateImage, generateVideo, QR codes, perplexity, time, etc.)
 
-                # Filter tools based on web search settings
-                # Priority: disable_web_search > force_web_search > user preference > mode selection
-                filtered_tools = list(tools)
-                if (
-                    runtime_kind == "openai_realtime"
-                    and web_search_mode == "native"
-                ):
-                    # Realtime accepts function tools, not the Responses API's
-                    # hosted web_search item.  Keep Aurvek's existing search
-                    # tool available for the same prompt/user preference.
-                    web_search_mode = "perplexity"
-                bound_channel = current_channel_turn()
-                if bound_channel is not None:
-                    filtered_tools.extend(
-                        phone_tools_for_context(bound_channel.context)
-                    )
-                    filtered_tools.extend(live_tools_for_context(
-                        bound_channel.context, user_id=current_user.id,
-                        conversation_id=conversation_id))
-                if not bool(getattr(current_user, "can_generate_images", False)):
-                    filtered_tools = [
-                        tool
-                        for tool in filtered_tools
-                        if tool.get("function", {}).get("name")
-                        not in {"generateImage", "generateVideo"}
-                    ]
-                if disable_web_search:
-                    # Prompt forces web search OFF - remove all search tools
-                    filtered_tools = [t for t in filtered_tools if t['function']['name'] != 'query_perplexity']
-                    web_search_mode = None
-                elif force_web_search:
-                    # Prompt forces web search ON - ensure search is active regardless of user pref
-                    if not web_search_mode or web_search_mode == 'none':
-                        web_search_mode = 'native'
-                    if web_search_mode == 'native':
-                        if runtime_kind == "openai_realtime":
-                            web_search_mode = "perplexity"
-                        elif machine in NATIVE_SEARCH_PROVIDERS:
-                            filtered_tools = [t for t in filtered_tools if t['function']['name'] != 'query_perplexity']
-                        else:
-                            web_search_mode = 'perplexity'
-                elif not user_web_search_enabled:
-                    # User disabled web search - remove all search tools
-                    filtered_tools = [t for t in filtered_tools if t['function']['name'] != 'query_perplexity']
-                    web_search_mode = None
-                elif web_search_mode == 'native':
-                    if machine in NATIVE_SEARCH_PROVIDERS:
-                        filtered_tools = [t for t in filtered_tools if t['function']['name'] != 'query_perplexity']
-                    else:
-                        web_search_mode = 'perplexity'
-                # else: 'perplexity' mode - keep query_perplexity (current behavior)
-
-                # Filter advanceExtension tool: only include when extensions + auto_advance are active
-                if not (extensions_enabled and extensions_auto_advance and has_extensions):
-                    filtered_tools = [t for t in filtered_tools if t.get("function", {}).get("name") != "advanceExtension"]
-
-                from integrations.applications.tools import application_tool_catalog, application_search_catalog
-                application_tool_context, filtered_tools = await application_tool_catalog(
-                    current_user.id, conversation_id, filtered_tools)
-                if application_tool_context is not None and not (
-                        application_tool_context.capabilities.get("tools")
-                        and application_tool_context.capabilities.get("web_search")):
-                    web_search_mode = None
-
-                web_search_mode, filtered_tools = await application_search_catalog(
-                    current_user.id, conversation_id, machine, model, web_search_mode,
-                    application_tool_context, filtered_tools, tools)
-
-                is_external_channel = (
-                    bound_channel is not None
-                    and bound_channel.context.input_origin != "web.message"
-                )
-                allow_scratchpad_search = bool(
-                    conversation_scratchpad
-                    and application_tool_context is None
-                    and not is_external_channel
-                )
-                if conversation_scratchpad:
-                    # Scratchpad is non-deletable and thread-isolated: never lock it
-                    # permanently or read across all threads via dream_of_consciousness.
-                    filtered_tools = [
-                        t
-                        for t in filtered_tools
-                        if t.get("function", {}).get("name")
-                        not in {"zipItDrEvil", "dream_of_consciousness"}
-                    ]
-                if not allow_scratchpad_search:
-                    filtered_tools = [
-                        t
-                        for t in filtered_tools
-                        if t.get("function", {}).get("name") != "search_scratchpad_history"
-                    ]
-
                 if runtime_kind == "openai_realtime":
                     if machine != "GPT":
                         raise ValueError(
@@ -3260,6 +3209,57 @@ async def get_ai_response(
                         else scratchpad_guidance
                     )
 
+                is_live_voice = (
+                    bound_channel is not None
+                    and bound_channel.context.input_origin in LIVE_VOICE_INPUT_ORIGINS
+                )
+                callable_tool_names = frozenset(
+                    name
+                    for tool in filtered_tools
+                    if (name := tool.get("function", {}).get("name"))
+                )
+                app_max_tool_rounds = 1
+                app_parallel_safe_http_tools: frozenset[str] = frozenset()
+                if application_tool_context is not None and runtime_kind == "standard":
+                    from integrations.applications.tools import (
+                        _services as _app_tool_services,
+                        application_tool_rounds,
+                    )
+                    app_max_tool_rounds = await application_tool_rounds(application_tool_context)
+                    if (
+                        app_max_tool_rounds > 1
+                        and not is_live_voice
+                        and any(name.startswith("app_http_") for name in callable_tool_names)
+                    ):
+                        from integrations.applications.http_tools import ApplicationHTTPToolService
+                        app_parallel_safe_http_tools = await ApplicationHTTPToolService(
+                            await _app_tool_services()
+                        ).parallel_safe_tool_names(application_tool_context)
+
+                allow_parallel_first_turn = False
+                if runtime_kind == "standard" and provider_tools and callable_tool_names:
+                    parallelizable_names = (
+                        callable_tool_names & (PARALLEL_SAFE_TOOLS | app_parallel_safe_http_tools)
+                        if (application_tool_context is not None and app_max_tool_rounds > 1 and not is_live_voice)
+                        else callable_tool_names & PARALLEL_SAFE_TOOLS
+                        if (application_tool_context is None and not is_live_voice)
+                        else frozenset()
+                    )
+                    allow_parallel_first_turn = bool(parallelizable_names)
+                    tool_limits_guidance = build_tool_call_budget_guidance(
+                        callable_tool_names,
+                        application_scoped=application_tool_context is not None,
+                        app_max_tool_rounds=app_max_tool_rounds,
+                        parallelizable_names=parallelizable_names,
+                        is_live_voice=is_live_voice,
+                    )
+                    if tool_limits_guidance:
+                        full_prompt = (
+                            f"{full_prompt}\n\n{tool_limits_guidance}"
+                            if full_prompt
+                            else tool_limits_guidance
+                        )
+
                 # Build kwargs for API call
                 kwargs = {
                     "messages": api_messages,
@@ -3297,6 +3297,8 @@ async def get_ai_response(
                 # Add tools if available for this provider
                 if provider_tools:
                     kwargs["tools"] = provider_tools
+                if allow_parallel_first_turn and machine not in ("O1", "GPTSub"):
+                    kwargs["allow_parallel_tool_calls"] = True
                 if perf_trace:
                     event = perf_trace.sse(
                         "tools_ready",
@@ -3315,7 +3317,7 @@ async def get_ai_response(
                 # ===========================================
                 # Resolve which API key to use based on mode
                 # ===========================================
-                from common import resolve_api_key_for_provider, get_user_api_key_mode
+                from common import BYOK_MIN_BALANCE_PAID_PROMPT, resolve_api_key_for_provider, get_user_api_key_mode
 
                 if machine == "GPTSub":
                     # GPTSub resolves its own credential INTERNALLY (per user,
@@ -3358,11 +3360,15 @@ async def get_ai_response(
                             machine
                         )
 
+                    byok = bool(resolved_key)
                     if resolved_key:
                         kwargs["user_api_key"] = resolved_key
                         kwargs["byok"] = True
                         logger.info(f"Using user's custom {machine} API key")
                     elif use_system:
+                        if pdf_redirect_active and not openrouter_key:
+                            yield f"data: {orjson.dumps({'error_code': 'api_keys_required', 'error': 'PDF files with this model require OpenRouter integration.'}).decode()}\n\n"
+                            return
                         kwargs["byok"] = False
                         logger.info(f"Using system {machine} API key")
                     else:
@@ -3442,6 +3448,10 @@ async def get_ai_response(
                 fresh_availability = await get_user_billing_availability(
                     current_user.id
                 )
+                if (prompt_is_paid and (byok or not (input_token_cost_per_million or output_token_cost_per_million))
+                        and fresh_availability["available"] < BYOK_MIN_BALANCE_PAID_PROMPT):
+                    yield f"data: {orjson.dumps({'error_code': 'insufficient_balance', 'error': 'Insufficient balance for creator markup.'}).decode()}\n\n"
+                    return
                 if machine == "Claude" and web_search_mode == "native":
                     # Server-side search may make three pause_turn continuations.
                     # Client tools finish the request with tool_use instead.
@@ -3498,9 +3508,12 @@ async def get_ai_response(
                         kwargs["perf_trace"] = perf_trace
 
                 # Call the API and collect response
-                # Watch for tool_call in the response stream
-                collected_tool_call = None
-                pre_tool_content = ""  # Text Claude generated before calling the tool
+                # Watch for tool_call / tool_calls in the response stream
+                collected_tool_calls: list[dict] = []
+                collected_turn_metadata: dict = {}
+                pre_tool_content = ""  # Text the model generated before calling tools
+                first_stream_failed = False
+                first_stream_multiple_events = False
 
                 _IMAGE_DL_ERROR_PATTERNS = ("unable to download", "could not download", "error downloading", "failed to fetch image")
                 _retried_base64 = False
@@ -3577,139 +3590,187 @@ async def get_ai_response(
                         pass
 
                 # Process first_chunk through the same logic as remaining chunks
-                def _is_tool_call_chunk(c):
-                    return isinstance(c, str) and 'tool_call' in c and 'tool_call_pending' not in c
+                def _parse_stream_sse_event(c):
+                    if not isinstance(c, str) or not c.startswith("data: "):
+                        return None
+                    try:
+                        parsed = orjson.loads(c[6:].strip())
+                    except orjson.JSONDecodeError:
+                        return None
+                    return parsed if isinstance(parsed, dict) else None
 
-                def _is_tool_pending_chunk(c):
-                    return isinstance(c, str) and 'tool_call_pending' in c
+                def _consume_first_stream_chunk(chunk) -> bool:
+                    """Returns True if the chunk was an internal tool marker (do not yield)."""
+                    nonlocal collected_tool_calls, collected_turn_metadata, pre_tool_content
+                    nonlocal first_stream_failed, first_stream_multiple_events
+                    chunk_data = _parse_stream_sse_event(chunk)
+                    if chunk_data is None:
+                        return False
+                    if chunk_data.get("error") or chunk_data.get("persistence_error") or chunk_data.get("terminal"):
+                        first_stream_failed = True
+                    extracted = extract_tool_batch_from_event(chunk_data)
+                    if extracted is not None:
+                        if collected_tool_calls:
+                            first_stream_multiple_events = True
+                        else:
+                            collected_tool_calls, collected_turn_metadata, pre_tool_content = extracted
+                            logger.info(
+                                f"[get_ai_response] - Collected {len(collected_tool_calls)} tool call(s): "
+                                f"{[c.get('name') for c in collected_tool_calls]}, pre_tool_content length: {len(pre_tool_content)}"
+                            )
+                        return True
+                    if chunk_data.get("tool_call_pending"):
+                        return True
+                    return False
 
                 for chunk in (prefetched_chunks + ([first_chunk] if first_chunk is not None else [])):
-                    if _is_tool_call_chunk(chunk):
-                        try:
-                            if chunk.startswith("data: "):
-                                chunk_data = orjson.loads(chunk[6:].strip())
-                                if 'tool_call' in chunk_data:
-                                    collected_tool_call = chunk_data['tool_call']
-                                    pre_tool_content = chunk_data.get('pre_tool_content', '')
-                                    logger.info(f"[get_ai_response] - Collected tool_call: {collected_tool_call['name']}, pre_tool_content length: {len(pre_tool_content)}")
-                                    continue
-                        except (orjson.JSONDecodeError, KeyError) as e:
-                            logger.debug(f"[get_ai_response] - Could not parse chunk as tool_call: {e}")
-                    if _is_tool_pending_chunk(chunk):
+                    if _consume_first_stream_chunk(chunk):
                         continue
                     yield chunk
 
                 async for chunk in api_stream:
-                    # Check if this chunk contains a tool_call
-                    if _is_tool_call_chunk(chunk):
-                        try:
-                            # Parse the SSE data format
-                            if chunk.startswith("data: "):
-                                chunk_data = orjson.loads(chunk[6:].strip())
-                                if 'tool_call' in chunk_data:
-                                    collected_tool_call = chunk_data['tool_call']
-                                    pre_tool_content = chunk_data.get('pre_tool_content', '')
-                                    logger.info(f"[get_ai_response] - Collected tool_call: {collected_tool_call['name']}, pre_tool_content length: {len(pre_tool_content)}")
-                                    continue  # Don't yield the tool_call to frontend
-                        except (orjson.JSONDecodeError, KeyError) as e:
-                            logger.debug(f"[get_ai_response] - Could not parse chunk as tool_call: {e}")
-
-                    # Skip the tool_call_pending marker
-                    if _is_tool_pending_chunk(chunk):
+                    if _consume_first_stream_chunk(chunk):
                         continue
-
                     # Yield normal content to frontend
                     yield chunk
 
-                # If a tool call was collected, handle it. An application assistant
-                # can opt in to chain more calls; each one takes this same path.
+                if first_stream_failed:
+                    collected_tool_calls = []
+                elif first_stream_multiple_events:
+                    yield f"data: {orjson.dumps({'error': 'multiple_tool_calls_unsupported', 'error_code': 'multiple_tool_calls_unsupported'}).decode()}\n\n"
+                    return
+
+                # If one or more tool calls were collected, handle them. Native lookups
+                # and opt-in application assistants can batch read-only calls and chain
+                # bounded rounds through this same path.
                 tool_spent_amount = 0.0
                 tool_call_input_fallback = provider_input_tokens
 
                 def _tool_round_chunk(chunk):
                     return tool_loop.observe(chunk) if tool_loop is not None else chunk
 
-                while collected_tool_call:
+                while collected_tool_calls:
                     if stop_signals.get(conversation_id, False):
                         return
                     realtime_tool_pending = runtime_kind == "openai_realtime"
-                    if collected_tool_call['name'] not in {
-                            tool.get('function', {}).get('name') for tool in filtered_tools}:
+                    offered_tool_names = {
+                        tool.get('function', {}).get('name') for tool in filtered_tools
+                    }
+                    if any(tc.get('name') not in offered_tool_names for tc in collected_tool_calls):
                         error_code = ("application_tool_denied" if application_tool_context is not None
                                       else "tool_not_available")
                         yield f"data: {orjson.dumps({'error': error_code, 'error_code': error_code}).decode()}\n\n"
                         return
-                    rejected_tool_result = None
+
+                    if len(collected_tool_calls) > 1:
+                        allowed_parallel_names = (
+                            (PARALLEL_SAFE_TOOLS | app_parallel_safe_http_tools)
+                            if (application_tool_context is not None and app_max_tool_rounds > 1)
+                            else PARALLEL_SAFE_TOOLS
+                            if application_tool_context is None
+                            else frozenset()
+                        )
+                        if (
+                            runtime_kind != "standard"
+                            or is_live_voice
+                            or not all(tc.get("name") in allowed_parallel_names for tc in collected_tool_calls)
+                        ):
+                            yield f"data: {orjson.dumps({'error': 'multiple_tool_calls_unsupported', 'error_code': 'multiple_tool_calls_unsupported'}).decode()}\n\n"
+                            return
+
+                    rejected_results: dict[int, str] = {}
                     if application_tool_context is not None:
                         from integrations.applications.tools import InvalidApplicationToolArguments, authorize_application_tool
                         from integrations.embed.models import EmbedError
-                        try:
-                            await authorize_application_tool(current_user.id, conversation_id,
-                                collected_tool_call['name'], collected_tool_call['arguments'],
-                                offered_tools=filtered_tools)
-                        except InvalidApplicationToolArguments as exc:
-                            if runtime_kind != "standard" or not collected_tool_call["name"].startswith("app_http_"):
+                        for idx, tc in enumerate(collected_tool_calls):
+                            try:
+                                await authorize_application_tool(
+                                    current_user.id, conversation_id,
+                                    tc['name'], tc['arguments'],
+                                    offered_tools=filtered_tools,
+                                )
+                            except InvalidApplicationToolArguments as exc:
+                                if runtime_kind != "standard" or not tc["name"].startswith("app_http_"):
+                                    yield f"data: {orjson.dumps({'error': exc.code}).decode()}\n\n"
+                                    return
+                                rejected_results[idx] = orjson.dumps({
+                                    "ok": False, "error_code": exc.code,
+                                    "schema_path": exc.schema_path,
+                                    "instruction": "No action was taken. Correct the "
+                                                   "arguments using the offered schema. Omit unused optional fields.",
+                                }).decode()
+                            except EmbedError as exc:
                                 yield f"data: {orjson.dumps({'error': exc.code}).decode()}\n\n"
                                 return
-                            rejected_tool_result = orjson.dumps({"ok": False, "error_code": exc.code,
-                                "schema_path": exc.schema_path, "instruction": "No action was taken. Correct the "
-                                    "arguments using the offered schema. Omit unused optional fields."}).decode()
-                        except EmbedError as exc:
-                            yield f"data: {orjson.dumps({'error': exc.code}).decode()}\n\n"
-                            return
-                        if tool_loop is None and runtime_kind == "standard":
-                            from integrations.applications.tools import application_tool_rounds
-                            max_tool_rounds = await application_tool_rounds(application_tool_context)
-                            if max_tool_rounds > 1:
-                                tool_loop = ToolLoop(max_tool_rounds)
+                        if tool_loop is None and runtime_kind == "standard" and app_max_tool_rounds > 1:
+                            tool_loop = ToolLoop(
+                                app_max_tool_rounds,
+                                allow_parallel=bool(
+                                    callable_tool_names & (PARALLEL_SAFE_TOOLS | app_parallel_safe_http_tools)
+                                ),
+                            )
                     elif (tool_loop is None and runtime_kind == "standard"
-                          and (bound_channel is None
-                               or bound_channel.context.input_origin not in LIVE_VOICE_INPUT_ORIGINS)
-                          and (collected_tool_call['name'] == "query_perplexity"
-                               or (conversation_scratchpad
-                                   and collected_tool_call['name'] == "search_scratchpad_history"))):
-                        if collected_tool_call['name'] == "search_scratchpad_history":
-                            tool_loop = ToolLoop(MAX_SCRATCHPAD_SEARCH_ROUNDS)
-                        else:
-                            tool_loop = ToolLoop(MAX_NATIVE_SEARCH_ROUNDS)
-                        # Native chat continuations may research further; other
-                        # actions keep their existing single-call behavior.
-                        continuation_names = {"query_perplexity"}
-                        if allow_scratchpad_search:
-                            continuation_names.add("search_scratchpad_history")
-                        filtered_tools = [tool for tool in filtered_tools
-                            if tool.get("function", {}).get("name") in continuation_names]
-                        provider_tools = [tool for tool in provider_tools or []
-                            if (tool.get("name") or tool.get("function", {}).get("name")) in continuation_names]
-                    function_name = collected_tool_call['name']
-                    function_arguments = collected_tool_call['arguments']
+                          and not is_live_voice):
+                        batch_names = {tc["name"] for tc in collected_tool_calls}
+                        if (
+                            "query_perplexity" in batch_names
+                            or (conversation_scratchpad and "search_scratchpad_history" in batch_names)
+                        ):
+                            if batch_names == {"search_scratchpad_history"}:
+                                tool_loop = ToolLoop(MAX_SCRATCHPAD_SEARCH_ROUNDS)
+                            else:
+                                tool_loop = ToolLoop(MAX_NATIVE_SEARCH_ROUNDS)
+                            # Native chat continuations may research further; other
+                            # actions keep their existing single-call behavior.
+                            continuation_names = {"query_perplexity"}
+                            if allow_scratchpad_search:
+                                continuation_names.add("search_scratchpad_history")
+                            filtered_tools = [tool for tool in filtered_tools
+                                if tool.get("function", {}).get("name") in continuation_names]
+                            provider_tools = [tool for tool in provider_tools or []
+                                if (tool.get("name") or tool.get("function", {}).get("name")) in continuation_names]
+
+                    is_single_call = len(collected_tool_calls) == 1
+                    single_tool_call = collected_tool_calls[0]
+                    function_name = single_tool_call['name']
+                    function_arguments = single_tool_call['arguments']
+                    is_single_transfer = is_single_call and function_name == "transfer_to_assistant"
                     application_tool_budget = None
-                    if (application_tool_context is not None or tool_loop is not None) and function_name != "transfer_to_assistant":
+                    if (
+                        (application_tool_context is not None or tool_loop is not None or not is_single_call)
+                        and not is_single_transfer
+                    ):
                         from ai_runtime.tooling.context_budget import prepare_application_tool_budget
                         # Later calls keep this reply's earlier call/result pairs intact.
-                        application_tool_budget = await prepare_application_tool_budget(api_messages, collected_tool_call,
+                        application_tool_budget = await prepare_application_tool_budget(
+                            api_messages,
+                            single_tool_call if is_single_call else collected_tool_calls,
                             machine=machine, full_prompt=full_prompt, llm_id=llm_id, prompt_id=prompt_id,
                             max_tokens=max_tokens, provider_tools=provider_tools,
-                            allow_history_trim=tool_loop is None or tool_loop.rounds == 0)
+                            allow_history_trim=tool_loop is None or tool_loop.rounds == 0,
+                            turn_metadata=None if is_single_call else collected_turn_metadata,
+                        )
+                    billing_source = single_tool_call if is_single_call else collected_turn_metadata
                     initial_tool_input_tokens, initial_tool_output_tokens = (
                         _resolve_tool_call_billing_usage(
-                            collected_tool_call,
+                            billing_source,
                             input_fallback=tool_call_input_fallback,
                             output_cap=max_tokens,
                             pre_tool_content=pre_tool_content,
+                            tool_calls=collected_tool_calls,
                         )
                     )
+                    collected_turn_metadata.pop("_billing_usage", None)
                     initial_tool_total_tokens = (
                         initial_tool_input_tokens + initial_tool_output_tokens
                     )
 
                     second_input_tokens = (
-                        provider_input_tokens + TOOL_RESULT_MAX_BYTES + 2_048
+                        provider_input_tokens + len(collected_tool_calls) * TOOL_RESULT_MAX_BYTES + 2_048
                     )
                     if application_tool_budget is not None:
-                        # The tool call (including signed reasoning) is known.
-                        # App continuations bound the result and token reservation;
-                        # do not budget another maximum-size serialized call.
+                        # The tool call(s) (including signed reasoning) are known.
+                        # Budget the bounded results without double-counting output serialization.
                         second_input_tokens = application_tool_budget.maximum_input_tokens(
                             full_prompt, provider_tools)
                         second_call_maximum = (
@@ -3772,7 +3833,7 @@ async def get_ai_response(
                             return "AI billing is temporarily unavailable"
                         return None
 
-                    async def _stream_lookup_follow_up():
+                    async def _stream_lookup_follow_up(*, http_deadline: float | None = None):
                         """Answer or continue a permitted tool/search chain after a lookup."""
                         if stop_signals.get(conversation_id, False):
                             return
@@ -3795,9 +3856,15 @@ async def get_ai_response(
                         closing_provider_tools = [tool for tool in (provider_tools or [])
                             if (tool.get("name") or tool.get("function", {}).get("name")) == "end_live_session"]
                         second_kwargs = dict(kwargs, messages=api_messages, web_search_mode=None)
+                        second_kwargs.pop("allow_parallel_tool_calls", None)
                         if chaining:
                             second_kwargs["tools"] = tool_loop.offered(provider_tools)
                             second_kwargs.pop("tool_choice", None)
+                            if (
+                                machine not in ("O1", "GPTSub")
+                                and tool_loop.allow_parallel_for_machine(machine)
+                            ):
+                                second_kwargs["allow_parallel_tool_calls"] = True
                         elif closing_tools and closing_provider_tools:
                             second_kwargs["tools"] = closing_provider_tools
                             second_kwargs.pop("tool_choice", None)
@@ -3819,38 +3886,37 @@ async def get_ai_response(
                         if stop_signals.get(conversation_id, False):
                             return
 
-                        next_tool = None
-                        next_content = ""
+                        next_batch: tuple[list[dict], dict, str] | None = None
                         failed = False
-                        multiple_tools = False
-                        async with aclosing(api_func(**second_kwargs)) as stream:
-                            async for chunk in stream:
-                                data = {}
-                                if isinstance(chunk, str) and chunk.startswith("data: "):
-                                    try:
-                                        parsed = orjson.loads(chunk[6:].strip())
-                                        if isinstance(parsed, dict):
-                                            data = parsed
-                                    except orjson.JSONDecodeError:
-                                        pass
-                                failed |= bool(data.get("error") or data.get("persistence_error")
-                                               or data.get("terminal"))
-                                if "tool_call" in data:
-                                    multiple_tools |= next_tool is not None
-                                    next_tool = data["tool_call"]
-                                    next_content = data.get("pre_tool_content", "")
-                                    continue
-                                if data.get("tool_call_pending"):
-                                    continue
-                                yield chunk
+                        multiple_tool_events = False
+                        try:
+                            async with asyncio.timeout_at(http_deadline):
+                                async with aclosing(api_func(**second_kwargs)) as stream:
+                                    async for chunk in stream:
+                                        data = _parse_stream_sse_event(chunk) or {}
+                                        failed |= bool(data.get("error") or data.get("persistence_error")
+                                                       or data.get("terminal"))
+                                        extracted = extract_tool_batch_from_event(data)
+                                        if extracted is not None:
+                                            multiple_tool_events |= next_batch is not None
+                                            next_batch = extracted
+                                            continue
+                                        if data.get("tool_call_pending"):
+                                            continue
+                                        yield chunk
+                        except TimeoutError:
+                            yield 'data: {"error":"The assistant reached its time limit. Check your saved work before starting anything again."}\n\n'
+                            return
                         # Drain provider usage before rejecting a failed or unauthorized action.
-                        if failed or next_tool is None:
+                        if failed or next_batch is None:
                             return
-                        if chaining and not multiple_tools and isinstance(next_tool, dict):
-                            # The chain runs it through the same path as the first call.
-                            tool_loop.capture(next_tool, next_content)
+                        next_calls, next_meta, next_content = next_batch
+                        if chaining and not multiple_tool_events and next_calls:
+                            # The chain runs the next call(s) through this same path.
+                            tool_loop.capture_batch(next_calls, next_meta, next_content)
                             return
-                        if (multiple_tools or not closing_tools or not isinstance(next_tool, dict)
+                        next_tool = next_calls[0] if len(next_calls) == 1 else None
+                        if (multiple_tool_events or not closing_tools or not isinstance(next_tool, dict)
                                 or next_tool.get("name") != "end_live_session"):
                             code = "application_tool_denied" if application_tool_context else "tool_not_available"
                             yield f"data: {orjson.dumps({'error': code, 'error_code': code}).decode()}\n\n"
@@ -3891,206 +3957,427 @@ async def get_ai_response(
                     if stop_signals.get(conversation_id, False):
                         return
 
-                    logger.info(f"[get_ai_response] - Processing tool call: {function_name}")
+                    logger.info(
+                        f"[get_ai_response] - Processing {len(collected_tool_calls)} tool call(s): "
+                        f"{[tc['name'] for tc in collected_tool_calls]}"
+                    )
 
-                    if tool_loop is not None and not tool_loop.start_round(collected_tool_call, pre_tool_content):
-                        rejected_tool_result = REPEATED_TOOL_CALL_RESULT
-                    if rejected_tool_result is not None:
-                        # Keep the application budget, round limit and authority checks on the follow-up.
-                        follow_up_error = await _extend_for_tool_follow_up()
-                        if follow_up_error:
-                            yield f"data: {orjson.dumps({'error': follow_up_error}).decode()}\n\n"
-                            return
-                        if application_tool_budget is not None:
-                            api_messages[:] = application_tool_budget.result_messages(rejected_tool_result)
-                        else:
-                            _build_tool_response_messages(api_messages, collected_tool_call,
-                                                          rejected_tool_result, machine)
-                        if pre_tool_content:
-                            yield "data: " + orjson.dumps({'content': '\n\n'}).decode() + "\n\n"
-                        async for chunk in _stream_lookup_follow_up():
-                            yield _tool_round_chunk(chunk)
+                    use_batch_lookup_path = (
+                        not is_single_call
+                        or 0 in rejected_results
+                        or function_name in {"query_perplexity", "lookup_platform_help"}
+                    )
 
-                    elif function_name == "query_perplexity":
-                        # === SECOND PASS FLOW ===
-                        # The AI decided to search the web. We call Perplexity silently,
-                        # feed the results back to the AI, and let it formulate its own answer.
-                        from tools.perplexity import get_billed_perplexity_result
-
-                        query = function_arguments.get('query', '') if isinstance(function_arguments, dict) else str(function_arguments)
-
-                        if not query.strip():
-                            logger.warning("[get_ai_response] - Perplexity second pass: empty query")
-                            yield f"data: {orjson.dumps({'error_code': 'web_search_failed', 'error': 'Web search query was empty'}).decode()}\n\n"
-                            return
-
-                        follow_up_error = await _extend_for_tool_follow_up()
-                        if follow_up_error:
-                            yield f"data: {orjson.dumps({'error': follow_up_error}).decode()}\n\n"
-                            return
-
-                        logger.debug(f"[get_ai_response] - Perplexity second pass for query: {query[:100]}")
-
-                        # 1. Tell the frontend we're searching
-                        yield f"data: {orjson.dumps({'searching': True}).decode()}\n\n"
-
-                        try:
-                            # 2. Get Perplexity results (non-streaming)
-                            if stop_signals.get(conversation_id, False):
-                                return
-                            perplexity_result = await get_billed_perplexity_result(
-                                query,
-                                user_id=current_user.id,
-                                prompt_id=prompt_id,
+                    if not use_batch_lookup_path:
+                        # Single non-lookup tool call (media, phone, handoff, scratchpad single, app_http single, etc.)
+                        if tool_loop is not None and not tool_loop.start_round(single_tool_call, pre_tool_content):
+                            repeated_result = attach_tool_budget_notice(
+                                REPEATED_TOOL_CALL_RESULT,
+                                used=tool_loop.rounds,
+                                max_calls=tool_loop.max_rounds,
+                                remaining=tool_loop.remaining(),
                             )
-                            logger.info(f"[get_ai_response] - Perplexity result length: {len(perplexity_result)}")
-                        except Exception as e:
-                            logger.error(f"[get_ai_response] - Perplexity second pass failed: {e}")
-                            yield f"data: {orjson.dumps({'searching': False}).decode()}\n\n"
-                            yield f"data: {orjson.dumps({'error': f'Web search failed: {e}'}).decode()}\n\n"
-                            return
-
-                        # 3. Build tool response messages (appends to api_messages in-place)
-                        if application_tool_budget is not None:
-                            api_messages[:] = application_tool_budget.result_messages(perplexity_result)
+                            follow_up_error = await _extend_for_tool_follow_up()
+                            if follow_up_error:
+                                yield f"data: {orjson.dumps({'error': follow_up_error}).decode()}\n\n"
+                                return
+                            if application_tool_budget is not None:
+                                api_messages[:] = application_tool_budget.result_messages(repeated_result)
+                            else:
+                                _build_tool_response_messages(api_messages, single_tool_call, repeated_result, machine)
+                            if pre_tool_content:
+                                yield "data: " + orjson.dumps({'content': '\n\n'}).decode() + "\n\n"
+                            async for chunk in _stream_lookup_follow_up():
+                                yield _tool_round_chunk(chunk)
                         else:
-                            _build_tool_response_messages(api_messages, collected_tool_call, perplexity_result, machine)
-
-                        # 4. Tell frontend search is done, AI response about to stream
-                        yield f"data: {orjson.dumps({'searching': False}).decode()}\n\n"
-
-                        # 5. Answer, chain another call, or close the bound Live session.
-                        async for chunk in _stream_lookup_follow_up():
-                            yield _tool_round_chunk(chunk)
-
-                    elif function_name == "lookup_platform_help":
-                        # === PLATFORM HELP SECOND PASS ===
-                        from tools.platform_help import lookup_platform_help, log_help_query
-
-                        query = function_arguments.get('query', '') if isinstance(function_arguments, dict) else str(function_arguments)
-                        category = function_arguments.get('category') if isinstance(function_arguments, dict) else None
-                        help_locale = function_arguments.get('locale', 'en') if isinstance(function_arguments, dict) else 'en'
-                        english_query = function_arguments.get('english_query') if isinstance(function_arguments, dict) else None
-
-                        if not isinstance(query, str) or not query.strip():
-                            yield f"data: {orjson.dumps({'error_code': 'web_search_failed', 'error': 'Platform help query was empty'}).decode()}\n\n"
-                            return
-
-                        logger.info(f"[get_ai_response] - Platform help lookup (category={category})")
-                        logger.debug(f"[get_ai_response] - Platform help query: {query[:100]}")
-
-                        # 1. Determine user role for article filtering (live from DB, not JWT cache)
-                        role_cursor = await conn_ro.execute(
-                            "SELECT role_id FROM USERS WHERE id = ?", (current_user.id,)
+                            async for chunk in handle_function_call(
+                                function_name,
+                                function_arguments,
+                                api_messages,
+                                model,
+                                temperature,
+                                max_tokens,
+                                pre_tool_content,  # Text model generated before tool call
+                                conversation_id,
+                                current_user,
+                                request,
+                                initial_tool_input_tokens,
+                                initial_tool_output_tokens,
+                                initial_tool_total_tokens,
+                                None,
+                                user_id,
+                                machine,
+                                full_prompt,
+                                user_message,
+                                input_token_fallback=input_token_fallback,
+                                user_api_key=resolved_key,
+                                api_model=openrouter_model_id if pdf_redirect_active else None,
+                                pdf_error_metadata=pdf_error_metadata,
+                                prompt_id=prompt_id,
+                                watchdog_config=watchdog_config,
+                                watchdog_hint_active=watchdog_hint_active,
+                                watchdog_hint_eval_id=watchdog_hint_eval_id,
+                                llm_id=llm_id,
+                                byok=byok,
+                                reasoning_selection=reasoning_selection,
+                                pending_attachment_refs=pending_attachment_refs,
+                                strip_device_action_blocks=strip_device_action_blocks,
+                                billing_preflight_amount=billing_preflight_amount,
+                                billing_reservation_id=ai_reservation_id,
+                                billing_first_call_accumulated=bool(ai_reservation_id),
+                                billing_followup_hold_amount=additional_hold,
+                                tool_call=single_tool_call,
+                                application_tool_budget=application_tool_budget,
+                                provider_tools=provider_tools,
+                                api_func_override=(
+                                    api_func
+                                    if runtime_kind == "openai_realtime"
+                                    else None
+                                ),
+                                tool_loop=tool_loop,
+                            ):
+                                yield _tool_round_chunk(chunk)
+                            if tool_loop is not None and tool_loop.next_calls:
+                                # The follow-up that chose the next call(s) first extended
+                                # the hold by additional_hold.
+                                ai_reserved_maximum += additional_hold
+                    else:
+                        # === PARALLEL / BATCHED LOOKUP & REJECTED CALL FLOW ===
+                        tool_caps = (
+                            {
+                                "query_perplexity": MAX_NATIVE_SEARCH_ROUNDS,
+                                "search_scratchpad_history": MAX_SCRATCHPAD_SEARCH_ROUNDS,
+                                "lookup_platform_help": MAX_HELP_LOOKUP_CALLS,
+                            }
+                            if application_tool_context is None
+                            else None
                         )
-                        user_row = await role_cursor.fetchone()
-                        live_role_id = user_row['role_id'] if user_row else None
+                        round_base = tool_loop.rounds if tool_loop is not None else 0
+                        if tool_loop is not None:
+                            planned = tool_loop.plan_batch(
+                                collected_tool_calls,
+                                pre_tool_content,
+                                per_turn_limit=MAX_PARALLEL_TOOL_CALLS,
+                                tool_caps=tool_caps,
+                            )
+                        else:
+                            ephemeral_cap = (
+                                MAX_HELP_LOOKUP_CALLS
+                                if (not is_single_call and application_tool_context is None)
+                                else 1
+                            )
+                            planned = ToolLoop(ephemeral_cap).plan_batch(
+                                collected_tool_calls,
+                                pre_tool_content,
+                                per_turn_limit=min(MAX_PARALLEL_TOOL_CALLS, ephemeral_cap),
+                                tool_caps=tool_caps,
+                            )
 
-                        roles_cursor = await conn_ro.execute("SELECT id, role_name FROM USER_ROLES")
-                        role_rows = await roles_cursor.fetchall()
-                        role_map = {r['id']: r['role_name'].lower() for r in role_rows}
-                        user_role = role_map.get(live_role_id, 'customer')
+                        final_results: list[str | None] = [synth for _, synth in planned]
+                        for idx, rej_text in rejected_results.items():
+                            if final_results[idx] is None:
+                                final_results[idx] = rej_text
 
-                        # 2. Query the KB
+                        exec_indices = [
+                            idx for idx, res in enumerate(final_results) if res is None
+                        ]
+                        exec_names = {
+                            collected_tool_calls[idx]["name"] for idx in exec_indices
+                        }
+
+                        # Validate single-call empty queries immediately before extending holds
+                        if len(exec_indices) == 1 and is_single_call:
+                            only_tc = collected_tool_calls[exec_indices[0]]
+                            only_args = only_tc["arguments"]
+                            if only_tc["name"] == "query_perplexity":
+                                q = only_args.get("query", "") if isinstance(only_args, dict) else str(only_args)
+                                if not isinstance(q, str) or not q.strip():
+                                    logger.warning("[get_ai_response] - Perplexity second pass: empty query")
+                                    yield f"data: {orjson.dumps({'error_code': 'web_search_failed', 'error': 'Web search query was empty'}).decode()}\n\n"
+                                    return
+                            elif only_tc["name"] == "lookup_platform_help":
+                                q = only_args.get("query", "") if isinstance(only_args, dict) else str(only_args)
+                                if not isinstance(q, str) or not q.strip():
+                                    yield f"data: {orjson.dumps({'error_code': 'web_search_failed', 'error': 'Platform help query was empty'}).decode()}\n\n"
+                                    return
+
+                        has_paid_or_remote_exec = any(
+                            name == "query_perplexity" or name.startswith("app_http_")
+                            for name in exec_names
+                        )
+                        followup_hold_done = False
+                        if has_paid_or_remote_exec or not exec_indices:
+                            follow_up_error = await _extend_for_tool_follow_up()
+                            if follow_up_error:
+                                yield f"data: {orjson.dumps({'error': follow_up_error}).decode()}\n\n"
+                                return
+                            followup_hold_done = True
+
+                        # Pre-resolve shared read-only lookups once before concurrent execution
+                        help_user_role = "customer"
                         help_context = application_tool_context
                         help_tools = filtered_tools
-                        if help_context is not None:
-                            # Help may describe other tools, so refresh their
-                            # availability as well as the lookup tool's grant.
-                            help_context, help_tools = await application_tool_catalog(
-                                current_user.id, conversation_id, filtered_tools)
-                            if help_context is None or help_context.app_id != application_tool_context.app_id:
-                                raise EmbedError("application_scope_mismatch", 403)
-                        if stop_signals.get(conversation_id, False):
-                            return
-                        help_result, results_count, top_article = await lookup_platform_help(
-                            conn_ro, query, category, user_role, locale=help_locale, english_query=english_query,
-                            application_context=help_context,
-                            available_tools={tool['function']['name'] for tool in help_tools},
-                        )
+                        if "lookup_platform_help" in exec_names:
+                            role_cursor = await conn_ro.execute(
+                                "SELECT role_id FROM USERS WHERE id = ?", (current_user.id,)
+                            )
+                            user_row = await role_cursor.fetchone()
+                            live_role_id = user_row['role_id'] if user_row else None
+                            roles_cursor = await conn_ro.execute("SELECT id, role_name FROM USER_ROLES")
+                            role_rows = await roles_cursor.fetchall()
+                            role_map = {r['id']: r['role_name'].lower() for r in role_rows}
+                            help_user_role = role_map.get(live_role_id, 'customer')
+                            if help_context is not None:
+                                from integrations.embed.models import EmbedError
+                                help_context, help_tools = await application_tool_catalog(
+                                    current_user.id, conversation_id, filtered_tools
+                                )
+                                if help_context is None or help_context.app_id != application_tool_context.app_id:
+                                    raise EmbedError("application_scope_mismatch", 403)
 
-                        # 3. Log the query for gap analysis (fire-and-forget)
-                        asyncio.create_task(log_help_query(
-                            query, user_message, category, results_count, top_article,
-                            prompt_id
-                        ))
+                        http_deadline = None
+                        app_http_operation = None
+                        if any(name.startswith("app_http_") for name in exec_names):
+                            from integrations.applications.billing import (
+                                current_application_operation,
+                                revalidate_application_operation,
+                            )
+                            from integrations.embed.models import EmbedError
+                            if not await revalidate_user_billing(current_user.id, billing_preflight_amount):
+                                yield f"data: {orjson.dumps({'error': 'Insufficient balance'}).decode()}\n\n"
+                                return
+                            app_http_operation = current_application_operation(current_user.id)
+                            if app_http_operation is None:
+                                yield f"data: {orjson.dumps({'error': 'application_funding_required'}).decode()}\n\n"
+                                return
+                            try:
+                                await revalidate_application_operation(app_http_operation)
+                            except EmbedError as exc:
+                                yield f"data: {orjson.dumps({'error': exc.code}).decode()}\n\n"
+                                return
+                            http_deadline = asyncio.get_running_loop().time() + APPLICATION_HTTP_TIMEOUT_SECONDS
 
-                        # 4. Build the provider-native tool response messages.
+                        searching_emitted = False
+                        if "query_perplexity" in exec_names:
+                            searching_emitted = True
+                            yield f"data: {orjson.dumps({'searching': True}).decode()}\n\n"
+
+                        async def _run_batch_item(item_idx: int) -> str:
+                            tc = collected_tool_calls[item_idx]
+                            name = tc["name"]
+                            args = tc["arguments"]
+
+                            if name == "query_perplexity":
+                                from tools.perplexity import get_billed_perplexity_result
+                                query = args.get("query", "") if isinstance(args, dict) else str(args)
+                                if not isinstance(query, str) or not query.strip():
+                                    raise ValueError("Web search query was empty")
+                                logger.debug(f"[get_ai_response] - Perplexity query [{item_idx}]: {query[:100]}")
+                                result_text = await get_billed_perplexity_result(
+                                    query,
+                                    user_id=current_user.id,
+                                    prompt_id=prompt_id,
+                                )
+                                logger.info(f"[get_ai_response] - Perplexity result [{item_idx}] length: {len(result_text)}")
+                                return result_text
+
+                            if name == "lookup_platform_help":
+                                from tools.platform_help import log_help_query, lookup_platform_help
+                                query = args.get("query", "") if isinstance(args, dict) else str(args)
+                                category = args.get("category") if isinstance(args, dict) else None
+                                help_locale = args.get("locale", "en") if isinstance(args, dict) else "en"
+                                english_query = args.get("english_query") if isinstance(args, dict) else None
+                                if not isinstance(query, str) or not query.strip():
+                                    raise ValueError("Platform help query was empty")
+                                logger.info(f"[get_ai_response] - Platform help lookup [{item_idx}] (category={category})")
+                                avail_names = {tool['function']['name'] for tool in help_tools}
+                                if len(exec_indices) == 1:
+                                    help_res, results_count, top_article = await lookup_platform_help(
+                                        conn_ro, query, category, help_user_role,
+                                        locale=help_locale, english_query=english_query,
+                                        application_context=help_context,
+                                        available_tools=avail_names,
+                                    )
+                                else:
+                                    async with get_db_connection(readonly=True) as task_conn_ro:
+                                        help_res, results_count, top_article = await lookup_platform_help(
+                                            task_conn_ro, query, category, help_user_role,
+                                            locale=help_locale, english_query=english_query,
+                                            application_context=help_context,
+                                            available_tools=avail_names,
+                                        )
+                                asyncio.create_task(log_help_query(
+                                    query, user_message, category, results_count, top_article,
+                                    prompt_id,
+                                ))
+                                return help_res
+
+                            if name == "search_scratchpad_history":
+                                from chat.services.scratchpad import is_scratchpad_conversation
+                                from chat.services.scratchpad_search import lookup_scratchpad_history
+                                sp_args = args if isinstance(args, dict) else {}
+                                bound_sp = current_scratchpad_turn()
+                                active_tid = (
+                                    bound_sp.requested_thread_id
+                                    if (bound_sp is not None and bound_sp.conversation_id == conversation_id)
+                                    else None
+                                )
+                                try:
+                                    async with get_db_connection(readonly=True) as task_conn_ro:
+                                        if not await is_scratchpad_conversation(task_conn_ro, conversation_id):
+                                            lookup_result = {"ok": False, "error": "scratchpad_unavailable"}
+                                        else:
+                                            lookup_result = await lookup_scratchpad_history(
+                                                task_conn_ro,
+                                                user_id=user_id,
+                                                conversation_id=conversation_id,
+                                                current_thread_id=active_tid,
+                                                query=sp_args.get("query"),
+                                                thread_id=sp_args.get("thread_id"),
+                                                limit=sp_args.get("limit"),
+                                            )
+                                except Exception as exc:
+                                    logger.error(f"[search_scratchpad_history] Error [{item_idx}]: {exc}")
+                                    lookup_result = {"ok": False, "error": "scratchpad_search_failed"}
+                                return orjson.dumps(lookup_result).decode()
+
+                            if name.startswith("app_http_") and application_tool_context is not None:
+                                import hashlib
+                                from integrations.applications.http_tools import ApplicationHTTPToolService
+                                from integrations.applications.tools import _services as _app_tool_services
+                                from integrations.embed.models import EmbedError
+                                call_ref = tc.get("id") or f"round-{round_base + 1}-idx-{item_idx}"
+                                operation_id = hashlib.sha256(
+                                    (app_http_operation.operation_id + ":" + name + ":" + str(call_ref)).encode()
+                                ).hexdigest()
+                                try:
+                                    async with asyncio.timeout_at(http_deadline):
+                                        http_res = await ApplicationHTTPToolService(
+                                            await _app_tool_services()
+                                        ).run_http_tool(
+                                            application_tool_context, name, args, operation_id,
+                                            principal=getattr(current_user, "embed_principal", None),
+                                        )
+                                except TimeoutError:
+                                    http_res = {
+                                        "ok": False,
+                                        "error_code": "tool_operation_ambiguous",
+                                        "instruction": "Explain that the operation could not be confirmed. Do not claim success or repeat it.",
+                                    }
+                                except EmbedError as exc:
+                                    http_res = {
+                                        "ok": False,
+                                        "error_code": exc.code,
+                                        "instruction": "Explain that the operation could not be confirmed. Do not claim success or repeat it.",
+                                    }
+                                return orjson.dumps(http_res).decode()
+
+                            raise ValueError(f"Unsupported parallel tool '{name}'")
+
+                        if exec_indices:
+                            if stop_signals.get(conversation_id, False):
+                                if searching_emitted:
+                                    yield f"data: {orjson.dumps({'searching': False}).decode()}\n\n"
+                                return
+                            if len(exec_indices) == 1:
+                                try:
+                                    outcomes = [await _run_batch_item(exec_indices[0])]
+                                except Exception as exc:
+                                    outcomes = [exc]
+                            else:
+                                outcomes = await asyncio.gather(
+                                    *(_run_batch_item(idx) for idx in exec_indices),
+                                    return_exceptions=True,
+                                )
+
+                            if stop_signals.get(conversation_id, False):
+                                if searching_emitted:
+                                    yield f"data: {orjson.dumps({'searching': False}).decode()}\n\n"
+                                return
+
+                            # Re-raise turn-fatal control exceptions immediately
+                            for outcome in outcomes:
+                                if isinstance(outcome, (StaleChannelTurnError, ApplicationRuntimeError)):
+                                    if searching_emitted:
+                                        yield f"data: {orjson.dumps({'searching': False}).decode()}\n\n"
+                                    raise outcome
+
+                            billing_failure = next(
+                                (o for o in outcomes if isinstance(o, (InsufficientBalanceError, BillingReservationError))),
+                                None,
+                            )
+                            all_failed = all(isinstance(o, Exception) for o in outcomes)
+                            if billing_failure is not None or all_failed:
+                                first_err = billing_failure or next(o for o in outcomes if isinstance(o, Exception))
+                                first_idx = exec_indices[outcomes.index(first_err)]
+                                failed_name = collected_tool_calls[first_idx]["name"]
+                                logger.error(f"[get_ai_response] - Tool '{failed_name}' failed: {first_err}")
+                                if searching_emitted:
+                                    yield f"data: {orjson.dumps({'searching': False}).decode()}\n\n"
+                                if failed_name == "query_perplexity":
+                                    yield f"data: {orjson.dumps({'error': f'Web search failed: {first_err}'}).decode()}\n\n"
+                                else:
+                                    yield f"data: {orjson.dumps({'error': f'Tool {failed_name} failed: {first_err}'}).decode()}\n\n"
+                                return
+
+                            for item_idx, outcome in zip(exec_indices, outcomes):
+                                if isinstance(outcome, Exception):
+                                    failed_name = collected_tool_calls[item_idx]["name"]
+                                    logger.warning(f"[get_ai_response] - Partial batch failure for '{failed_name}' [{item_idx}]: {outcome}")
+                                    final_results[item_idx] = orjson.dumps({
+                                        "ok": False,
+                                        "error_code": "web_search_failed" if failed_name == "query_perplexity" else "tool_failed",
+                                        "instruction": (
+                                            "This lookup failed and returned no data. Do not claim it succeeded; "
+                                            "answer using the other results and note what could not be checked."
+                                        ),
+                                    }).decode()
+                                else:
+                                    final_results[item_idx] = outcome
+
+                        if searching_emitted:
+                            yield f"data: {orjson.dumps({'searching': False}).decode()}\n\n"
+
+                        resolved_results = [str(r or "") for r in final_results]
+                        if tool_loop is not None and resolved_results:
+                            resolved_results[-1] = attach_tool_budget_notice(
+                                resolved_results[-1],
+                                used=tool_loop.rounds,
+                                max_calls=tool_loop.max_rounds,
+                                remaining=tool_loop.remaining(),
+                            )
+
                         if application_tool_budget is not None:
-                            api_messages[:] = application_tool_budget.result_messages(help_result)
+                            api_messages[:] = application_tool_budget.result_messages(
+                                resolved_results[0] if is_single_call else resolved_results
+                            )
                         else:
-                            _build_tool_response_messages(api_messages, collected_tool_call, help_result, machine)
+                            _build_tool_batch_response_messages(
+                                api_messages,
+                                collected_tool_calls,
+                                resolved_results,
+                                machine,
+                                turn_metadata=None if is_single_call else collected_turn_metadata,
+                            )
 
-                        # 5. Answer, chain another call, or close the bound Live session.
-                        follow_up_error = await _extend_for_tool_follow_up()
-                        if follow_up_error:
-                            yield f"data: {orjson.dumps({'error': follow_up_error}).decode()}\n\n"
-                            return
+                        if not followup_hold_done:
+                            follow_up_error = await _extend_for_tool_follow_up()
+                            if follow_up_error:
+                                yield f"data: {orjson.dumps({'error': follow_up_error}).decode()}\n\n"
+                                return
+
                         if pre_tool_content:
                             yield "data: " + orjson.dumps({'content': '\n\n'}).decode() + "\n\n"
-                        async for chunk in _stream_lookup_follow_up():
-                            yield _tool_round_chunk(chunk)
 
-                    else:
-                        # === EXISTING FLOW for all other tools ===
-                        async for chunk in handle_function_call(
-                            function_name,
-                            function_arguments,
-                            api_messages,
-                            model,
-                            temperature,
-                            max_tokens,
-                            pre_tool_content,  # Text Claude generated before tool call
-                            conversation_id,
-                            current_user,
-                            request,
-                            initial_tool_input_tokens,
-                            initial_tool_output_tokens,
-                            initial_tool_total_tokens,
-                            None,
-                            user_id,
-                            machine,
-                            full_prompt,
-                            user_message,
-                            input_token_fallback=input_token_fallback,
-                            user_api_key=resolved_key,
-                            api_model=openrouter_model_id if pdf_redirect_active else None,
-                            pdf_error_metadata=pdf_error_metadata,
-                            prompt_id=prompt_id,
-                            watchdog_config=watchdog_config,
-                            watchdog_hint_active=watchdog_hint_active,
-                            watchdog_hint_eval_id=watchdog_hint_eval_id,
-                            llm_id=llm_id,
-                            byok=byok,
-                            reasoning_selection=reasoning_selection,
-                            pending_attachment_refs=pending_attachment_refs,
-                            strip_device_action_blocks=strip_device_action_blocks,
-                            billing_preflight_amount=billing_preflight_amount,
-                            billing_reservation_id=ai_reservation_id,
-                            billing_first_call_accumulated=bool(ai_reservation_id),
-                            billing_followup_hold_amount=additional_hold,
-                            tool_call=collected_tool_call,
-                            application_tool_budget=application_tool_budget,
-                            provider_tools=provider_tools,
-                            api_func_override=(
-                                api_func
-                                if runtime_kind == "openai_realtime"
-                                else None
-                            ),
-                            tool_loop=tool_loop,
-                        ):
+                        async for chunk in _stream_lookup_follow_up(http_deadline=http_deadline):
                             yield _tool_round_chunk(chunk)
-                        if tool_loop is not None and tool_loop.next_call is not None:
-                            # The follow-up that chose the next call first extended
-                            # the hold by additional_hold.
-                            ai_reserved_maximum += additional_hold
 
                     if tool_loop is None:
                         break
-                    collected_tool_call, pre_tool_content = tool_loop.take_next()
+                    collected_tool_calls, collected_turn_metadata, pre_tool_content = tool_loop.take_next_batch()
                     if stop_signals.get(conversation_id, False):
                         # Stop ends the chain; the reply keeps what it produced.
-                        collected_tool_call = None
+                        collected_tool_calls = []
                     tool_call_input_fallback = second_input_tokens
 
     except ApplicationRuntimeError as exc:

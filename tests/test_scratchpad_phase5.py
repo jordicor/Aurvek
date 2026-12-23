@@ -121,6 +121,7 @@ def _render_chat_template(*, presentation: str = "native", admin_view: bool = Fa
         "max_api_image_size_mb": 10,
         "max_chat_image_dimension": 2048,
         "attachment_upload_chunk_size_bytes": 1048576,
+        "max_text_files_per_message": 10,
         "user_id": 1,
         "bot_profile_picture": "",
         "bot_profile_picture_128": "",

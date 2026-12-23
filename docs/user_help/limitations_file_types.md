@@ -1,6 +1,6 @@
 ---
 id: limitations_file_types
-title: Supported file types and upload limits
+title: "How many files can I attach and which formats are supported?"
 category: limitations
 keywords:
   - file
@@ -20,27 +20,32 @@ keywords:
   - adjunto
   - text file
   - code file
+  - "maximum attachments"
+  - "how many files"
+  - "per message limit"
+  - "text files"
+  - "TXT"
+  - "file size"
+  - "images"
+  - "PDF pages"
 required_role: public
 tool_visible: true
 approval_status: approved
-last_reviewed: 2026-09-03
+last_reviewed: 2026-12-23
 ---
 
 ## Short answer
 
-Aurvek accepts supported images, PDFs, and plain-text or source-code files as chat attachments. Word documents, office spreadsheets, audio, video, and archives are not accepted. Uploads must also be enabled for your account and conversation.
+You can send **up to 16 attachments per message**. Within that total you can include at most **10 distinct text or code files, 10 images and 3 PDFs**. For example, 10 TXT files, 3 images and 3 PDFs use all 16 slots.
 
 ## Notes
 
-- **Accepted file types.** Common images, PDFs, and plain-text formats including TXT, Markdown, CSV, JSON, XML, HTML, Python, JavaScript/TypeScript, CSS, SQL, YAML, configuration files, logs, shell scripts, and common source-code extensions.
-- **Image limits.** Up to 10 images per message, under 20 MB each before automatic processing, and no more than 50 megapixels. Aurvek tries to reduce eligible images to the provider's input limit and rejects them if it cannot.
-- **PDF limits.** Up to 3 PDFs per message, under 25 MB each, with a processing limit of 1,000 pages per message.
-- **Text/code limits.** Up to 3 text or code files per message, under 2 MB each.
-- **Combined limit.** Up to 16 attachments when combining the maximum allowed groups.
-- **Clipboard paste.** You can paste images directly from your clipboard. Other clipboard content types are not supported.
-- **Provider notes.** xAI (Grok) auto-converts WebP to JPEG. PDFs with GPT/xAI route through OpenRouter automatically.
-- **Permission required.** File uploads are an account-level permission. If the upload button is missing, contact your administrator.
-- **Mode restrictions.** File attachments are not supported in Multi-AI or GranSabio mode.
+- **Text and code.** Up to 2 MiB each. Supported formats include TXT, Markdown, CSV, JSON, XML, HTML, Python, JavaScript, TypeScript, CSS, SQL, YAML, configuration files, logs and shell scripts. Pasting at least 5,000 characters at once creates a TXT that counts toward both limits. Identical text in a draft counts once.
+- **Images.** Up to 20 MiB and 50 megapixels each before processing. You can paste images directly. Aurvek rejects images it cannot reduce to the provider's limit.
+- **PDFs.** Up to 25 MiB each and 1,000 pages in total, including earlier PDFs still in context. Select a page range if needed. Providers may impose lower limits.
+- Word documents, office spreadsheets, audio, video and archives are unsupported.
+- With xAI (Grok), WebP is converted to JPEG. PDFs with GPT or xAI go through OpenRouter.
+- Your account and chat must allow uploads and the model must support the format. Contact your administrator if the button is missing. Multi-AI and GranSabio accept text only.
 
 ## Related
 

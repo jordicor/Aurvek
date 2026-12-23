@@ -25,14 +25,17 @@ from billing.usage_reservations import (
 from ai_runtime.attachments.pdf import (
     _estimate_pdf_input_tokens_for_preflight,
     _extract_pdf_metadata_from_context_messages,
-    _messages_have_saved_pdfs,
     _pdf_upload_too_large_payload,
 )
 from ai_runtime.memory.context import _context_messages_for_memory_provider, _resolve_memory_context
 from ai_runtime.billing import assert_billable_claude_system_key
 from ai_runtime.config import _model_output_cap
-from ai_runtime.context.formatting import _format_messages_for_provider, flatten_multi_ai_context, parse_stored_message
-from ai_runtime.context.history import apply_no_memory_context_budget
+from ai_runtime.context.formatting import _format_messages_for_provider
+from ai_runtime.context.history import (
+    apply_no_memory_context_budget, deduplicate_history_attachments, expand_history_text_files,
+    local_history_limits, read_chat_history,
+)
+from ai_runtime.context.history_time import history_zone, time_guidance
 from ai_runtime.context.message_provenance import (
     merge_internal_turn_context,
     prepare_trusted_history_context,
@@ -50,11 +53,9 @@ from ai_runtime.persistence.messages import (
 from chat.services.annotations import (
     build_annotations_system_instruction,
     context_messages_have_annotations,
-    deserialize_annotations,
     extract_annotation_preview_text,
     format_message_with_annotations,
     has_annotations_column,
-    inject_annotations_into_context_message,
     parse_and_validate_annotations,
     serialize_annotations,
 )
@@ -179,7 +180,6 @@ async def _run_single_ai(
     temperature: float = 0.7,
     input_token_fallback: int = 0,
     pdf_error_metadata: dict | None = None,
-    apply_no_memory_limit: bool = False,
 ):
     """Run a single AI model and put results into the shared queue.
 
@@ -198,21 +198,7 @@ async def _run_single_ai(
     provider_error = None
 
     try:
-        system_prompt, context_messages = await prepare_trusted_history_context(
-            system_prompt,
-            context_messages,
-        )
-
-        if apply_no_memory_limit:
-            context_messages = await apply_no_memory_context_budget(
-                context_messages,
-                llm_id=llm_id,
-                prompt_id=prompt_id,
-                full_prompt=system_prompt,
-                current_message=user_message,
-            )
-
-        if machine in ("GPT", "xAI") and _messages_have_saved_pdfs(context_messages):
+        if machine in ("GPT", "xAI") and pdf_error_metadata:
             pdf_redirect_active = True
             provider_machine = "OpenRouter"
             api_model = OPENROUTER_MODEL_MAP.get(
@@ -488,8 +474,10 @@ async def process_multi_ai_message(
                       p.allowed_llms,
                       COALESCE(p.force_web_search, 0) AS force_web_search,
                       COALESCE(p.gransabio_enabled, 0) AS gransabio_enabled,
-                      COALESCE(c.is_incognito, 0) AS is_incognito
+                      COALESCE(c.is_incognito, 0) AS is_incognito,
+                      u.chat_time_context_enabled, u.timezone_name
                FROM CONVERSATIONS c
+               LEFT JOIN USERS u ON u.id = c.user_id
                LEFT JOIN USER_DETAILS ud ON ud.user_id = c.user_id
                LEFT JOIN PROMPTS p ON p.id = COALESCE(c.role_id, ud.current_prompt_id)
                WHERE c.id = ?""",
@@ -526,6 +514,8 @@ async def process_multi_ai_message(
         force_web_search,
         gransabio_enabled,
         conversation_incognito,
+        time_enabled,
+        timezone_name,
     ) = conv_row
     conversation_incognito = bool(conversation_incognito)
 
@@ -670,10 +660,11 @@ async def process_multi_ai_message(
             return
 
     # --- 2. Load context (once) ---
-    context_months = 2
-    start_date = (
-        datetime.now(timezone.utc) - timedelta(days=context_months * 30)
-    ).strftime("%Y-%m-%d %H:%M:%S.%f")
+    limits = await local_history_limits(
+        current_user.id, prompt_id, model_ids,
+        specialized=bool(gransabio_enabled) or channel_context.application is not None,
+    )
+    read_limit = max(limits.values()) if limits else None
     watchdog_config = None
     watchdog_hint_active = False
     watchdog_hint_eval_id = None
@@ -692,7 +683,7 @@ async def process_multi_ai_message(
         multi_ai_model_ids=model_ids,
     )
     multi_warmup_snapshot = get_warmup_snapshot(multi_warmup_key)
-    context_messages_dicts = _copy_warmup_context_messages(multi_warmup_snapshot)
+    context_messages_dicts = _copy_warmup_context_messages(multi_warmup_snapshot, read_limit)
     if context_messages_dicts is not None:
         mark_warmup_consumed()
         logger.debug(
@@ -842,34 +833,10 @@ async def process_multi_ai_message(
             yield f"data: {orjson.dumps({'error_code': 'persistence_error', 'error': 'Annotations storage is not initialized yet.'}).decode()}\n\n"
             return
         if context_messages_dicts is None:
-            annotations_select = (
-                "annotations_json"
-                if annotations_col_exists
-                else "NULL AS annotations_json"
+            context_messages_dicts = await read_chat_history(
+                conn_ro, conversation_id, max_tokens=read_limit, annotations_available=annotations_col_exists,
             )
-            cursor = await conn_ro.execute(
-                f"""SELECT id, message, type, {annotations_select} FROM messages
-                   WHERE conversation_id = ? AND date >= ?
-                   ORDER BY id ASC, date ASC""",
-                (conversation_id, start_date),
-            )
-            context_rows = await cursor.fetchall()
-            context_messages_dicts = []
-            for row in context_rows:
-                parsed_msg = parse_stored_message(custom_unescape(row[1]))
-                row_anns = row[3] if row[2] == "user" else None
-                has_row_anns = bool(deserialize_annotations(row_anns))
-                if has_row_anns:
-                    parsed_msg = inject_annotations_into_context_message(parsed_msg, row_anns)
-                context_messages_dicts.append(
-                    {
-                        "id": int(row[0]),
-                        "message": parsed_msg,
-                        "type": row[2],
-                        "has_annotations": has_row_anns,
-                    }
-                )
-            context_messages_dicts = flatten_multi_ai_context(context_messages_dicts)
+        await deduplicate_history_attachments(conn_ro, context_messages_dicts, current_user.id, conversation_id)
 
         annotations_instruction = build_annotations_system_instruction(
             has_current_annotations=bool(parsed_annotations),
@@ -939,29 +906,51 @@ async def process_multi_ai_message(
     if should_surface_memory_health(memory_health):
         yield f"data: {orjson.dumps({'type': 'memory_health', 'memory_health': memory_health}).decode()}\n\n"
     apply_no_memory_limit = channel_context.application is not None or memory_decision.provider == "none"
-    billing_system_prompt, billing_context_messages = (
-        await prepare_trusted_history_context(
-            system_prompt,
-            context_messages_dicts,
+    prompt_without_history = system_prompt
+    time_zone = None
+    turn_time = datetime.now(timezone.utc)
+    if limits is not None and context_messages_dicts:
+        context_messages_dicts = await expand_history_text_files(
+            context_messages_dicts, current_user, conversation_id, read_limit,
         )
-    )
-    context_pdf_error_metadata = _extract_pdf_metadata_from_context_messages(context_messages_dicts)
-    context_pdf_pages = int((context_pdf_error_metadata or {}).get("pages") or 0)
-    context_pdf_count = int((context_pdf_error_metadata or {}).get("pdf_count") or 0)
-    if context_pdf_error_metadata:
-        context_pdf_error_metadata["current_pdf_count"] = 0
-        context_pdf_error_metadata["context_pdf_count"] = context_pdf_count
-        context_pdf_error_metadata["range_retry_available"] = False
-    if context_pdf_pages > MAX_PDF_PAGES:
-        payload = _pdf_upload_too_large_payload(
-            f'PDF page total exceeds {MAX_PDF_PAGES} page limit ({context_pdf_pages} pages in conversation context)',
-            current_pdf_count=0,
-            current_pages=0,
-            context_pdf_count=context_pdf_count,
-            context_pages=context_pdf_pages,
-        )
-        yield f"data: {orjson.dumps(payload).decode()}\n\n"
-        return
+        if time_enabled and memory_decision.provider == "none":
+            time_zone = history_zone(timezone_name)
+            system_prompt = merge_internal_turn_context(system_prompt, time_guidance(time_zone, turn_time))
+    system_prompt, shared_history = await prepare_trusted_history_context(system_prompt, context_messages_dicts)
+    model_output_caps = {}
+    model_output_fallbacks = {}
+    for mid in model_ids:
+        cap, fallback_used = _model_output_cap(llm_infos[mid].get("max_output_tokens"))
+        model_output_caps[mid] = cap
+        model_output_fallbacks[mid] = fallback_used
+
+    shared_model_output_cap = min(model_output_caps.values())
+    # Route, price and send exactly the same selection for each model.
+    history_by_model = {}
+    pdf_by_model = {}
+    for mid in model_ids:
+        info = llm_infos[mid]
+        history = shared_history
+        if apply_no_memory_limit:
+            history = await apply_no_memory_context_budget(
+                history, llm_id=mid, prompt_id=prompt_id, full_prompt=system_prompt,
+                current_message=llm_user_message, model_info=info, output_tokens=shared_model_output_cap,
+                history_limit=limits[mid] if limits is not None else None,
+                machine=info["machine"] if limits is not None else None,
+                time_zone=time_zone, now=turn_time,
+            )
+        history_by_model[mid] = history
+        pdf = _extract_pdf_metadata_from_context_messages(history)
+        if pdf:
+            pdf.update(current_pdf_count=0, context_pdf_count=pdf["pdf_count"], range_retry_available=False)
+            if pdf["pages"] > MAX_PDF_PAGES:
+                payload = _pdf_upload_too_large_payload(
+                    f'PDF page total exceeds {MAX_PDF_PAGES} page limit ({pdf["pages"]} pages in conversation context)',
+                    current_pdf_count=0, context_pdf_count=pdf["pdf_count"], context_pages=pdf["pages"],
+                )
+                yield f"data: {orjson.dumps(payload).decode()}\n\n"
+                return
+        pdf_by_model[mid] = pdf
 
     # --- 4. Chat name generation (once) ---
     updated_chat_name = None
@@ -1014,7 +1003,7 @@ async def process_multi_ai_message(
             continue
         provider_for_key = (
             "OpenRouter"
-            if context_pdf_pages > 0 and info["machine"] in ("GPT", "xAI")
+            if pdf_by_model[mid] and info["machine"] in ("GPT", "xAI")
             else info["machine"]
         )
         resolved_key, use_system = resolve_api_key_for_provider(
@@ -1051,43 +1040,15 @@ async def process_multi_ai_message(
     billing_availability = await get_user_billing_availability(current_user.id)
     current_balance = billing_availability["available"]
     billing_preflight_amount = 0.0
-    model_output_caps = {}
-    model_output_fallbacks = {}
+    input_tokens_est_by_model = {}
+    input_usage_fallback_by_model = {}
     for mid in model_ids:
-        cap, fallback_used = _model_output_cap(llm_infos[mid].get("max_output_tokens"))
-        model_output_caps[mid] = cap
-        model_output_fallbacks[mid] = fallback_used
-    shared_model_output_cap = min(model_output_caps.values()) if model_output_caps else int(MAX_TOKENS)
-
-    # Estimate max_tokens based on the SUM of costs across all selected models.
-    # This is conservative and prevents partial billing failures at commit time.
-    input_tokens_est_base = max(
-        estimate_message_tokens(llm_user_message),
-        estimate_structured_billing_tokens(
-            billing_system_prompt,
-            billing_context_messages,
-            llm_user_message,
-        ),
-    )
-    input_tokens_est_by_model = {
-        mid: input_tokens_est_base + _estimate_pdf_input_tokens_for_preflight(
-            context_pdf_pages,
-            llm_infos[mid].get("machine"),
-        )
-        for mid in model_ids
-    }
-    input_usage_fallback_base = estimate_structured_usage_tokens(
-        billing_system_prompt,
-        billing_context_messages,
-        llm_user_message,
-    )
-    input_usage_fallback_by_model = {
-        mid: input_usage_fallback_base + _estimate_pdf_input_tokens_for_preflight(
-            context_pdf_pages,
-            llm_infos[mid].get("machine"),
-        )
-        for mid in model_ids
-    }
+        pages = (pdf_by_model[mid] or {}).get("pages", 0)
+        pdf_tokens = _estimate_pdf_input_tokens_for_preflight(pages, llm_infos[mid]["machine"])
+        material = (system_prompt if history_by_model[mid] else prompt_without_history,
+                    history_by_model[mid], llm_user_message)
+        input_tokens_est_by_model[mid] = estimate_structured_billing_tokens(*material) + pdf_tokens
+        input_usage_fallback_by_model[mid] = estimate_structured_usage_tokens(*material) + pdf_tokens
 
     async with get_db_connection(readonly=True) as conn_ro:
         placeholders = ",".join("?" for _ in model_ids)
@@ -1268,7 +1229,7 @@ async def process_multi_ai_message(
 
     for mid in model_ids:
         info = llm_infos[mid]
-        messages_copy = [msg.copy() for msg in context_messages_dicts]
+        messages_copy = [msg.copy() for msg in history_by_model[mid]]
 
         task = asyncio.create_task(
             _run_single_ai(
@@ -1277,7 +1238,7 @@ async def process_multi_ai_message(
                 llm_info=info,
                 context_messages=messages_copy,
                 user_message=llm_user_message,
-                system_prompt=system_prompt,
+                system_prompt=system_prompt if messages_copy else prompt_without_history,
                 conversation_id=conversation_id,
                 current_user=current_user,
                 request=request,
@@ -1286,12 +1247,8 @@ async def process_multi_ai_message(
                 user_api_key=resolved_keys.get(mid),
                 prompt_id=prompt_id,
                 temperature=0.7,
-                input_token_fallback=input_usage_fallback_by_model.get(
-                    mid,
-                    input_usage_fallback_base,
-                ),
-                pdf_error_metadata=context_pdf_error_metadata,
-                apply_no_memory_limit=apply_no_memory_limit,
+                input_token_fallback=input_usage_fallback_by_model[mid],
+                pdf_error_metadata=pdf_by_model[mid],
             )
         )
         tasks[mid] = task

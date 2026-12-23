@@ -1,6 +1,6 @@
 ---
 id: limitations_file_types
-title: "Tipos de archivo compatibles y límites de subida"
+title: "Cuántos archivos se pueden adjuntar y qué formatos se admiten"
 category: limitations
 keywords:
   - "archivo"
@@ -13,29 +13,34 @@ keywords:
   - "adjunto"
   - "texto"
   - "código"
+  - "máximo de adjuntos"
+  - "cuántos archivos"
+  - "límite por mensaje"
+  - "archivos de texto"
+  - "TXT"
+  - "tamaño máximo"
+  - "imágenes"
+  - "páginas PDF"
 required_role: public
 tool_visible: true
 approval_status: approved
-last_reviewed: 2026-09-03
+last_reviewed: 2026-12-23
 locale: es
-base_source_hash: 6b207a41121e1dbaf8d1aae712481d6f0c45c0f94500a2340aed5d426f15012d
+base_source_hash: 0149629119749ffba4bb82df20fd4d76a3db4b6916fcd18c57ea87980e7179aa
 ---
 
 ## Respuesta breve
 
-Aurvek acepta como adjuntos imágenes, PDF y archivos de texto o código compatibles. No acepta documentos Word, hojas de cálculo ofimáticas, audio, vídeo ni archivos comprimidos. Las subidas también deben estar activadas para tu cuenta y conversación.
+Puedes enviar **hasta 16 adjuntos por mensaje**. Dentro de ese total caben como máximo **10 archivos de texto o código distintos, 10 imágenes y 3 PDF**. Por ejemplo, 10 TXT, 3 imágenes y 3 PDF ya ocupan las 16 plazas.
 
 ## Notas
 
-- **Tipos admitidos:** imágenes comunes, PDF y texto plano como TXT, Markdown, CSV, JSON, XML, HTML, Python, JavaScript/TypeScript, CSS, SQL, YAML, configuración, registros, scripts de shell y extensiones de código habituales.
-- **Imágenes:** hasta 10 por mensaje, menos de 20 MB cada una antes del procesamiento y no más de 50 megapíxeles. Aurvek intenta reducirlas al límite del proveedor y las rechaza si no puede.
-- **PDF:** hasta 3 por mensaje, menos de 25 MB cada uno y 1.000 páginas procesadas por mensaje.
-- **Texto/código:** hasta 3 archivos por mensaje, de menos de 2 MB cada uno.
-- **Total:** hasta 16 adjuntos al combinar los máximos.
-- Puedes pegar imágenes del portapapeles, pero no otros tipos.
-- xAI (Grok) convierte WebP a JPEG. Los PDF con GPT/xAI se enrutan automáticamente por OpenRouter.
-- La subida es un permiso de cuenta; si falta el botón, contacta con el administrador.
-- Multi-IA y GranSabio no admiten archivos.
+- **Texto y código.** Hasta 2 MiB por archivo. Se admiten TXT, Markdown, CSV, JSON, XML, HTML, Python, JavaScript, TypeScript, CSS, SQL, YAML, configuraciones, registros y scripts de shell, entre otros. Si pegas al menos 5.000 caracteres de una sola vez, se crea un TXT que cuenta para ambos límites. Repetir el mismo contenido en el borrador solo cuenta una vez.
+- **Imágenes.** Hasta 20 MiB y 50 megapíxeles por imagen antes del procesamiento. Puedes pegarlas directamente. Si Aurvek no logra reducirlas al límite del proveedor, las rechaza.
+- **PDF.** Hasta 25 MiB por archivo y 1.000 páginas en total, incluidas las de los PDF anteriores que sigan en el contexto. Si te pasas, elige un intervalo de páginas. El proveedor puede imponer un límite menor.
+- Word, hojas de cálculo ofimáticas, audio, vídeo y archivos comprimidos quedan fuera de los formatos admitidos.
+- Con xAI (Grok), WebP se convierte en JPEG. Los PDF con GPT o xAI se procesan a través de OpenRouter.
+- La cuenta y el chat deben permitir adjuntos y el modelo debe admitir el formato. Si falta el botón, consulta al administrador. Multi-IA y GranSabio solo admiten texto.
 
 ## Relacionado
 

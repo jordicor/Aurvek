@@ -8,6 +8,7 @@ from common import (
     AVATAR_TOKEN_EXPIRE_HOURS,
     CLOUDFLARE_BASE_URL,
     MAX_API_IMAGE_SIZE_MB,
+    MAX_TEXT_FILES_PER_MESSAGE,
     MAX_CHAT_IMAGE_DIMENSION,
     READONLY_MODE,
     _get_marketplace_template_flags,
@@ -26,6 +27,7 @@ from save_images import generate_img_token
 from chat.services.attachment_uploads import ATTACHMENT_UPLOAD_CHUNK_SIZE_BYTES
 from chat.services.avatar_urls import get_signed_bot_avatar_urls
 from chat.services.deletion import purge_stale_incognito_conversations_for_user
+from chat.services.folders import list_chat_folders
 from chat.services.privacy import ensure_conversation_privacy_schema
 from chat.services.conversation_channels import (
     channel_summary_with_legacy,
@@ -258,34 +260,7 @@ async def handle_get_request(request, user_id, current_user, conn, admin_view=Fa
         # platform model that still requires an API key.
         can_send_messages = not (requires_own_keys and not has_own_keys)
 
-        await cursor.execute(
-            f"""
-            SELECT cf.id, cf.name, cf.color, cf.created_at, cf.updated_at,
-                   COUNT(c.id) as conversation_count
-            FROM CHAT_FOLDERS cf
-            LEFT JOIN CONVERSATIONS c
-              ON cf.id = c.folder_id
-             AND COALESCE(c.hidden_from_history, 0) = 0
-             AND COALESCE(c.is_scratchpad, 0) = 0
-             {application_exclude}
-            WHERE cf.user_id = ?
-            GROUP BY cf.id, cf.name, cf.color, cf.created_at, cf.updated_at
-            ORDER BY cf.created_at ASC
-            """,
-            (effective_user_id,),
-        )
-        folders_rows = await cursor.fetchall()
-        chat_folders = [
-            {
-                "id": row[0],
-                "name": row[1],
-                "color": row[2],
-                "created_at": row[3],
-                "updated_at": row[4],
-                "conversation_count": row[5],
-            }
-            for row in folders_rows
-        ]
+        chat_folders = await list_chat_folders(cursor, effective_user_id, blocked_ids)
 
         initial_ext_conversations = []
         initial_ext_exclude = ""
@@ -446,6 +421,7 @@ async def handle_get_request(request, user_id, current_user, conn, admin_view=Fa
             "max_api_image_size_mb": MAX_API_IMAGE_SIZE_MB,
             "max_chat_image_dimension": MAX_CHAT_IMAGE_DIMENSION,
             "attachment_upload_chunk_size_bytes": ATTACHMENT_UPLOAD_CHUNK_SIZE_BYTES,
+            "max_text_files_per_message": MAX_TEXT_FILES_PER_MESSAGE,
             "marketplace": _get_marketplace_template_flags(),
             "telephony_csrf_token": ensure_csrf_token(request),
         }

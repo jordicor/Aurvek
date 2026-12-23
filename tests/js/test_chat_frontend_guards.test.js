@@ -12,7 +12,7 @@ const foldersPath = path.join(repoRoot, 'data/static/js/chat/folders.js');
 const chatTemplatePath = path.join(repoRoot, 'templates/chat/chat.html');
 const { createRuntime: createI18n } = require('../../data/static/js/common/i18n.js');
 function createChatContext(context) {
-    const domains = ['common', 'chat', 'chat_widgets', 'chat_ui'];
+    const domains = ['common', 'chat', 'chat_widgets', 'chat_ui', 'chat_errors'];
     const resources = Object.fromEntries(domains.map(domain => [domain,
         JSON.parse(fs.readFileSync(path.join(repoRoot, 'locales/en', domain + '.json'), 'utf8'))]));
     context.window ||= {};
@@ -314,6 +314,33 @@ test('bot avatars keep their exact signed URLs for prompt info and voice calls',
     assert.equal(assignmentContext.botProfilePictureFullsize, '');
 });
 
+test('day labels follow local calendar dates and merge across history pages', () => {
+    const context = createChatContext({ document: { createElement: tag => new FakeElement(tag) } });
+    vm.runInContext(extract(fs.readFileSync(chatPath, 'utf8'),
+        'function localChatDay(', 'function observeLiveChatDays('), context);
+    const today = new Date(2026, 0, 2, 0, 5);
+    const yesterday = new Date(2026, 0, 1, 23, 55);
+    assert.equal(context.chatDayLabel(today, today), 'Today');
+    assert.equal(context.chatDayLabel(yesterday, today), 'Yesterday');
+    assert.equal(context.chatDayLabel(new Date(2025, 11, 31), today), 'Wednesday');
+    assert.equal(context.chatDayLabel(new Date(2025, 11, 26), today), 'December 26, 2025');
+
+    const message = date => Object.assign(new FakeElement('div'), {
+        _chatDate: date,
+        before(node) { this.parentElement.insertBefore(node, this); },
+    });
+    const recent = new FakeElement('div');
+    const first = recent.appendChild(message(yesterday));
+    recent.appendChild(message(today));
+    context.renderChatDays(recent);
+    assert.equal(recent.children.length, 4);
+    const older = new FakeElement('div');
+    older.appendChild(message(yesterday));
+    context.renderChatDays(older, first);
+    assert.deepEqual([...older.children, ...recent.children].map(node => node.tagName),
+        ['time', 'div', 'div', 'time', 'div']);
+});
+
 test('paginated history shows the prompt card only at the beginning and preserves the scroll anchor', async () => {
     const source = fs.readFileSync(chatPath, 'utf8');
     const messagesContainer = new FakeElement('div');
@@ -553,7 +580,7 @@ test('bookmarks has one click handler and response-local deduplication', () => {
     assert.match(source, /activeBookmarksLoad === loadState/);
 });
 
-test('removing sent attachment A preserves attachment B and its preview', () => {
+test('removing or restoring sent attachment A preserves attachment B and its preview', () => {
     const source = fs.readFileSync(fileHandlingPath, 'utf8');
     const fileA = { name: 'a.pdf' };
     const fileB = { name: 'b.pdf' };
@@ -569,11 +596,12 @@ test('removing sent attachment A preserves attachment B and its preview', () => 
         children.push(preview);
         return preview;
     };
-    makePreview(fileA);
-    makePreview(fileB);
+    const first = makePreview(fileA);
+    const second = makePreview(fileB);
     const previews = {
         children,
-        classList: { toggle() {} },
+        prepend(...items) { children.unshift(...items); },
+        classList: { toggle() {}, remove() {} },
     };
     const fileInput = { value: 'selected' };
     const context = {
@@ -594,11 +622,14 @@ test('removing sent attachment A preserves attachment B and its preview', () => 
     };
     createChatContext(context);
     vm.runInContext(source, context);
-    context.window.removeAttachedFileBatch([fileA]);
+    const detached = context.window.removeAttachedFileBatch([fileA]);
 
     assert.deepEqual(context.attachedFiles, [fileB]);
     assert.equal(children.length, 1);
     assert.equal(children[0]._aurvekAttachedFile, fileB);
+    context.restoreAttachedFileBatch([fileA], detached);
+    assert.deepEqual(context.attachedFiles, [fileA, fileB]);
+    assert.deepEqual(children, [first, second]);
 
     const chatSource = fs.readFileSync(chatPath, 'utf8');
     assert.match(chatSource, /const outgoingFiles = Object\.freeze\(Array\.from\(/);
@@ -1402,12 +1433,13 @@ test('disabled-model refusals restore the draft without overwriting another chat
     createChatContext(context);
     vm.runInContext(extract(source, 'function isCurrentModelUnavailable()', 'function showNoChatTemplate()'), context);
 
+    vm.runInContext(extract(source, 'function restoreUnsentDraft()', 'function resetSendUiForActiveConversation()'), context);
     const refusalBranch = extract(source,
         "if (body?.error_code === 'model_unavailable') {",
         "if (body && ("
     );
     for (const activeId of [91, 92]) {
-        const restoredDraft = { value: activeId === 91 ? '' : 'Draft in another chat' };
+        const restoredDraft = { value: activeId === 91 ? '' : 'Draft in another chat', focus() {}, dispatchEvent() {} };
         const cleanup = [];
         Object.assign(context, {
             currentConversationId: activeId,
@@ -1417,9 +1449,20 @@ test('disabled-model refusals restore the draft without overwriting another chat
             expectedLlmId: 41,
             body: { error_code: 'model_unavailable', llm_id: 41 },
             messageText_raw: 'Unsent message',
-            hadOutgoingAttachments: true,
+            filesForRetry: [new File(['chapter'], 'pasted-text-1.txt')],
+            detachedPreviews: [{}],
+            persistedByServer: false,
+            draftRestored: false,
+            Event,
+            resetSendUiForActiveConversation() {},
+            restoreAttachedFileBatch(files, previews) {
+                assert.equal(files, context.filesForRetry);
+                assert.equal(previews, context.detachedPreviews);
+                cleanup.push('files');
+            },
             discardUploadedRefs: () => cleanup.push('uploaded refs'),
-            removeRetryEcho: () => cleanup.push('temporary messages'),
+            removeOutgoingEcho: () => cleanup.push('temporary messages'),
+            botMessageElement: null,
             restoreOutgoingAnnotations: () => cleanup.push('annotations'),
             conversationIdsMatch: (left, right) => String(left) === String(right),
             document: {
@@ -1431,12 +1474,14 @@ test('disabled-model refusals restore the draft without overwriting another chat
         assert.deepEqual(
             cleanup,
             activeId === 91
-                ? ['uploaded refs', 'temporary messages', 'annotations']
+                ? ['uploaded refs', 'temporary messages', 'files', 'annotations']
                 : ['uploaded refs', 'temporary messages']
         );
         assert.equal(restoredDraft.value, activeId === 91 ? 'Unsent message' : 'Draft in another chat');
         assert.equal(context.isCurrentModelUnavailable(), activeId === 91);
-        if (activeId === 91) assert.match(warnings.at(-1)[1], /Re-attach/);
+        assert.doesNotMatch(warnings.at(-1)[1], /Re-attach/);
+        context.restoreUnsentDraft();
+        assert.equal(cleanup.filter(item => item === 'files').length, Number(activeId === 91));
     }
 });
 
@@ -1494,8 +1539,7 @@ test('message send binds the exact model id and reconciles server conflicts', ()
     assert.match(sendMessageSource, /expected_llm_id_required/);
     assert.match(sendMessageSource, /conversationModelIdentityUnknown = true/);
     assert.match(sendMessageSource, /reconcileConversationModelIdentity/);
-    assert.match(sendMessageSource, /conversation_model_changed[\s\S]*removeRetryEcho\(\)/);
-    assert.match(sendMessageSource, /chat\.reattach/);
+    assert.match(sendMessageSource, /conversation_model_changed[\s\S]*cleanupFailedStream\(\)/);
     assert.doesNotMatch(
         sendMessageSource,
         /conversation_model_changed[\s\S]{0,500}sendMessage\(/
@@ -1868,22 +1912,10 @@ test('persistence SSE errors preserve streamed response content', () => {
     assert.doesNotMatch(persistenceBranch, /textContent\s*=\s*''/);
     assert.doesNotMatch(persistenceBranch, /streamSucceeded\s*=\s*true/);
 
-    const persistenceGuards = [
-        ...sendMessageSource.matchAll(/if \(persistenceErrorOccurred\) \{/g),
-    ];
-    const persistedSuccessAssignments = [
-        ...sendMessageSource.matchAll(/streamSucceeded = true;/g),
-    ];
-    assert.equal(persistenceGuards.length, 2);
-    assert.equal(persistedSuccessAssignments.length, 2);
-    for (const guard of persistenceGuards) {
-        const guardedCompletion = sendMessageSource.slice(guard.index, guard.index + 220);
-        assert.match(guardedCompletion, /return;/);
-        assert.doesNotMatch(guardedCompletion, /streamSucceeded\s*=\s*true/);
-    }
-    assert.ok(persistenceGuards[0].index < persistedSuccessAssignments[0].index);
-    assert.ok(persistedSuccessAssignments[0].index < persistenceGuards[1].index);
-    assert.ok(persistenceGuards[1].index < persistedSuccessAssignments[1].index);
+    const finish = extract(sendMessageSource, 'function finishStream()', 'function readStream()');
+    assert.match(finish, /if \(persistenceErrorOccurred[\s\S]*cleanupFailedStream\(\{ keepResponse: true \}\);[\s\S]*return;[\s\S]*streamSucceeded = true;/);
+    assert.match(sendMessageSource, /if \(done\) return finishStream\(\);/);
+    assert.match(sendMessageSource, /if \(data === '\[DONE\]'\) return finishStream\(\);/);
     assert.match(sendMessageSource, /if \(streamSucceeded\) \{/);
 });
 
@@ -2015,6 +2047,69 @@ test('embedded text uses sponsor availability with a zero personal balance', () 
         context.window.updateConversationBalanceAvailability();
         assert.equal(context.messageInputContainer.style.display, available ? 'flex' : 'none');
         assert.equal(context.insufficientBalanceMessage.style.display, available ? 'none' : 'block');
+    }
+});
+
+test('large pastes become TXT files only in an attachment-capable chat composer', async () => {
+    const composer = {id: 'message-text', value: 'Draft', focus() {}};
+    const context = createChatContext({
+        Config: {can_send_files: true, max_text_files_per_message: 10}, attachedFiles: [], File,
+        document: {getElementById: id => id === 'message-text' ? composer : null},
+    });
+    vm.runInContext(fs.readFileSync(fileHandlingPath, 'utf8'), context);
+    const previews = [];
+    context.appendTextAttachmentPreview = file => previews.push(file);
+    async function paste(text, target = composer) {
+        let prevented = false;
+        await context.handlePasteEvent({
+            target, preventDefault() { prevented = true; },
+            clipboardData: {getData: type => type === 'text/plain' ? text : '', items: []},
+        });
+        return prevented;
+    }
+    const text = '😃'.repeat(4998) + '\n ';
+    assert.equal(await paste(text.slice(0, -1)), false);
+    assert.equal(await paste(text, {id: 'search'}), false);
+    assert.equal(await paste(text), true);
+    assert.equal(composer.value, 'Draft');
+    assert.equal(previews[0], context.attachedFiles[0]);
+    assert.equal(previews[0].name, 'pasted-text-1.txt');
+    assert.equal(previews[0].type, 'text/plain');
+    assert.equal(await previews[0].text(), text);
+    context.window.currentConversationUsesChatGptSubscription = () => true;
+    assert.equal(await paste(text), false);
+    context.window.currentConversationUsesChatGptSubscription = () => false;
+    context.window.multiAiManager = {enabled: true, selectedModels: [1, 2]};
+    assert.equal(await paste(text), false);
+    assert.equal(context.attachedFiles.length, 1);
+});
+
+test('a burst of long pastes keeps ten distinct texts and identifies renamed duplicates', async () => {
+    const input = {id: 'message-text', focus() {}};
+    const notices = [];
+    const context = createChatContext({
+        Config: {can_send_files: true, max_text_files_per_message: 10},
+        File, attachedFiles: [],
+        document: {getElementById: id => id === 'message-text' ? input : null},
+        NotificationModal: {warning: (_, body) => notices.push(body())},
+    });
+    context.AurvekI18n = context.window.AurvekI18n;
+    vm.runInContext(fs.readFileSync(fileHandlingPath, 'utf8'), context);
+    const matches = [];
+    context.highlightAttachedText = file => matches.push(file);
+    context.appendTextAttachmentPreview = () => {};
+    await Promise.all(Array.from('ABCADEFGHIJAK', letter => context.handlePasteEvent({
+        target: input, preventDefault() {},
+        clipboardData: {getData: () => letter.repeat(5000)},
+    })));
+    await context.queueSelectedFiles([new File(['B'.repeat(5000)], 'another-name.txt', {type: 'text/plain'})]);
+    assert.deepEqual(matches, [context.attachedFiles[0], context.attachedFiles[0], context.attachedFiles[1]]);
+    assert.equal(notices.length, 1);
+    assert.match(notices[0], /10/);
+    assert.equal(context.attachedFiles.length, 10);
+    for (const [i, file] of context.attachedFiles.entries()) {
+        assert.equal(file.name, `pasted-text-${i + 1}.txt`);
+        assert.equal(await file.text(), 'ABCDEFGHIJ'[i].repeat(5000));
     }
 });
 

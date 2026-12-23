@@ -751,6 +751,8 @@ async def test_runtime_model_admission_stops_before_provider_or_persistence(
         0,
         0,
         enabled,
+        1, None,  # time hints, profile time zone
+        0, 0,  # model input and context limits
     )
 
     class _Cursor:
@@ -851,7 +853,7 @@ async def test_runtime_model_admission_stops_before_provider_or_persistence(
 async def test_multi_ai_rejects_disabled_selection_before_inference(monkeypatch):
     class Cursor:
         async def fetchone(self):
-            return (0, 605, 1, "Comparison", None, None, 0, 0, 0, None, 0, 0, 0)
+            return (0, 605, 1, "Comparison", None, None, 0, 0, 0, None, 0, 0, 0, 1, None)
 
         async def fetchall(self):
             return []

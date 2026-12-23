@@ -1083,6 +1083,16 @@
                 <label for="realtimeReasoningBudget" class="form-label">{{ t('prompt_editor.text.thinking_token_budget') }}</label>
                 <input id="realtimeReasoningBudget" class="form-control" type="number">
             </div>
+            <div class="col-12 col-lg-6" id="realtimeSpeechEagernessWrap" hidden>
+                <label for="realtimeSpeechEagerness" class="form-label">{{ t('prompt_editor.realtime.speech_eagerness') }}</label>
+                <select class="form-select" id="realtimeSpeechEagerness" disabled>
+                    <option value="">{{ t('prompt_editor.realtime.speech_eagerness_default') }}</option>
+                    <option value="low">{{ t('prompt_editor.realtime.speech_eagerness_low') }}</option>
+                    <option value="medium">{{ t('prompt_editor.realtime.speech_eagerness_medium') }}</option>
+                    <option value="high">{{ t('prompt_editor.realtime.speech_eagerness_high') }}</option>
+                </select>
+                <small class="form-text text-muted">{{ t('prompt_editor.realtime.speech_eagerness_help') }}</small>
+            </div>
             <div class="col-12 col-lg-6" id="realtimeVoiceWrap" hidden>
                 <label for="realtimeVoice" class="form-label">
                     {{ t('prompt_editor.realtime.voice') }}
@@ -1101,6 +1111,7 @@
                     <option value="verse">{{ t('prompt_editor.text.verse') }}</option>
                 </select>
                 <small class="form-text text-muted">{{ t('prompt_editor.realtime.voice_description') }}</small>
+                <small id="realtimeDuplexNote" class="form-text text-muted" hidden>{{ t('prompt_editor.realtime.duplex_language_note') }}</small>
             </div>
         </div>
     </div>
@@ -1428,21 +1439,27 @@
             }
             const selectedOverride = realtimeModel(document.getElementById('realtimeLLM').value);
             document.getElementById('realtimeBackendWrap').hidden =
-                !['openai_live', 'gemini_live'].includes(selectedOverride?.capabilities?.runtime?.kind);
+                !['openai_live', 'gemini_live', 'gemini_live_duplex'].includes(selectedOverride?.capabilities?.runtime?.kind);
             const voiceSelect = document.getElementById('realtimeVoice');
             const runtime = selectedOverride?.capabilities?.runtime;
             voiceSelect.openaiOptions ??= Array.from(voiceSelect.options, option => option.cloneNode(true));
-            const voiceProvider = runtime?.kind === 'gemini_live' ? 'gemini' : 'openai';
+            const voiceProvider = runtime?.kind || '';
             if (voiceSelect.dataset.provider !== voiceProvider) {
+                const selectedVoice = voiceSelect.value;
                 const options = runtime?.voices
                     ? runtime.voices.map(voice => new Option(voice, voice))
                     : voiceSelect.openaiOptions.map(option => option.cloneNode(true));
                 voiceSelect.replaceChildren(...options);
-                voiceSelect.value = runtime?.default_voice || 'marin';
+                voiceSelect.value = options.some(option => option.value === selectedVoice)
+                    ? selectedVoice : runtime?.default_voice || 'marin';
                 voiceSelect.dataset.provider = voiceProvider;
             }
             document.getElementById('realtimeVoiceWrap').hidden =
-                !['openai_realtime', 'openai_live', 'gemini_live'].includes(runtime?.kind);
+                !['openai_realtime', 'openai_live', 'gemini_live', 'gemini_live_duplex'].includes(runtime?.kind);
+            document.getElementById('realtimeDuplexNote').hidden = runtime?.kind !== 'gemini_live_duplex';
+            const eagernessSelect = document.getElementById('realtimeSpeechEagerness');
+            eagernessSelect.disabled = runtime?.kind !== 'openai_live';
+            document.getElementById('realtimeSpeechEagernessWrap').hidden = eagernessSelect.disabled;
         }
 
         async function loadRealtimeModels(currentId, backendId) {
@@ -1757,12 +1774,14 @@
             const selectedRealtimeModel = realtimeModel(realtimeLlmValue);
             return {
                 llm_id: realtimeLlmValue ? Number.parseInt(realtimeLlmValue, 10) : null,
-                backend_llm_id: ['openai_live', 'gemini_live'].includes(selectedRealtimeModel?.capabilities?.runtime?.kind)
+                backend_llm_id: ['openai_live', 'gemini_live', 'gemini_live_duplex'].includes(selectedRealtimeModel?.capabilities?.runtime?.kind)
                     ? integerOrNull('realtimeBackendLLM') : null,
                 reasoning_selection: reasoningSelection,
-                realtime_voice: ['openai_realtime', 'openai_live', 'gemini_live'].includes(selectedRealtimeModel?.capabilities?.runtime?.kind)
+                realtime_voice: ['openai_realtime', 'openai_live', 'gemini_live', 'gemini_live_duplex'].includes(selectedRealtimeModel?.capabilities?.runtime?.kind)
                     ? document.getElementById('realtimeVoice').value
-                    : null
+                    : null,
+                realtime_speech_eagerness: selectedRealtimeModel?.capabilities?.runtime?.kind === 'openai_live'
+                    ? document.getElementById('realtimeSpeechEagerness').value || null : null
             };
         }
 
@@ -1780,6 +1799,7 @@
             renderRealtimeControls(value.realtime_reasoning_selection);
             document.getElementById('realtimeVoice').value =
                 value.realtime_voice || realtimeModel(value.realtime_llm_id)?.capabilities?.runtime?.default_voice || 'marin';
+            document.getElementById('realtimeSpeechEagerness').value = value.realtime_speech_eagerness ?? '';
         }
 
         async function loadRealtimeSettings() {

@@ -24,38 +24,58 @@ from tools import register_tool, register_function_handler
 
 load_dotenv()
 
+
+def _env_non_negative_number(name: str, default: float) -> float:
+    """Read a finite, non-negative number; unset or blank uses the default."""
+    configured = os.getenv(name, "").strip()
+    if not configured:
+        return default
+    try:
+        value = float(configured)
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be a number") from exc
+    if not math.isfinite(value) or value < 0:
+        raise RuntimeError(f"{name} must be finite and non-negative")
+    return value
+
+
+def _env_integer(name: str, default: int) -> int:
+    """Read an integer; unset or blank uses the default."""
+    configured = os.getenv(name, "").strip()
+    if not configured:
+        return default
+    try:
+        return int(configured)
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be an integer") from exc
+
+
 PERPLEXITY_API_KEY = os.getenv('PERPLEXITY_API_KEY')
 PERPLEXITY_MODEL = "sonar-pro"
-PERPLEXITY_INPUT_COST_PER_MILLION = float(
-    os.getenv("PERPLEXITY_INPUT_COST_PER_MILLION", "3")
-)
-PERPLEXITY_OUTPUT_COST_PER_MILLION = float(
-    os.getenv("PERPLEXITY_OUTPUT_COST_PER_MILLION", "15")
-)
-if not all(
-    math.isfinite(value) and value >= 0
-    for value in (
-        PERPLEXITY_INPUT_COST_PER_MILLION,
-        PERPLEXITY_OUTPUT_COST_PER_MILLION,
-    )
-):
-    raise RuntimeError("Perplexity token prices must be finite and non-negative")
-PERPLEXITY_MAX_OUTPUT_TOKENS = min(
-    128_000,
-    max(1, int(os.getenv("PERPLEXITY_MAX_OUTPUT_TOKENS", "4096"))),
-)
-PERPLEXITY_SEARCH_CONTEXT_SIZE = os.getenv(
-    "PERPLEXITY_SEARCH_CONTEXT_SIZE",
-    "low",
-).strip().lower()
-if PERPLEXITY_SEARCH_CONTEXT_SIZE not in {"low", "medium", "high"}:
-    PERPLEXITY_SEARCH_CONTEXT_SIZE = "low"
+PERPLEXITY_INPUT_COST_PER_MILLION = _env_non_negative_number("PERPLEXITY_INPUT_COST_PER_MILLION", 3.0)
+PERPLEXITY_OUTPUT_COST_PER_MILLION = _env_non_negative_number("PERPLEXITY_OUTPUT_COST_PER_MILLION", 15.0)
+PERPLEXITY_MAX_OUTPUT_TOKENS = _env_integer("PERPLEXITY_MAX_OUTPUT_TOKENS", 4096)
+if not 1 <= PERPLEXITY_MAX_OUTPUT_TOKENS <= 128_000:
+    raise RuntimeError("PERPLEXITY_MAX_OUTPUT_TOKENS must be between 1 and 128000")
 
+# Built-in per-request fee (USD) for each search context size.
 _PERPLEXITY_REQUEST_FEES = {
     "low": 0.006,
     "medium": 0.010,
     "high": 0.014,
 }
+PERPLEXITY_SEARCH_CONTEXT_SIZE = os.getenv(
+    "PERPLEXITY_SEARCH_CONTEXT_SIZE",
+    "low",
+).strip().lower() or "low"
+if PERPLEXITY_SEARCH_CONTEXT_SIZE not in _PERPLEXITY_REQUEST_FEES:
+    raise RuntimeError("PERPLEXITY_SEARCH_CONTEXT_SIZE must be low, medium or high")
+
+# Unset or blank uses the built-in fee for the configured search context size.
+PERPLEXITY_REQUEST_FEE = _env_non_negative_number(
+    "PERPLEXITY_REQUEST_FEE",
+    _PERPLEXITY_REQUEST_FEES[PERPLEXITY_SEARCH_CONTEXT_SIZE],
+)
 
 
 @dataclass(frozen=True)
@@ -73,19 +93,6 @@ class PerplexityProviderError(RuntimeError):
         super().__init__(f"Perplexity API error {status}")
         self.usage = usage
         self.rejected = status in {400, 401, 403, 404, 413, 422, 429} and usage is None
-
-
-def _request_fee() -> float:
-    configured = os.getenv("PERPLEXITY_REQUEST_FEE")
-    if configured is None:
-        return _PERPLEXITY_REQUEST_FEES[PERPLEXITY_SEARCH_CONTEXT_SIZE]
-    try:
-        value = float(configured)
-    except (TypeError, ValueError):
-        return _PERPLEXITY_REQUEST_FEES[PERPLEXITY_SEARCH_CONTEXT_SIZE]
-    if not math.isfinite(value) or value < 0:
-        return _PERPLEXITY_REQUEST_FEES[PERPLEXITY_SEARCH_CONTEXT_SIZE]
-    return value
 
 
 def _research_messages(query: str) -> list[dict]:
@@ -186,7 +193,7 @@ def _parse_perplexity_response(data: dict, payload: dict) -> PerplexityResult:
     request_cost = (
         reported_request_cost
         if reported_request_cost is not None
-        else _request_fee()
+        else PERPLEXITY_REQUEST_FEE
     )
     reported_total_cost = _non_negative_number(cost_details.get("total_cost"))
     calculated_cost = token_cost + request_cost
@@ -252,7 +259,7 @@ async def get_billed_perplexity_result(
         maximum_input_tokens * PERPLEXITY_INPUT_COST_PER_MILLION
         + PERPLEXITY_MAX_OUTPUT_TOKENS
         * PERPLEXITY_OUTPUT_COST_PER_MILLION
-    ) / 1_000_000 + _request_fee()
+    ) / 1_000_000 + PERPLEXITY_REQUEST_FEE
     maximum_customer_charge = await estimate_customer_charge_from_api_cost(
         user_id=int(user_id),
         prompt_id=prompt_id,

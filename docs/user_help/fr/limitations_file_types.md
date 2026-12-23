@@ -1,6 +1,6 @@
 ---
 id: limitations_file_types
-title: "Types de fichiers pris en charge et limites de téléversement"
+title: "Combien de fichiers peut-on joindre et quels formats sont acceptés ?"
 category: limitations
 keywords:
   - "fichier"
@@ -13,31 +13,34 @@ keywords:
   - "pièce jointe"
   - "fichier texte"
   - "fichier de code"
+  - "nombre maximal de pièces jointes"
+  - "combien de fichiers"
+  - "limite par message"
+  - "fichiers texte"
+  - "TXT"
+  - "taille maximale des fichiers"
+  - "images"
+  - "pages PDF"
 required_role: public
 tool_visible: true
 approval_status: approved
-last_reviewed: 2026-09-03
+last_reviewed: 2026-12-23
 locale: fr
-base_source_hash: 6b207a41121e1dbaf8d1aae712481d6f0c45c0f94500a2340aed5d426f15012d
+base_source_hash: 0149629119749ffba4bb82df20fd4d76a3db4b6916fcd18c57ea87980e7179aa
 ---
 
 ## Réponse courte
 
-Aurvek accepte en pièce jointe les images, PDF et fichiers texte brut ou code pris en charge. Les documents Word, feuilles de calcul bureautiques, fichiers audio, vidéo et archives sont refusés. Le compte et la conversation doivent autoriser les téléversements.
-
-## Étapes
-
-1. Utilisez **+ > Joindre des fichiers** ou collez une image du presse-papiers.
-2. Respectez les limites par type et vérifiez que le modèle accepte la pièce jointe.
+Vous pouvez envoyer **16 pièces jointes par message** au maximum. Dans ce total, les limites sont de **10 fichiers texte ou de code distincts, 10 images et 3 PDF**. Par exemple, 10 TXT, 3 images et 3 PDF utilisent les 16 places.
 
 ## Remarques
 
-- Types acceptés : images courantes, PDF, TXT, Markdown, CSV, JSON, XML, HTML, Python, JavaScript/TypeScript, CSS, SQL, YAML, configurations, journaux, scripts shell et extensions de code courantes.
-- Images : 10 par message, moins de 20 MB chacune avant traitement, 50 mégapixels maximum. Aurvek tente de les réduire à la limite du fournisseur, sinon les refuse.
-- PDF : 3 par message, moins de 25 MB chacun et 1 000 pages traitées au total par message.
-- Texte/code : 3 fichiers par message, moins de 2 MB chacun. Maximum combiné : 16 pièces jointes.
-- Le presse-papiers accepte uniquement les images. xAI (Grok) convertit WebP en JPEG ; les PDF avec GPT/xAI passent automatiquement par OpenRouter.
-- Les téléversements sont une permission du compte. Ils sont indisponibles en Multi-IA et GranSabio.
+- **Texte et code.** Jusqu’à 2 Mio par fichier. Les formats acceptés incluent TXT, Markdown, CSV, JSON, XML, HTML, Python, JavaScript, TypeScript, CSS, SQL, YAML, configurations, journaux et scripts shell. Coller au moins 5 000 caractères à la fois crée un TXT qui compte dans les deux limites. Un texte identique ne compte qu’une fois dans le brouillon.
+- **Images.** Jusqu’à 20 Mio et 50 mégapixels chacune avant traitement. Vous pouvez les coller directement. Aurvek rejette celles qu’il ne peut pas réduire à la limite du fournisseur.
+- **PDF.** Jusqu’à 25 Mio chacun et 1 000 pages au total, y compris les PDF précédents encore dans le contexte. Au besoin, sélectionnez une plage de pages. Le fournisseur peut imposer une limite inférieure.
+- Les documents Word, feuilles de calcul bureautiques, fichiers audio et vidéo et archives ne sont pas pris en charge.
+- Avec xAI (Grok), les images WebP sont converties en JPEG. Les PDF avec GPT ou xAI passent par OpenRouter.
+- Le compte et le chat doivent autoriser les pièces jointes et le modèle doit accepter le format. Si le bouton manque, contactez l’administrateur. Multi-IA et GranSabio acceptent uniquement le texte.
 
 ## Articles associés
 

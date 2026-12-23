@@ -370,31 +370,27 @@ async def resolve_no_memory_context_max_tokens(
     *,
     llm_id: int | str | None = None,
     prompt_id: int | str | None = None,
+    user_id: int | str | None = None,
 ) -> tuple[int, str]:
-    """Return local history budget for provider=none and its source label."""
+    """Resolve prompt > model > global, then enforce the account ceiling."""
     config = await get_memory_config()
-    exceptions = _parse_context_exceptions(config.get("memory_none_context_exceptions"))
-    normalized_prompt_id = _parse_positive_int(prompt_id)
-    normalized_llm_id = _parse_positive_int(llm_id)
-
-    # Prompt exceptions win over model exceptions when both conditions match.
-    if normalized_prompt_id is not None:
-        for exception in exceptions:
-            if exception["type"] == "prompt" and exception["id"] == normalized_prompt_id:
-                return int(exception["max_tokens"]), "prompt"
-
-    if normalized_llm_id is not None:
-        for exception in exceptions:
-            if exception["type"] == "llm" and exception["id"] == normalized_llm_id:
-                return int(exception["max_tokens"]), "llm"
-
-    return (
-        _parse_context_max_tokens(
-            config.get("memory_none_context_max_tokens"),
-            default=DEFAULT_NONE_CONTEXT_MAX_TOKENS,
-        ),
-        "global",
+    limits = {
+        (item["type"], item["id"]): item["max_tokens"]
+        for item in _parse_context_exceptions(config.get("memory_none_context_exceptions"))
+    }
+    budget = _parse_context_max_tokens(
+        config.get("memory_none_context_max_tokens"), default=DEFAULT_NONE_CONTEXT_MAX_TOKENS,
     )
+    source = "global"
+    for kind, target in (("prompt", prompt_id), ("llm", llm_id)):
+        override = limits.get((kind, _parse_positive_int(target)))
+        if override is not None:
+            budget, source = override, kind
+            break
+    ceiling = limits.get(("user", _parse_positive_int(user_id)))
+    if ceiling is not None and ceiling < budget:
+        return ceiling, "user"
+    return budget, source
 
 
 async def ensure_memory_preference_schema() -> None:
@@ -624,8 +620,8 @@ def _parse_context_exceptions(value: Any) -> list[dict[str, Any]]:
         if not isinstance(item, dict):
             raise ValueError("Each context exception must be an object.")
         exception_type = str(item.get("type") or item.get("kind") or "").strip().lower()
-        if exception_type not in {"llm", "prompt"}:
-            raise ValueError("Context exception type must be llm or prompt.")
+        if exception_type not in {"llm", "prompt", "user"}:
+            raise ValueError("Context exception type must be llm, prompt, or user.")
         target_id = _parse_positive_int(item.get("id") or item.get("target_id"))
         if target_id is None:
             raise ValueError("Context exception target id must be a positive integer.")
@@ -639,7 +635,7 @@ def _parse_context_exceptions(value: Any) -> list[dict[str, Any]]:
             "max_tokens": max_tokens,
         }
         label = _clean(item.get("label"))
-        if label:
+        if label and exception_type != "user":
             entry["label"] = label
         normalized[key] = entry
     return list(normalized.values())

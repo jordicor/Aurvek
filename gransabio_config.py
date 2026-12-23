@@ -130,6 +130,18 @@ _config_cache_time: float = 0
 CONFIG_CACHE_TTL = 300  # 5 minutes
 
 
+async def read_gransabio_config() -> dict:
+    """Read durable configuration for admin validation; propagate read failures."""
+    config = dict(GRANSABIO_DEFAULTS)
+    async with get_db_connection(readonly=True) as conn:
+        cursor = await conn.execute(
+            "SELECT key, value FROM SYSTEM_CONFIG WHERE key LIKE 'gransabio_%'"
+        )
+        for row in await cursor.fetchall():
+            config[row[0]] = row[1]
+    return config
+
+
 async def get_gransabio_config() -> dict:
     """Load gransabio_* keys from SYSTEM_CONFIG, merge with defaults. Cached."""
     global _config_cache, _config_cache_time
@@ -138,18 +150,11 @@ async def get_gransabio_config() -> dict:
     if _config_cache is not None and (now - _config_cache_time) < CONFIG_CACHE_TTL:
         return _config_cache
 
-    config = dict(GRANSABIO_DEFAULTS)
     try:
-        async with get_db_connection(readonly=True) as conn:
-            cursor = await conn.execute(
-                "SELECT key, value FROM SYSTEM_CONFIG WHERE key LIKE 'gransabio_%'"
-            )
-            rows = await cursor.fetchall()
-            for row in rows:
-                config[row[0]] = row[1]
+        config = await read_gransabio_config()
     except Exception as e:
         logger.error(f"Failed to load GranSabio config from DB: {e}")
-        # Fall through with defaults
+        config = dict(GRANSABIO_DEFAULTS)
 
     _config_cache = config
     _config_cache_time = now

@@ -6,6 +6,7 @@ from fastapi import HTTPException
 
 from common import (
     MAX_API_IMAGE_SIZE_MB,
+    MAX_TEXT_FILES_PER_MESSAGE,
     MAX_CHAT_IMAGE_DIMENSION,
     READONLY_MODE,
     get_subscription_auth_enabled,
@@ -225,6 +226,7 @@ async def render_embed_chat(request, principal, app):
         "max_api_image_size_mb": MAX_API_IMAGE_SIZE_MB,
         "max_chat_image_dimension": MAX_CHAT_IMAGE_DIMENSION,
         "attachment_upload_chunk_size_bytes": ATTACHMENT_UPLOAD_CHUNK_SIZE_BYTES,
+        "max_text_files_per_message": MAX_TEXT_FILES_PER_MESSAGE,
         "marketplace": {},
         "telephony_csrf_token": principal.csrf_token,
     }

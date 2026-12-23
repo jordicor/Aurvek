@@ -175,16 +175,6 @@ class PhoneVerificationLimits:
 
     @classmethod
     def from_env(cls) -> "PhoneVerificationLimits":
-        challenge_ttl_seconds = _env_int(
-            "SMS_VERIFICATION_TTL_SECONDS", 600
-        )
-        retention_seconds = max(
-            86400,
-            challenge_ttl_seconds,
-            _env_int(
-                "SMS_VERIFICATION_RETENTION_SECONDS", 7 * 24 * 60 * 60
-            ),
-        )
         return cls(
             cooldown_seconds=_env_int(
                 "SMS_VERIFICATION_COOLDOWN_SECONDS", 60, minimum=0
@@ -201,11 +191,15 @@ class PhoneVerificationLimits:
             global_daily_limit=_env_int(
                 "SMS_VERIFICATION_GLOBAL_DAILY_LIMIT", 200
             ),
-            challenge_ttl_seconds=challenge_ttl_seconds,
-            max_verification_attempts=min(
-                5, _env_int("SMS_VERIFICATION_MAX_ATTEMPTS", 5)
+            challenge_ttl_seconds=_env_int(
+                "SMS_VERIFICATION_TTL_SECONDS", 600
             ),
-            retention_seconds=retention_seconds,
+            max_verification_attempts=_env_int(
+                "SMS_VERIFICATION_MAX_ATTEMPTS", 5
+            ),
+            retention_seconds=_env_int(
+                "SMS_VERIFICATION_RETENTION_SECONDS", 7 * 24 * 60 * 60
+            ),
         )
 
 
@@ -228,17 +222,16 @@ class PhoneVerificationChallenge:
 
 
 def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
+    """Read an integer setting; unset or blank uses the default, invalid raises."""
     raw_value = os.getenv(name)
-    if raw_value is None:
+    if raw_value is None or not raw_value.strip():
         return default
     try:
         value = int(raw_value)
-    except (TypeError, ValueError):
-        logger.warning("Ignoring invalid integer configuration for %s", name)
-        return default
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be an integer") from exc
     if value < minimum:
-        logger.warning("Ignoring out-of-range configuration for %s", name)
-        return default
+        raise RuntimeError(f"{name} must be at least {minimum}")
     return value
 
 

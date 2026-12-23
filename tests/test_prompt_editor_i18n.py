@@ -49,6 +49,7 @@ def test_prompt_editor_real_render_and_runtime(name, language):
     assert 'value="restricted"' in html and 'value="forced"' in html
     assert 'name="markup_per_mtokens"' in html
     assert tr.render('prompt_editor.realtime.action_model') in html
+    assert str(escape(tr.render('prompt_editor.realtime.duplex_language_note'))) in html
     assert 'data-bs-title="' + str(escape(tr.render('prompt_editor.realtime.action_model_help'))) + '"' in html
     assert 'aria-label="' + str(escape(tr.render('prompt_editor.realtime.action_model_why'))) + '"' in html
     if name == 'create':
@@ -166,6 +167,8 @@ async def test_create_gransabio_errors_are_localized_and_safe(monkeypatch, langu
     tr = Translator(language)
     log = Mock()
     monkeypatch.setattr(prompts, 'logger', log)
+    monkeypatch.setattr(prompts, '_validate_realtime_ai_selection',
+                        AsyncMock(return_value=(None, None, None, None)))
     load = AsyncMock(return_value={})
     monkeypatch.setattr(gransabio_config, 'get_gransabio_config', load)
     values = create_form(language)

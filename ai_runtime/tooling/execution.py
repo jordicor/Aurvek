@@ -5,6 +5,7 @@ from hashlib import sha256
 
 import orjson
 
+from ai_runtime.config import MAX_ADAPTER_TOOL_CALLS
 from ai_runtime.dependencies import *
 from chat.services.stop_signals import stop_signals
 from billing.usage_reservations import (
@@ -51,6 +52,17 @@ TOOL_RESULT_MAX_BYTES = 64 * 1024
 TOOL_CALL_SERIALIZATION_BYTES_PER_OUTPUT_TOKEN = 16
 MAX_NATIVE_SEARCH_ROUNDS = 5
 MAX_SCRATCHPAD_SEARCH_ROUNDS = 3
+MAX_HELP_LOOKUP_CALLS = 3
+MAX_PARALLEL_TOOL_CALLS = 5
+
+PARALLEL_SAFE_TOOLS = frozenset({
+    "query_perplexity",
+    "search_scratchpad_history",
+    "lookup_platform_help",
+})
+
+# Providers that enforce single-tool output when parallel calls are disabled at the API level.
+PROVIDERS_WITH_PARALLEL_DISABLE_FLAG = frozenset({"GPT", "xAI", "Claude"})
 
 # Private model input for a call that repeats the previous one.
 REPEATED_TOOL_CALL_RESULT = orjson.dumps({
@@ -59,39 +71,294 @@ REPEATED_TOOL_CALL_RESULT = orjson.dumps({
                    "Answer now with the results you already have.",
 }).decode()
 
+DUPLICATE_IN_TURN_TOOL_CALL_RESULT = orjson.dumps({
+    "ok": False, "error_code": "duplicate_tool_call_in_turn",
+    "instruction": "This call duplicated another identical call in the same turn and was not run again. "
+                   "Use the result returned for the identical call.",
+}).decode()
+
+_TURN_METADATA_KEYS = (
+    "gemini_content",
+    "claude_content_blocks",
+    "response_output_items",
+    "reasoning_content",
+    "reasoning_details",
+    "_billing_usage",
+)
+
+
+def tool_limit_exceeded_result(limit: int, *, tool_name: str | None = None) -> str:
+    """Private model input for an excess call that was blocked to enforce the cap."""
+    scope = f" for `{tool_name}`" if tool_name else ""
+    return orjson.dumps({
+        "ok": False,
+        "error_code": "tool_call_limit_exceeded",
+        "limit": limit,
+        "instruction": (
+            f"Not executed: the tool call limit{scope} for this reply ({limit}) was reached. "
+            "Answer using the results already returned and transparently mention any items that were not checked."
+        ),
+    }).decode()
+
+
+def tool_turn_limit_exceeded_result(per_turn_limit: int, remaining: int) -> str:
+    """Private model input when a single turn exceeds the parallel-per-turn cap."""
+    tail = (
+        f"You still have {remaining} tool call(s) remaining for a follow-up turn if needed."
+        if remaining > 0
+        else "No tool calls remain for this reply; answer with the results already returned."
+    )
+    return orjson.dumps({
+        "ok": False,
+        "error_code": "parallel_tool_call_limit_exceeded",
+        "per_turn_limit": per_turn_limit,
+        "remaining": remaining,
+        "instruction": (
+            f"Not executed: at most {per_turn_limit} tool calls may execute in a single turn. {tail}"
+        ),
+    }).decode()
+
+
+def extract_tool_batch_from_event(event: dict) -> tuple[list[dict], dict, str] | None:
+    """Normalize either a single ``tool_call`` or batched ``tool_calls`` SSE payload."""
+    if not isinstance(event, dict):
+        return None
+    if isinstance(event.get("tool_calls"), list) and event["tool_calls"]:
+        calls = [dict(item) for item in event["tool_calls"] if isinstance(item, dict)]
+        if len(calls) != len(event["tool_calls"]):
+            return None
+        turn_metadata = {
+            key: event[key]
+            for key in _TURN_METADATA_KEYS
+            if key in event and event[key] is not None
+        }
+        return calls, turn_metadata, str(event.get("pre_tool_content") or "")
+    if isinstance(event.get("tool_call"), dict):
+        call = dict(event["tool_call"])
+        turn_metadata = {
+            key: call[key]
+            for key in _TURN_METADATA_KEYS
+            if key in call and call[key] is not None
+        }
+        return [call], turn_metadata, str(event.get("pre_tool_content") or "")
+    return None
+
+
+def attach_tool_budget_notice(
+    result: str,
+    *,
+    used: int,
+    max_calls: int,
+    remaining: int,
+) -> str:
+    """Annotate a private tool result with the reply's live tool call budget."""
+    text = str(result or "")
+    stripped = text.strip()
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            parsed = orjson.loads(stripped)
+        except orjson.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict):
+            updated = dict(parsed)
+            budget_info = {
+                "used": used,
+                "max": max_calls,
+                "remaining": remaining,
+            }
+            if remaining <= 0:
+                budget_info["budget_exhausted"] = True
+            updated["_tool_budget"] = budget_info
+            return orjson.dumps(updated).decode()
+    if remaining > 0:
+        footer = f"[Tool call budget: {used}/{max_calls} used, {remaining} remaining for this reply.]"
+    else:
+        footer = f"[Tool call budget: {used}/{max_calls} used, 0 remaining. Answer now using the results already gathered.]"
+    return f"{text}\n\n{footer}" if text else footer
+
+
+def build_tool_call_budget_guidance(
+    callable_names: set[str] | frozenset[str],
+    *,
+    application_scoped: bool = False,
+    app_max_tool_rounds: int = 1,
+    parallelizable_names: set[str] | frozenset[str] = frozenset(),
+    is_live_voice: bool = False,
+) -> str:
+    """Build concise system-prompt guidance documenting tool call caps for this reply."""
+    if not callable_names:
+        return ""
+    if is_live_voice:
+        return (
+            "TOOL CALL LIMITS:\n"
+            "- Call at most 1 tool per turn. Do not invoke multiple tools in the same turn."
+        )
+    if application_scoped:
+        if app_max_tool_rounds <= 1:
+            return (
+                "TOOL CALL LIMITS:\n"
+                "- You may make at most 1 tool call for this reply. Do not invoke multiple tools in the same turn."
+            )
+        active_parallel = sorted(callable_names & set(parallelizable_names))
+        per_turn = min(MAX_PARALLEL_TOOL_CALLS, app_max_tool_rounds)
+        if active_parallel:
+            names_str = ", ".join(f"`{name}`" for name in active_parallel)
+            return (
+                "TOOL CALL LIMITS:\n"
+                f"- Maximum tool calls for this reply: {app_max_tool_rounds} total.\n"
+                f"- You may call independent read-only tools ({names_str}) in parallel in the same turn, "
+                f"up to {per_turn} calls per turn (never exceeding your remaining reply budget).\n"
+                "- All other tools must be called one at a time, never combined in the same turn.\n"
+                "- After each tool turn, the result reports how many calls were used and how many remain. When 0 remain, answer with the results already gathered."
+            )
+        return (
+            "TOOL CALL LIMITS:\n"
+            f"- Maximum tool calls for this reply: {app_max_tool_rounds} total.\n"
+            "- Call at most 1 tool per turn (never invoke multiple tools in the same turn).\n"
+            "- After each tool turn, the result reports how many calls were used and how many remain. When 0 remain, answer with the results already gathered."
+        )
+
+    active_parallel = sorted(callable_names & PARALLEL_SAFE_TOOLS)
+    if not active_parallel:
+        return (
+            "TOOL CALL LIMITS:\n"
+            "- Call at most 1 tool per turn (maximum 1 tool call for this reply)."
+        )
+
+    limit_parts = []
+    max_per_turn = 1
+    if "query_perplexity" in callable_names:
+        limit_parts.append(f"up to {MAX_NATIVE_SEARCH_ROUNDS} total for `query_perplexity`")
+        max_per_turn = max(max_per_turn, min(MAX_PARALLEL_TOOL_CALLS, MAX_NATIVE_SEARCH_ROUNDS))
+    if "search_scratchpad_history" in callable_names:
+        limit_parts.append(f"up to {MAX_SCRATCHPAD_SEARCH_ROUNDS} total for `search_scratchpad_history`")
+        max_per_turn = max(max_per_turn, min(MAX_PARALLEL_TOOL_CALLS, MAX_SCRATCHPAD_SEARCH_ROUNDS))
+    if "lookup_platform_help" in callable_names:
+        limit_parts.append(f"up to {MAX_HELP_LOOKUP_CALLS} in a turn for `lookup_platform_help`")
+        max_per_turn = max(max_per_turn, min(MAX_PARALLEL_TOOL_CALLS, MAX_HELP_LOOKUP_CALLS))
+
+    names_str = ", ".join(f"`{name}`" for name in active_parallel)
+    limits_summary = "; ".join(limit_parts)
+    lines = [
+        "TOOL CALL LIMITS:",
+        f"- Independent read-only lookup tools ({names_str}) may be called in parallel in the same turn, up to {max_per_turn} calls per turn.",
+        f"- Maximum calls per reply: {limits_summary}.",
+        "- All other tools must be called one at a time, never combined with other tool calls in the same turn.",
+    ]
+    if "query_perplexity" in callable_names or "search_scratchpad_history" in callable_names:
+        lines.append(
+            "- After each lookup round, the tool result reports how many calls were used and how many remain; never exceed the remaining budget, and answer once 0 remain."
+        )
+    return "\n".join(lines)
+
 
 @dataclass
 class ToolLoop:
-    """One reply's bounded chain of application tools or native web searches.
+    """One reply's bounded chain of application tools or native lookups.
 
-    get_ai_response runs every call through its normal tool path. A follow-up
-    only offers the tools and records the model's next call here. Reaching the
-    cap, or repeating the previous call, leaves a final answer without tools.
+    get_ai_response runs every turn's call(s) through its normal tool path. A
+    follow-up only offers the tools and records the model's next call(s) here.
+    Reaching the cap, or repeating the previous turn, leaves a final answer
+    without tools.
     """
 
     max_rounds: int
     rounds: int = 0
     final: bool = False
+    allow_parallel: bool = True
     previous: bytes | None = None
     next_call: dict | None = None
+    next_calls: list[dict] = field(default_factory=list)
+    next_metadata: dict = field(default_factory=dict)
     next_text: str = ""
     texts: list[str] = field(default_factory=list)
     settled: bool = False
+    seen_readonly_calls: set[bytes] = field(default_factory=set)
+    tool_counts: dict[str, int] = field(default_factory=dict)
+
+    @staticmethod
+    def _signature(tool_call: dict) -> bytes:
+        return orjson.dumps(
+            [tool_call.get("name"), tool_call.get("arguments")],
+            option=orjson.OPT_SORT_KEYS,
+        )
+
+    def remaining(self) -> int:
+        if self.final:
+            return 0
+        return max(0, self.max_rounds - self.rounds)
 
     def start_round(self, tool_call: dict, text: str) -> bool:
-        """Count a call; False means it repeats the previous one and must not run."""
+        """Count one single call; False means it repeats or exceeds budget."""
+        planned = self.plan_batch([tool_call], text, per_turn_limit=1)
+        return planned[0][1] is None
+
+    def plan_batch(
+        self,
+        tool_calls: list[dict],
+        text: str,
+        *,
+        per_turn_limit: int = MAX_PARALLEL_TOOL_CALLS,
+        tool_caps: dict[str, int] | None = None,
+    ) -> list[tuple[dict, str | None]]:
+        """Approve executable calls up to the cap; return synthetic responses for blocked ones."""
         self.texts.append(text)
-        signature = orjson.dumps([tool_call.get("name"), tool_call.get("arguments")],
-                                 option=orjson.OPT_SORT_KEYS)
-        if signature == self.previous:
+        signatures = [self._signature(tc) for tc in tool_calls]
+        batch_sig = (
+            signatures[0]
+            if len(signatures) == 1
+            else orjson.dumps([sig.decode() for sig in signatures])
+        )
+        if batch_sig == self.previous:
             self.final = True
-            return False
-        self.previous = signature
-        self.rounds += 1
-        return True
+            return [(tc, REPEATED_TOOL_CALL_RESULT) for tc in tool_calls]
+
+        planned: list[tuple[dict, str | None]] = []
+        batch_seen: set[bytes] = set()
+        executed_in_turn = 0
+        for tc, sig in zip(tool_calls, signatures):
+            name = str(tc.get("name") or "")
+            if sig in batch_seen:
+                planned.append((tc, DUPLICATE_IN_TURN_TOOL_CALL_RESULT))
+                continue
+            if name in PARALLEL_SAFE_TOOLS and sig in self.seen_readonly_calls:
+                planned.append((tc, REPEATED_TOOL_CALL_RESULT))
+                continue
+            if self.rounds >= self.max_rounds:
+                planned.append((tc, tool_limit_exceeded_result(self.max_rounds)))
+                continue
+            if executed_in_turn >= per_turn_limit:
+                planned.append((tc, tool_turn_limit_exceeded_result(per_turn_limit, self.remaining())))
+                continue
+            if tool_caps and name in tool_caps and self.tool_counts.get(name, 0) >= tool_caps[name]:
+                planned.append((tc, tool_limit_exceeded_result(tool_caps[name], tool_name=name)))
+                continue
+            batch_seen.add(sig)
+            if name in PARALLEL_SAFE_TOOLS:
+                self.seen_readonly_calls.add(sig)
+            self.rounds += 1
+            self.tool_counts[name] = self.tool_counts.get(name, 0) + 1
+            executed_in_turn += 1
+            planned.append((tc, None))
+
+        if executed_in_turn == 0:
+            self.final = True
+        self.previous = batch_sig
+        return planned
 
     def offers_tools(self) -> bool:
         return not self.final and self.rounds < self.max_rounds
+
+    def allow_parallel_for_machine(self, machine: str) -> bool:
+        """Whether the next follow-up provider call may accept multiple tool calls."""
+        if not self.allow_parallel:
+            return False
+        rem = self.remaining()
+        if rem <= 0:
+            return False
+        if rem == 1:
+            return machine not in PROVIDERS_WITH_PARALLEL_DISABLE_FLAG
+        return True
 
     @staticmethod
     def offered(provider_tools) -> list:
@@ -100,12 +367,36 @@ class ToolLoop:
                 if tool.get("name") or tool.get("function", {}).get("name")]
 
     def capture(self, tool_call: dict, text: str) -> None:
-        self.next_call, self.next_text = tool_call, text
+        self.next_call = tool_call
+        self.next_calls = [tool_call]
+        self.next_metadata = {
+            key: tool_call[key]
+            for key in _TURN_METADATA_KEYS
+            if key in tool_call and tool_call[key] is not None
+        }
+        self.next_text = text
+
+    def capture_batch(self, tool_calls: list[dict], turn_metadata: dict, text: str) -> None:
+        self.next_calls = list(tool_calls)
+        self.next_call = tool_calls[0] if tool_calls else None
+        self.next_metadata = dict(turn_metadata or {})
+        self.next_text = text
 
     def take_next(self) -> tuple[dict | None, str]:
         call, text = self.next_call, self.next_text
-        self.next_call, self.next_text = None, ""
+        self.next_call = None
+        self.next_calls = []
+        self.next_metadata = {}
+        self.next_text = ""
         return call, text
+
+    def take_next_batch(self) -> tuple[list[dict], dict, str]:
+        calls, meta, text = self.next_calls, self.next_metadata, self.next_text
+        self.next_call = None
+        self.next_calls = []
+        self.next_metadata = {}
+        self.next_text = ""
+        return calls, meta, text
 
     def observe(self, chunk):
         """Pass a chunk through, noting when the turn was saved or ended terminally."""
@@ -134,8 +425,9 @@ def _resolve_tool_call_billing_usage(
     input_fallback: int,
     output_cap: int,
     pre_tool_content: str = "",
+    tool_calls: list[dict] | None = None,
 ) -> tuple[int, int]:
-    """Use provider usage for a tool call, falling back conservatively."""
+    """Use provider usage for a tool turn, falling back conservatively."""
     usage = tool_call.pop("_billing_usage", None) or {}
     try:
         input_tokens = max(0, int(usage.get("input_tokens") or 0))
@@ -148,14 +440,19 @@ def _resolve_tool_call_billing_usage(
     if input_tokens == 0:
         input_tokens = max(1, int(input_fallback or 0))
     if output_tokens == 0:
-        output_tokens = min(
-            max(1, int(output_cap or 1)),
-            estimate_structured_usage_tokens(
+        if tool_calls:
+            payload = (
+                [(tc.get("name"), tc.get("arguments")) for tc in tool_calls],
+                pre_tool_content,
+            )
+            estimated = estimate_structured_usage_tokens(*payload)
+        else:
+            estimated = estimate_structured_usage_tokens(
                 tool_call.get("name"),
                 tool_call.get("arguments"),
                 pre_tool_content,
-            ),
-        )
+            )
+        output_tokens = min(max(1, int(output_cap or 1)), estimated)
     return input_tokens, output_tokens
 
 
@@ -214,93 +511,124 @@ def truncate_tool_result_for_ai(value, max_bytes: int = TOOL_RESULT_MAX_BYTES) -
     truncated = encoded[:payload_limit].decode("utf-8", errors="ignore")
     return truncated + suffix.decode("ascii")
 
-def _build_tool_response_messages(api_messages: list, tool_call: dict, tool_result: str, machine: str):
-    """Append the assistant tool-call + tool-result messages to api_messages.
-
-    Formats correctly per provider so the second-pass API call sees the
-    complete tool round-trip in its conversation history.
-    """
-    tool_result = truncate_tool_result_for_ai(tool_result)
-    function_name = tool_call['name']
-    arguments = tool_call['arguments']
-
-    # Normalize arguments to dict for all providers
+def _normalize_tool_arguments(arguments) -> dict:
     if isinstance(arguments, str):
         try:
-            arguments = orjson.loads(arguments)
+            parsed = orjson.loads(arguments)
+            return parsed if isinstance(parsed, dict) else {"query": arguments}
         except (orjson.JSONDecodeError, ValueError):
-            arguments = {"query": arguments}
-    elif not isinstance(arguments, dict):
-        arguments = {}
+            return {"query": arguments}
+    return arguments if isinstance(arguments, dict) else {}
+
+
+def _build_tool_batch_response_messages(
+    api_messages: list,
+    tool_calls: list[dict],
+    tool_results: list[str],
+    machine: str,
+    *,
+    turn_metadata: dict | None = None,
+):
+    """Append one assistant tool-call batch + all matching tool-result messages.
+
+    Formats correctly per provider so the next API call sees a valid, complete
+    tool round-trip (preserving signed reasoning/thought parts verbatim).
+    """
+    if not tool_calls:
+        return
+    if len(tool_calls) != len(tool_results):
+        raise ValueError("tool_calls and tool_results must have the same length")
+
+    normalized_results = [truncate_tool_result_for_ai(res) for res in tool_results]
+    normalized_args = [_normalize_tool_arguments(tc.get("arguments")) for tc in tool_calls]
+    meta = turn_metadata if turn_metadata is not None else tool_calls[0]
+    single = len(tool_calls) == 1
+
+    def _default_id(prefix: str, name: str, idx: int) -> str:
+        return f"{prefix}_{name}" if single else f"{prefix}_{name}_{idx}"
 
     if machine in ("GPT", "xAI"):
-        # Responses API format (both OpenAI and xAI use this now)
-        tool_call_id = tool_call.get('id', f'call_{function_name}')
-        # Responses continuations require opaque reasoning/output items from
-        # the preceding turn (including encrypted_content).  Re-use native
-        # objects verbatim when the adapter supplied them.
-        native_output_items = tool_call.get("response_output_items")
+        native_output_items = meta.get("response_output_items")
         if isinstance(native_output_items, list) and native_output_items:
             api_messages.extend(native_output_items)
         else:
+            for idx, (tc, args) in enumerate(zip(tool_calls, normalized_args)):
+                fn_name = tc["name"]
+                tool_call_id = tc.get("id") or _default_id("call", fn_name, idx)
+                api_messages.append({
+                    "type": "function_call",
+                    "call_id": tool_call_id,
+                    "name": fn_name,
+                    "arguments": orjson.dumps(args).decode(),
+                })
+        for idx, (tc, res) in enumerate(zip(tool_calls, normalized_results)):
+            fn_name = tc["name"]
+            tool_call_id = tc.get("id") or _default_id("call", fn_name, idx)
             api_messages.append({
-                "type": "function_call",
+                "type": "function_call_output",
                 "call_id": tool_call_id,
-                "name": function_name,
-                "arguments": orjson.dumps(arguments).decode(),
+                "output": res,
             })
-        api_messages.append({
-            "type": "function_call_output",
-            "call_id": tool_call_id,
-            "output": tool_result,
-        })
 
     elif machine in ("OpenRouter", "MiniMax", "Kimi"):
-        # OpenAI Chat Completions compatible format
-        tool_call_id = tool_call.get('id', f'call_{function_name}')
         assistant_message = {
             "role": "assistant",
             "content": None,
-            "tool_calls": [{
-                "id": tool_call_id,
-                "type": "function",
-                "function": {
-                    "name": function_name,
-                    "arguments": orjson.dumps(arguments).decode()
+            "tool_calls": [
+                {
+                    "id": tc.get("id") or _default_id("call", tc["name"], idx),
+                    "type": "function",
+                    "function": {
+                        "name": tc["name"],
+                        "arguments": orjson.dumps(args).decode(),
+                    },
                 }
-            }]
+                for idx, (tc, args) in enumerate(zip(tool_calls, normalized_args))
+            ],
         }
         for key in ("reasoning_content", "reasoning_details"):
-            if tool_call.get(key) is not None:
-                assistant_message[key] = tool_call[key]
+            if meta.get(key) is not None:
+                assistant_message[key] = meta[key]
         api_messages.append(assistant_message)
-        api_messages.append({
-            "role": "tool",
-            "content": tool_result,
-            "tool_call_id": tool_call_id
-        })
+        for idx, (tc, res) in enumerate(zip(tool_calls, normalized_results)):
+            api_messages.append({
+                "role": "tool",
+                "content": res,
+                "tool_call_id": tc.get("id") or _default_id("call", tc["name"], idx),
+            })
 
     elif machine == "Claude":
-        # Anthropic format: tool_use block + tool_result block
-        tool_use_id = tool_call.get('id', f'toolu_{function_name}')
-        native_content_blocks = tool_call.get("claude_content_blocks")
+        native_content_blocks = meta.get("claude_content_blocks")
         api_messages.append({
             "role": "assistant",
-            "content": native_content_blocks if isinstance(native_content_blocks, list) and native_content_blocks else [{
-                "type": "tool_use", "id": tool_use_id, "name": function_name, "input": arguments
-            }],
+            "content": (
+                native_content_blocks
+                if isinstance(native_content_blocks, list) and native_content_blocks
+                else [
+                    {
+                        "type": "tool_use",
+                        "id": tc.get("id") or _default_id("toolu", tc["name"], idx),
+                        "name": tc["name"],
+                        "input": args,
+                    }
+                    for idx, (tc, args) in enumerate(zip(tool_calls, normalized_args))
+                ]
+            ),
         })
         api_messages.append({
             "role": "user",
-            "content": [{
-                "type": "tool_result",
-                "tool_use_id": tool_use_id,
-                "content": tool_result
-            }]
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": tc.get("id") or _default_id("toolu", tc["name"], idx),
+                    "content": res,
+                }
+                for idx, (tc, res) in enumerate(zip(tool_calls, normalized_results))
+            ],
         })
 
     elif machine == "Gemini":
-        native_content = tool_call.get("gemini_content")
+        native_content = meta.get("gemini_content")
         if native_content is not None:
             if isinstance(native_content, dict):
                 native_content = genai_types.Content.model_validate(native_content)
@@ -308,22 +636,31 @@ def _build_tool_response_messages(api_messages: list, tool_call: dict, tool_resu
         else:
             api_messages.append(genai_types.Content(
                 role="model",
-                parts=[genai_types.Part.from_function_call(
-                    name=function_name, args=arguments
-                )],
+                parts=[
+                    genai_types.Part.from_function_call(name=tc["name"], args=args)
+                    for tc, args in zip(tool_calls, normalized_args)
+                ],
             ))
-        function_response = {
-            "name": function_name,
-            "response": {"result": tool_result},
-        }
-        if tool_call.get("id"):
-            function_response["id"] = tool_call["id"]
+        response_parts = []
+        for tc, res in zip(tool_calls, normalized_results):
+            function_response = {
+                "name": tc["name"],
+                "response": {"result": res},
+            }
+            if tc.get("id"):
+                function_response["id"] = tc["id"]
+            response_parts.append(genai_types.Part(
+                function_response=genai_types.FunctionResponse(**function_response)
+            ))
         api_messages.append(genai_types.Content(
             role="user",
-            parts=[genai_types.Part(
-                function_response=genai_types.FunctionResponse(**function_response)
-            )],
+            parts=response_parts,
         ))
+
+
+def _build_tool_response_messages(api_messages: list, tool_call: dict, tool_result: str, machine: str):
+    """Append the assistant tool-call + tool-result messages to api_messages."""
+    _build_tool_batch_response_messages(api_messages, [tool_call], [tool_result], machine)
 
 async def atFieldActivate(
     suspicious_text,
@@ -1856,6 +2193,14 @@ async def handle_function_call(function_name, function_arguments, messages, mode
             yield f"data: {orjson.dumps({'error': follow_up_error}).decode()}\n\n"
             return
 
+        if tool_loop is not None:
+            realtime_tool_result = attach_tool_budget_notice(
+                realtime_tool_result,
+                used=tool_loop.rounds,
+                max_calls=tool_loop.max_rounds,
+                remaining=tool_loop.remaining(),
+            )
+
         if application_tool_budget is not None:
             messages[:] = application_tool_budget.result_messages(realtime_tool_result)
         else:
@@ -1901,10 +2246,12 @@ async def handle_function_call(function_name, function_arguments, messages, mode
             second_kwargs["tool_choice"] = {"type": "none"}
         chaining = tool_loop is not None and tool_loop.offers_tools()
         if chaining:
-            # The model may call another tool. get_ai_response runs it through
-            # the same path as the first call, including a fresh authorization.
+            # The model may call another tool (or parallel lookup batch).
+            # get_ai_response runs it through the same path as the first call.
             second_kwargs["tools"] = tool_loop.offered(provider_tools)
             second_kwargs.pop("tool_choice", None)
+            if api_func_override is None and client not in ("O1", "GPTSub") and tool_loop.allow_parallel_for_machine(client):
+                second_kwargs["allow_parallel_tool_calls"] = True
 
         followup_api = api_func_override
         if followup_api is None and force_provider_tool_followup:
@@ -1957,7 +2304,7 @@ async def handle_function_call(function_name, function_arguments, messages, mode
             yield "data: " + orjson.dumps({"content": "\n\n"}).decode() + "\n\n"
         await revalidate_live_delegation(bound_live_turn.context if bound_live_turn else None,
                                          user_id=current_user.id, conversation_id=conversation_id)
-        next_tool = None
+        next_batch: tuple[list[dict], dict, str] | None = None
         next_content = ""
         continuation_failed = False
         try:
@@ -1971,11 +2318,12 @@ async def handle_function_call(function_name, function_arguments, messages, mode
                         if isinstance(event, dict):
                             if event.get("error") or event.get("persistence_error") or event.get("terminal"):
                                 continuation_failed = True
-                            if "tool_call" in event:
-                                if next_tool is not None:
+                            extracted = extract_tool_batch_from_event(event)
+                            if extracted is not None:
+                                if next_batch is not None:
                                     raise EmbedError("multiple_tool_calls_unsupported", 422)
-                                next_tool = event["tool_call"]
-                                next_content = event.get("pre_tool_content") or next_content
+                                calls, meta, pre_text = extracted
+                                next_batch = (calls, meta, pre_text or next_content)
                                 continue
                             if event.get("tool_call_pending"):
                                 continue
@@ -2000,8 +2348,8 @@ async def handle_function_call(function_name, function_arguments, messages, mode
             await finish_pending_realtime_tool_output(api_func_override)
         if continuation_failed:
             return
-        if next_tool is not None:
-            tool_loop.capture(next_tool, next_content)
+        if next_batch is not None:
+            tool_loop.capture_batch(*next_batch)
         # The final adapter owns persistence and settlement for the whole turn.
         return
     if save_to_db:

@@ -31,6 +31,7 @@ class RealtimeSettingsPayload(BaseModel):
     backend_llm_id: int | None = Field(default=None, gt=0)
     reasoning_selection: ReasoningSelectionPayload | None = None
     realtime_voice: str | None = Field(default=None, min_length=1, max_length=80)
+    realtime_speech_eagerness: Literal["low", "medium", "high"] | None = None
 
 
 router = APIRouter()

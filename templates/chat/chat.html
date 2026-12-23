@@ -28,7 +28,13 @@
 
     <!-- Sidebar collapse state restore (prevents flash) -->
     <script>
-        try { if (localStorage.getItem('sidebarCollapsed') === '1') document.documentElement.classList.add('sidebar-collapsed'); } catch(e) {}
+        try {
+            if (localStorage.getItem('sidebarCollapsed') === '1') document.documentElement.classList.add('sidebar-collapsed');
+            const width = Number(localStorage.getItem('sidebarWidth'));
+            if (width > 0 && Number.isFinite(width)) {
+                document.documentElement.style.setProperty('--sidebar-width', width + 'px');
+            }
+        } catch (e) {}
     </script>
     {% endif %}
 
@@ -198,6 +204,10 @@
     <div id="chat-layout-wrapper">
     <div class="overlay" id="drop-zone-overlay"></div>
     <div id="sidebar">
+        {% if presentation|default('native') != 'embedded' %}
+        <div id="sidebar-resizer" role="separator" tabindex="0" aria-orientation="vertical"
+             aria-controls="sidebar" aria-label="{{ t('chat_ui.sidebar.resize') }}" title="{{ t('chat_ui.sidebar.resize') }}"></div>
+        {% endif %}
         <div class="sidebar-collapse-row">
             <div class="sidebar-nav-icons">
                 <a href="/home" class="btn-home-sidebar" title="{{ t('navigation.menu.home') }}">
@@ -346,7 +356,18 @@
 
             <!-- Chat Folders Section -->
             <div class="sidebar-section folders-section">
-                <h3><i class="fas fa-folder sidebar-section-icon"></i> {{ t('chat_ui.sidebar.folders') }} <button type="button" class="btn-section-action" id="add-folder-header-btn" title="{{ t('chat_ui.folder.new') }}"><i class="fas fa-plus"></i></button></h3>
+                <h3>
+                    <i class="fas fa-folder sidebar-section-icon"></i> {{ t('chat_ui.sidebar.folders') }}
+                    <button type="button" class="btn-section-action" id="expand-folders-btn"
+                            aria-controls="chat-folders-container" aria-pressed="false"
+                            title="{{ t('chat_ui.folder.expand') }}" aria-label="{{ t('chat_ui.folder.expand') }}">
+                        <i class="fas fa-expand" aria-hidden="true"></i>
+                    </button>
+                    <button type="button" class="btn-section-action" id="add-folder-header-btn"
+                            title="{{ t('chat_ui.folder.new') }}" aria-label="{{ t('chat_ui.folder.new') }}">
+                        <i class="fas fa-plus" aria-hidden="true"></i>
+                    </button>
+                </h3>
                 <div id="chat-folders-container"></div>
             </div>
 
@@ -470,7 +491,7 @@
         </div>
         {% endif %}
         <div class="chatbot-info">
-            <button class="btn btn-toggle-sidebar d-md-none">
+            <button class="btn btn-toggle-sidebar" aria-label="{{ t('chat_ui.sidebar.expand') }}">
                 <i class="fas fa-bars"></i>
             </button>
             <button class="btn-expand-sidebar" id="expand-sidebar-btn" title="{{ t('chat_ui.sidebar.expand') }}">
@@ -788,7 +809,7 @@
                     <i class="fas fa-microphone" id="audio-button" style="display: none;"></i>
                     <textarea id="message-text" class="form-control" placeholder="{{ t('chat_ui.composer.placeholder') }}" rows="1" disabled></textarea>
                     <div class="send-controls">
-                        <button class="btn send-btn" type="submit" id="send-button" onclick="handleSendButtonClick(event)" disabled>
+                        <button class="btn send-btn" type="submit" id="send-button" disabled>
                             <span class="send-label">{{ t('chat_ui.composer.send') }}</span>
                             <span class="send-icon" aria-hidden="true"></span>
                         </button>
@@ -827,6 +848,16 @@
     </div><!-- End page-content -->
 
     <!-- Overlays & modals placed outside #page-content to avoid stacking context z-index issues (nekoglass theme) -->
+    {% if can_send_files %}
+    <dialog id="text-attachment-preview" aria-labelledby="text-attachment-title">
+        <form method="dialog">
+            <h2 id="text-attachment-title"></h2>
+            <button type="submit" autofocus data-i18n-aria-label="chat_ui.action.close"
+                    aria-label="{{ t('chat_ui.action.close') }}"><i class="fas fa-times" aria-hidden="true"></i></button>
+        </form>
+        <pre tabindex="0"></pre>
+    </dialog>
+    {% endif %}
     <div id="fullsizeContainer" class="fullsize-container">
         <img id="fullsizeImage" class="fullsize-image" src="" data-i18n-alt="chat_ui.viewer.fullsize_image" alt="{{ t('chat_ui.viewer.fullsize_image') }}">
         <div class="fullsize-controls">
@@ -1087,6 +1118,7 @@
         Config.max_api_image_size_mb = {{ max_api_image_size_mb | tojson }};
         Config.max_chat_image_dimension = {{ max_chat_image_dimension | tojson }};
         Config.attachment_upload_chunk_size_bytes = {{ attachment_upload_chunk_size_bytes | tojson }};
+        Config.max_text_files_per_message = {{ max_text_files_per_message | tojson }};
         var user_id = {{ user_id }};
         var username = {{ username|tojson }};
         var userProfilePicture = "{{ user_profile_picture | default('', true) }}";

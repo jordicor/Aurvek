@@ -59,6 +59,7 @@
   "attachment_not_found": "No se ha encontrado el adjunto",
   "attachment_variant_not_found": "No se ha encontrado esta versión del adjunto",
   "attachment_deleted": "Adjunto eliminado",
+  "text_file_limit": "Puedes adjuntar hasta {count} archivos de texto distintos por mensaje.",
   "upload_invalid": "No se ha podido aceptar el adjunto. Revisa su tipo y tamaño y vuelve a adjuntarlo.",
   "file_type_invalid": "Tipo de archivo no válido",
   "pdf_load_failed": "Error al cargar los PDF",

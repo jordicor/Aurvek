@@ -234,6 +234,8 @@
   "language.removed": "{language} removed.",
   "language.search": "Search languages",
   "language.search_automatic": "Search languages (automatic if blank)",
+  "memory.chat_time": "Conversation time context",
+  "memory.chat_time_help": "Share the start and end times of message groups with the AI. A new group starts at midnight or after two hours of inactivity. If you turn this off, the AI still knows the current time and you still see dates in chat.",
   "memory.cross_chat": "Cross-chat memory",
   "memory.cross_chat_help": "Allow Aurvek to remember useful context across conversations.",
   "memory.degraded": "Memory is temporarily degraded. Replies may not use saved long-term memory.",

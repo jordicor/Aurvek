@@ -4,6 +4,7 @@ import base64
 from dataclasses import replace
 import io
 import json
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 import wave
@@ -91,6 +92,49 @@ async def read_wav(reference):
 
 
 @pytest.mark.asyncio
+async def test_duplex_failed_close_drains_literal_text_and_keeps_only_heard_gated_pcm(live_recording, mock_db):
+    from integrations.live.errors import LiveContinuityError
+
+    live = live_recording
+    live.settings["kind"] = "gemini_live_duplex"
+    microphone, speech = b"\x00\x10" * 320, b"\x00\x20" * 2400
+    await live._submit_media("audio", microphone)
+    await live._provider_event({"type": "session.input_transcript.delta", "delta": "First question."})
+    await live._provider_event({"type": "session.interaction.active"})
+    for pcm in (bytes(96000), speech, bytes(96000)):
+        await live._provider_event({"type": "session.output_audio.delta", "delta": base64.b64encode(pcm).decode()})
+    await live._provider_event({"type": "session.output_transcript.delta", "delta": "Heard answer."})
+    await acknowledge(live)
+    live._last_spoken_at = time.monotonic() - 1
+    await live._flush()
+    assert not live.pending and live.fragments["bot"] == ["Heard answer."]  # Quiet alone is not idle.
+    await live._provider_event({"type": "session.interaction.idle"})
+    live.client = SimpleNamespace(_aurvek_internal_realtime_bridge=True,
+        close=AsyncMock(side_effect=LiveContinuityError("Unconfirmed completion")),
+        final_usage_confirmed=False, drain_events=lambda: iter([
+            {"type": "session.input_transcript.delta", "delta": "Final user words."},
+            {"type": "session.output_audio.delta", "delta": base64.b64encode(bytes(960)).decode()},
+            {"type": "session.output_audio.delta", "delta": base64.b64encode(speech).decode()},
+            {"type": "session.output_transcript.delta", "delta": "Unheard answer."},
+            {"type": "session.usage.updated", "usage": {}},
+        ]))
+    live.meter = SimpleNamespace(observe=AsyncMock(), close=AsyncMock(), cover=AsyncMock())
+    with pytest.raises(LiveContinuityError):
+        await live._finalize()
+    live.meter.close.assert_awaited_once_with(confirmed=False)
+    live.meter.observe.assert_awaited_once()
+    live.meter.cover.assert_not_awaited()
+    async with mock_db() as connection:
+        rows = await originals(connection)
+    assert [(row["type"], row["message"]) for row in transcript_rows(rows)] == [
+        ("user", "First question."), ("bot", "Heard answer."), ("user", "Final user words.")]
+    captures = {json.loads(row["message"])[0]["audio_file"]["live_capture"]["role"]: row
+                for row in capture_rows(rows)}
+    assert await read_wav(captures["user"]["public_id"]) == (16000, microphone)
+    assert await read_wav(captures["bot"]["public_id"]) == (24000, bytes(7680) + speech + bytes(24000))
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["gemini_live", "openai_live"])
 async def test_native_capture_is_separate_from_transcripts_and_output_requires_playback(live_recording, mock_db, kind):
     session = live_recording
@@ -125,7 +169,9 @@ async def test_native_capture_is_separate_from_transcripts_and_output_requires_p
         assert await load_original_recordings(connection, None, [row["id"] for row in rows],
             conversation_id=2, user_id=1) == {}
     assert [row["message"] for row in transcript_rows(rows)] == ["Hello", "Good morning", "Another question"]
-    captures = capture_rows(rows)
+    # Barge-in can flush confirmed speaker audio before the microphone capture.
+    captures = sorted(capture_rows(rows), key=lambda row:
+        json.loads(row["message"])[0]["audio_file"]["live_capture"]["role"] != "user")
     assert len(captures) == 2 and len(metadata) == 2
     assert all(item["original_audio_is_capture"] for item in metadata.values())
     assert await read_wav(captures[0]["public_id"]) == (16000, user_pcm + user_pcm[::-1])
@@ -280,6 +326,87 @@ async def test_failed_text_without_pending_pcm_reconciles_known_or_ambiguous_com
     assert len(rows) == 1
     assert transcript_rows(rows)[0]["message"] == live_recording.fragments["user"][0]
     assert json.loads(rows[0]["message"])[0]["native_live_checkpoint"]["id"] == body["pending_text"][0]["id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_role", ["user", "bot"])
+@pytest.mark.parametrize("recover", [False, True])
+async def test_continuous_checkpoint_failure_keeps_turn_order_on_close_or_recovery(
+        live_recording, mock_db, monkeypatch, failed_role, recover):
+    from integrations.live.errors import LiveCaptureRetentionError
+    from integrations.live.recording import read_recovery, recovery_directory
+
+    live = live_recording
+    live.settings["kind"] = "openai_live"
+    save = persistence._save_content_to_db_immediate
+
+    async def failed_save(*args, **kwargs):
+        role = "bot" if kwargs["save_assistant_message"] else "user"
+        if role == failed_role:
+            raise OSError("Synthetic checkpoint failure")
+        return await save(*args, **kwargs)
+
+    await live._provider_event({"type": "session.input_transcript.delta", "delta": "First question."})
+    await live._provider_event({"type": "session.output_audio.delta",
+        "delta": base64.b64encode(b"\x00\x10" * 480).decode()})
+    await live._provider_event({"type": "session.output_transcript.delta", "delta": "First answer."})
+    await live._provider_event({"type": "session.output_audio.delta",
+        "delta": base64.b64encode(b"\0" * 24000).decode()})
+    await acknowledge(live)
+    monkeypatch.setattr(persistence, "_save_content_to_db_immediate", failed_save)
+    with pytest.raises(LiveCaptureRetentionError):
+        await live._provider_event({"type": "session.input_transcript.delta", "delta": "Second question."})
+    await live._provider_event({"type": "session.input_transcript.delta", "delta": " More detail."}, draining=True)
+    if recover:
+        with pytest.raises(LiveCaptureRetentionError):
+            await live._flush(final=True)
+        live._preserve_captures()
+        manifest, = recovery_directory(1, 1).glob("*.json")
+        body, _ = read_recovery(manifest)
+        assert body["pending_text"][-1]["text"] == "Second question. More detail."
+    monkeypatch.setattr(persistence, "_save_content_to_db_immediate", save)
+    if recover:
+        await live._restore_captures()
+        await live._restore_captures()
+    else:
+        await live._flush(final=True)
+        assert not live.fragments["user"] and not live._deferred_user_fragments
+    async with mock_db() as connection:
+        rows = await originals(connection)
+    assert [(row["type"], row["message"]) for row in transcript_rows(rows)] == [
+        ("user", "First question."), ("bot", "First answer."), ("user", "Second question. More detail.")]
+
+
+@pytest.mark.asyncio
+async def test_final_heard_answer_enters_recovery_before_a_failed_user_write(live_recording, mock_db, monkeypatch):
+    from integrations.live.errors import LiveCaptureRetentionError
+    from integrations.live.recording import read_recovery, recovery_directory
+
+    live = live_recording
+    live.settings["kind"] = "openai_live"
+    live.client.close = AsyncMock()
+    live.client.drain_events = lambda: []
+    live.client.final_usage_confirmed = False
+    live.meter = SimpleNamespace(close=AsyncMock())
+    await live._provider_event({"type": "session.input_transcript.delta", "delta": "Question."})
+    await live._provider_event({"type": "session.output_transcript.delta", "delta": "Heard final answer."})
+    for pcm in (b"\x00\x10" * 480, b"\0" * 24000):
+        await live._provider_event({"type": "session.output_audio.delta", "delta": base64.b64encode(pcm).decode()})
+    await acknowledge(live)
+    save = persistence._save_content_to_db_immediate
+    monkeypatch.setattr(persistence, "_save_content_to_db_immediate", AsyncMock(side_effect=OSError("Synthetic failure")))
+    with pytest.raises(LiveCaptureRetentionError):
+        await live._finalize()
+    manifest, = recovery_directory(1, 1).glob("*.json")
+    body, pcm = read_recovery(manifest)
+    assert pcm == b"\x00\x10" * 480 + b"\0" * 24000
+    assert [item["text"] for item in body["pending_text"]] == ["Question.", "Heard final answer."]
+    monkeypatch.setattr(persistence, "_save_content_to_db_immediate", save)
+    await live._restore_captures()
+    async with mock_db() as connection:
+        rows = await originals(connection)
+    assert [(row["type"], row["message"]) for row in transcript_rows(rows)] == [
+        ("user", "Question."), ("bot", "Heard final answer.")]
 
 
 @pytest.mark.asyncio

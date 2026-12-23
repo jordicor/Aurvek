@@ -10,6 +10,10 @@ data/users/
 data/archive/
 # Content-addressed blob storage (runtime-generated attachments and variants)
 data/file_blobs/
+# Private runtime recordings, synthesized speech and incomplete uploads
+data/phone_recordings/
+data/phone_audio_cache/
+data/upload_chunks/
 __pycache__/
 tst/
 

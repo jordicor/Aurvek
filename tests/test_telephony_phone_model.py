@@ -25,7 +25,8 @@ async def _database():
             realtime_llm_id INTEGER,
             realtime_backend_llm_id INTEGER,
             realtime_reasoning_json TEXT,
-            realtime_voice TEXT
+            realtime_voice TEXT,
+            realtime_speech_eagerness TEXT
         );
         CREATE TABLE LLM(
             id INTEGER PRIMARY KEY,
@@ -110,6 +111,7 @@ async def test_phone_model_override_and_reasoning_are_resolved_together():
         {"mode": "off"},
         None,
         None,
+        None,
     )
 
 
@@ -189,6 +191,7 @@ async def test_realtime_model_captures_default_voice_and_validates_override():
         "gpt-realtime-2.1-mini",
         {"mode": "default"},
         "marin",
+        None,
         None,
     )
 

@@ -73,8 +73,15 @@ _PURGE_REQUIRED_TRIGGERS = {
 }
 
 
+_UTC_TEXT_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
+
+
 def _utc_text(value: datetime | None = None) -> str:
-    return (value or datetime.now(UTC)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return (value or datetime.now(UTC)).strftime(_UTC_TEXT_FORMAT)
+
+
+def _parse_utc_text(value: str) -> datetime:
+    return datetime.strptime(value, _UTC_TEXT_FORMAT).replace(tzinfo=UTC)
 
 
 def _loads(value: Any) -> dict[str, Any]:
@@ -126,6 +133,22 @@ class PhoneDataPurgeAmbiguous(PhoneDataPurgeFailure):
 
 class PhoneDataPurgeSnapshotChanged(PhoneDataPurgeFailure):
     """Conversation content or late provider assets changed under a fenced job."""
+
+
+class PhoneDataPurgeRuntimeLeaseHeld(RuntimeError):
+    """Another owner holds the singleton purge runtime lease until it expires.
+
+    After a hard kill the dead process's lease stays valid until its TTL runs
+    out, so the lifecycle owner retries at ``lease_until`` instead of failing
+    permanently.
+    """
+
+    def __init__(self, lease_until: datetime) -> None:
+        super().__init__(
+            "another phone data purge worker owns the runtime lease until "
+            f"{_utc_text(lease_until)}"
+        )
+        self.lease_until = lease_until
 
 
 @dataclass(frozen=True, slots=True)
@@ -1182,9 +1205,9 @@ class PhoneDataPurgeRepository:
                 raise
             return False
 
-    async def acquire_runtime(
-        self, *, worker_id: str, lease_seconds: float
-    ) -> str | None:
+    async def acquire_runtime(self, *, worker_id: str, lease_seconds: float) -> str:
+        """Take the singleton runtime lease or raise while another owner holds it."""
+
         now = datetime.now(UTC)
         token = uuid4().hex
         lease_until = _utc_text(now + timedelta(seconds=float(lease_seconds)))
@@ -1194,7 +1217,7 @@ class PhoneDataPurgeRepository:
             )
             row = await cursor.fetchone()
             if row is not None and str(row[0]) >= _utc_text(now):
-                return None
+                raise PhoneDataPurgeRuntimeLeaseHeld(_parse_utc_text(str(row[0])))
             await conn.execute(
                 """
                 INSERT INTO PHONE_DATA_PURGE_RUNTIME (
@@ -2009,13 +2032,15 @@ class PhoneDataPurgeWorker:
     async def run_once(self) -> bool:
         owns_runtime = False
         if self._runtime_token is None:
-            self._runtime_token = await self.repository.acquire_runtime(
-                worker_id=self.worker_id,
-                lease_seconds=max(
-                    self.runtime_lease_seconds, self.attempt_timeout_seconds + 5.0
-                ),
-            )
-            if self._runtime_token is None:
+            try:
+                self._runtime_token = await self.repository.acquire_runtime(
+                    worker_id=self.worker_id,
+                    lease_seconds=max(
+                        self.runtime_lease_seconds,
+                        self.attempt_timeout_seconds + 5.0,
+                    ),
+                )
+            except PhoneDataPurgeRuntimeLeaseHeld:
                 return False
             owns_runtime = True
         try:
@@ -2081,12 +2106,12 @@ class PhoneDataPurgeWorker:
         return True
 
     async def run_until_stopped(self, stop_event: asyncio.Event) -> None:
+        # A held lease raises PhoneDataPurgeRuntimeLeaseHeld; the lifecycle
+        # owner decides when to retry.
         runtime_token = await self.repository.acquire_runtime(
             worker_id=self.worker_id,
             lease_seconds=self.runtime_lease_seconds,
         )
-        if runtime_token is None:
-            raise RuntimeError("another phone data purge worker owns the runtime lease")
         self._runtime_token = runtime_token
         owner_task = asyncio.current_task()
         if owner_task is None:
@@ -2183,6 +2208,7 @@ __all__ = [
     "PhoneDataPurgeAmbiguous",
     "PhoneDataPurgeFailure",
     "PhoneDataPurgeRepository",
+    "PhoneDataPurgeRuntimeLeaseHeld",
     "PhoneDataPurgeService",
     "PhoneDataPurgeWorker",
     "PurgeRequest",

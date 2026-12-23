@@ -23,12 +23,12 @@ def purchase_session_state(session, user_id: int, product_type: str) -> str:
     """Describe an already retrieved session; this never grants product access."""
     if not session:
         return "unverified"
-    metadata = session.metadata or {}
+    metadata = session.get("metadata") or {}
     buyer = metadata.get("buyer_user_id", metadata.get("user_id"))
     if buyer != str(user_id) or metadata.get("type") != f"{product_type}_purchase":
         return "unverified"
-    status = getattr(session, "status", None)
-    if status == "complete" and getattr(session, "payment_status", None) == "paid":
+    status = session.get("status")
+    if status == "complete" and session.get("payment_status") == "paid":
         return "paid"
     if status == "expired":
         return "not_completed"

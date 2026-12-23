@@ -61,6 +61,7 @@ class RealtimeUsage:
     cached_text_input_tokens: int = 0
     cached_audio_input_tokens: int = 0
     visual_input_tokens: int = 0
+    cached_visual_input_tokens: int = 0
 
     def plus(self, value: OpenAIRealtimeUsage | RealtimeUsage | None) -> "RealtimeUsage":
         if value is None:

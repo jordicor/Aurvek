@@ -8,9 +8,21 @@ const vm = require('node:vm');
 
 const sourcePath = path.resolve(
     __dirname,
-    '../data/static/js/chat/voice-call.js'
+    '../../data/static/js/chat/voice-call.js'
 );
 const source = fs.readFileSync(sourcePath, 'utf8');
+const { createRuntime } = require('../../data/static/js/common/i18n.js');
+
+function createI18nRuntime() {
+    const resources = { en: {} };
+    for (const domain of ['chat_widgets', 'common']) {
+        resources.en[domain] = JSON.parse(fs.readFileSync(
+            path.resolve(__dirname, `../../locales/en/${domain}.json`),
+            'utf8'
+        ));
+    }
+    return createRuntime({ version: 1, language: 'en', locales: { en: 'en-US' }, resources }, null);
+}
 
 class FakeClassList {
     constructor() {
@@ -52,14 +64,39 @@ class FakeElement {
         this.hidden = false;
         this.listeners = new Map();
         this.icon = { className: '' };
-        this.textContent = '';
+        this.children = [];
+        this.ownText = '';
+    }
+
+    get textContent() {
+        return this.children.length > 0
+            ? this.children.map(child => child.textContent).join('')
+            : this.ownText;
+    }
+
+    set textContent(value) {
+        this.children = [];
+        this.ownText = String(value);
     }
 
     addEventListener(type, handler) {
         this.listeners.set(type, handler);
     }
 
-    appendChild() {}
+    append(...nodes) {
+        this.children.push(...nodes);
+    }
+
+    appendChild(node) {
+        this.children.push(node);
+        return node;
+    }
+
+    replaceChildren(...nodes) {
+        this.ownText = '';
+        this.children = [...nodes];
+    }
+
     focus() {}
     setAttribute(name, value) {
         this.attributes[name] = String(value);
@@ -122,7 +159,7 @@ function createHarness({ rejectStart = false, availability = null, language } = 
     async function secureFetch(url, options = {}) {
         requests.push({ url: String(url), options });
         const availabilityMatch = String(url).match(
-            /^\/api\/conversations\/(\d+)\/elevenlabs\/availability$/
+            /^\/api\/conversations\/(\d+)\/voice\/availability$/
         );
         if (availabilityMatch) {
             return response(availability || {
@@ -189,6 +226,7 @@ function createHarness({ rejectStart = false, availability = null, language } = 
         }
     };
     const context = vm.createContext({
+        AurvekI18n: createI18nRuntime(),
         botProfilePicture: null,
         clearTimeout() {},
         console: { error() {}, log() {}, warn() {} },
@@ -233,10 +271,31 @@ function createHarness({ rejectStart = false, availability = null, language } = 
     };
 }
 
+function assertTranscriptSavedState(harness) {
+    const t = harness.context.AurvekI18n.t;
+    const statusText = harness.elements['voice-status-text'];
+    assert.equal(statusText.children.length, 2);
+    assert.equal(statusText.children[0].className, 'fas fa-check-circle');
+    assert.equal(
+        statusText.textContent,
+        t('chat_widgets.voice_call.transcript_saved', { count: 1 })
+    );
+    assert.equal(
+        harness.elements['voice-helper-text'].textContent,
+        t('chat_widgets.voice_call.close_or_new')
+    );
+    assert.equal(harness.elements['voice-status-icon'].innerHTML, '<i class="fas fa-check"></i>');
+    assert.equal(
+        harness.elements['voice-start-stop'].textContent,
+        t('chat_widgets.voice_call.start_call')
+    );
+    assert.equal(harness.elements['voice-start-stop'].disabled, false);
+}
+
 test('a call keeps its original conversation after navigating to another chat', async () => {
     const harness = createHarness();
 
-    await harness.elements['plus-voice-call'].trigger('click');
+    await harness.context.window.AurvekVoice.open(true);
     await harness.elements['voice-start-stop'].trigger('click');
 
     assert.equal(
@@ -251,7 +310,7 @@ test('a call keeps its original conversation after navigating to another chat', 
 
     const operationRequests = harness.requests.filter(
         request => !request.url.endsWith('/elevenlabs/config')
-            && !request.url.endsWith('/elevenlabs/availability')
+            && !request.url.endsWith('/voice/availability')
     );
     assert.deepEqual(
         operationRequests.map(request => request.url),
@@ -266,12 +325,13 @@ test('a call keeps its original conversation after navigating to another chat', 
     );
     assert.equal(harness.refreshCount, 0);
     assert.equal(harness.loadMessagesCount, 0);
+    assertTranscriptSavedState(harness);
 });
 
 test('a browser voice call uses the language resolved by the backend', async () => {
     const harness = createHarness({ language: 'Spanish' });
 
-    await harness.elements['plus-voice-call'].trigger('click');
+    await harness.context.window.AurvekVoice.open(true);
     await harness.elements['voice-start-stop'].trigger('click');
 
     assert.equal(
@@ -284,7 +344,7 @@ test('a browser voice call uses the language resolved by the backend', async () 
 test('an SDK response-correction event is sent with the completion request', async () => {
     const harness = createHarness();
 
-    await harness.elements['plus-voice-call'].trigger('click');
+    await harness.context.window.AurvekVoice.open(true);
     await harness.elements['voice-start-stop'].trigger('click');
     harness.sessionOptions.onMessage({
         source: 'ai',
@@ -320,12 +380,14 @@ test('an SDK response-correction event is sent with the completion request', asy
             }
         ]
     });
+    assert.equal(harness.refreshCount, 1);
+    assertTranscriptSavedState(harness);
 });
 
 test('dedicated correction callbacks remain compatible with two string arguments', async () => {
     const harness = createHarness();
 
-    await harness.elements['plus-voice-call'].trigger('click');
+    await harness.context.window.AurvekVoice.open(true);
     await harness.elements['voice-start-stop'].trigger('click');
     harness.sessionOptions.onAgentResponseCorrection(
         'The complete response that kept going',
@@ -346,15 +408,33 @@ test('dedicated correction callbacks remain compatible with two string arguments
             }
         ]
     });
+    assert.equal(harness.refreshCount, 1);
+    assertTranscriptSavedState(harness);
+});
+
+test('the voice button click opens the panel and loads the configuration', async () => {
+    const harness = createHarness();
+
+    await harness.elements['plus-voice-call'].trigger('click');
+    // The click handler starts the panel without returning its promise.
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.equal(harness.elements['voice-overlay'].classList.contains('hidden'), false);
+    assert.deepEqual(
+        harness.requests
+            .map(request => request.url)
+            .filter(url => url.endsWith('/elevenlabs/config')),
+        ['/api/conversations/101/elevenlabs/config']
+    );
 });
 
 test('cached configuration is not reused after selecting another chat', async () => {
     const harness = createHarness();
 
-    await harness.elements['plus-voice-call'].trigger('click');
-    await harness.elements['plus-voice-call'].trigger('click');
+    await harness.context.window.AurvekVoice.open(true);
+    await harness.context.window.AurvekVoice.open(true);
     harness.context.currentConversationId = 202;
-    await harness.elements['plus-voice-call'].trigger('click');
+    await harness.context.window.AurvekVoice.open(true);
 
     const configUrls = harness.requests
         .map(request => request.url)
@@ -368,7 +448,7 @@ test('cached configuration is not reused after selecting another chat', async ()
 test('a provider handle is closed when binding fails before startSession resolves', async () => {
     const harness = createHarness({ rejectStart: true });
 
-    await harness.elements['plus-voice-call'].trigger('click');
+    await harness.context.window.AurvekVoice.open(true);
     await harness.elements['voice-start-stop'].trigger('click');
 
     assert.equal(harness.endSessionCount, 1);
@@ -401,7 +481,8 @@ test('canonical availability disables the voice button and exposes its exact rea
     assert.equal(visibleReason.hidden, false);
     assert.equal(visibleReason.textContent, reason);
 
-    await button.trigger('click');
+    await harness.context.window.AurvekVoice.open(true);
+    assert.equal(harness.elements['voice-overlay'].classList.contains('hidden'), true);
     assert.equal(
         harness.requests.filter(request => request.url.endsWith('/elevenlabs/config')).length,
         0
@@ -417,8 +498,8 @@ test('availability synchronizes when the selected conversation changes', async (
 
     const availabilityUrls = harness.requests
         .map(request => request.url)
-        .filter(url => url.endsWith('/elevenlabs/availability'));
-    assert.equal(availabilityUrls.at(-1), '/api/conversations/202/elevenlabs/availability');
+        .filter(url => url.endsWith('/voice/availability'));
+    assert.equal(availabilityUrls.at(-1), '/api/conversations/202/voice/availability');
     assert.equal(harness.elements['plus-voice-call'].disabled, false);
 });
 

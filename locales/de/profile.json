@@ -234,6 +234,8 @@
   "language.removed": "{language} entfernt.",
   "language.search": "Sprachen suchen",
   "language.search_automatic": "Sprachen suchen (automatisch, wenn leer)",
+  "memory.chat_time": "Zeitlicher Kontext der Unterhaltung",
+  "memory.chat_time_help": "Die KI erhält Datum und Uhrzeit zu Beginn und am Ende jeder Nachrichtengruppe. Um Mitternacht oder nach zwei Stunden Pause beginnt eine neue Gruppe. Auch wenn du diese Option deaktivierst, kennt die KI die aktuelle Uhrzeit und du siehst weiterhin die Datumsangaben im Chat.",
   "memory.cross_chat": "Gedächtnis über mehrere Chats",
   "memory.cross_chat_help": "Erlauben Sie Aurvek, sich nützlichen Kontext über mehrere Unterhaltungen hinweg zu merken.",
   "memory.degraded": "Das Gedächtnis ist vorübergehend eingeschränkt. Antworten verwenden möglicherweise keine gespeicherten Langzeiterinnerungen.",

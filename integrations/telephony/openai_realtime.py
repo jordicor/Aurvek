@@ -25,24 +25,11 @@ from urllib.parse import urlencode
 
 import aiohttp
 
+from integrations.telephony.native_voices import OPENAI_REALTIME_VOICES
 
 OPENAI_REALTIME_URL = "wss://api.openai.com/v1/realtime"
 OPENAI_REALTIME_MODELS = frozenset(
     {"gpt-realtime-2.1", "gpt-realtime-2.1-mini"}
-)
-OPENAI_REALTIME_VOICES = frozenset(
-    {
-        "alloy",
-        "ash",
-        "ballad",
-        "coral",
-        "echo",
-        "sage",
-        "shimmer",
-        "verse",
-        "marin",
-        "cedar",
-    }
 )
 OPENAI_REALTIME_REASONING_EFFORTS = frozenset(
     {"minimal", "low", "medium", "high", "xhigh"}

@@ -333,7 +333,7 @@ function toggleSendButton(streaming = false) {
         sendButton.onclick = stopReceivingStream;
     } else {
         sendButton.innerText = window.AurvekI18n.t('chat.send');
-        sendButton.onclick = handleSendButtonClick;
+        sendButton.onclick = null;
     }
     window.AurvekEmbed?.syncSendControl(streaming);
     window.updateIncognitoChatControls?.();
@@ -342,34 +342,6 @@ function toggleSendButton(streaming = false) {
     } else {
         window.AurvekAnnotations?.syncComposerVisibility?.();
     }
-}
-
-function handleSendButtonClick(event) {
-    event.preventDefault();
-    if (window._aurvekSendValidationInFlight) return;
-    const messageText = document.getElementById('message-text').value;
-    const convIdAtSubmit = typeof currentConversationId !== 'undefined' ? currentConversationId : null;
-    window._aurvekSendValidationInFlight = true;
-
-    // Check session before sending message (force check for critical action)
-    SessionManager.validateSession(true).then((isValid) => {
-        if (isValid) {
-            if (typeof currentConversationId !== 'undefined' && currentConversationId !== convIdAtSubmit) {
-                return;
-            }
-            // Session is valid, send message and clear form
-            const didSend = sendMessage(messageText);
-            if (didSend) {
-                document.getElementById('message-text').value = '';
-                Config.attachedFiles = [];
-            }
-        } else {
-            // Session invalid, modal already shown by validateSession
-            // Don't clear the form so user can copy their message
-        }
-    }).finally(() => {
-        window._aurvekSendValidationInFlight = false;
-    });
 }
 
 function addLoadingIndicator(messageText = '', targetParent = null) {
