@@ -379,7 +379,7 @@ button.chat-title-avatar:focus-visible {
    Sidebar User Area
    ============================================= */
 .sidebar-user {
-    min-height: var(--chat-input-h, 68px);
+    min-height: 68px;
     padding: 8px 16px;
     border-top: 1px solid var(--border-color, rgba(255, 255, 255, 0.12));
     display: flex;
@@ -387,6 +387,12 @@ button.chat-title-avatar:focus-visible {
     gap: 10px;
     flex-shrink: 0;
     position: relative;
+}
+
+@media (min-width: 769px) {
+    .sidebar-user {
+        min-height: var(--chat-input-h, 68px);
+    }
 }
 
 .sidebar-user::before {

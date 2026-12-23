@@ -2207,15 +2207,16 @@ function sendMessage(messageText, options = {}) {
         restoreOutgoingAnnotations();
     }
 
-    function cleanupFailedStream({ keepResponse = false } = {}) {
-        if (!persistedByServer) {
+    function cleanupFailedStream({ keepResponse = false, focusInput = true, preservePartialTurn = false } = {}) {
+        if (!persistedByServer && !preservePartialTurn) {
             discardUploadedRefs();
             removeOutgoingEcho();
             if (!keepResponse) botMessageElement?.remove();
             restoreUnsentDraft();
         }
         resetSendUiForActiveConversation();
-        document.getElementById('message-text').focus();
+        const input = document.getElementById('message-text');
+        if (focusInput && conversationIdsMatch(currentConversationId, sendConversationId) && !input.disabled) input.focus();
     }
 
     function resetSendUiForActiveConversation() {
@@ -2223,10 +2224,10 @@ function sendMessage(messageText, options = {}) {
         toggleSendButton(false);
         const textInput = document.getElementById('message-text');
         const submitBtn = document.querySelector('#form-message button[type="submit"]');
-        const canEnable = currentConversationId !== null && !isCurrentConversationLocked;
+        const canEnable = currentConversationId !== null && !isCurrentConversationLocked && !window.AurvekEmbed?.isExpired?.();
         if (textInput) {
             textInput.disabled = !canEnable;
-            textInput.style.height = 'auto';
+            if (!textInput.value) textInput.style.height = 'auto';
         }
         if (submitBtn) submitBtn.disabled = !canEnable;
     }
@@ -2491,18 +2492,13 @@ function sendMessage(messageText, options = {}) {
 
         if (!response) {
             // secureFetch returned null (session expired)
-            cleanupFailedStream();
+            cleanupFailedStream({ focusInput: false });
             return null;
         }
         if (response.status === 401) {
-            cleanupFailedStream();
-            return response.json().then(data => {
-                if (data.redirect) {
-                    if (window.AurvekEmbed) window.AurvekEmbed.sessionExpired();
-                    else window.location.href = data.redirect;
-                    return null;
-                }
-            });
+            SessionManager.handleSessionExpiry();
+            cleanupFailedStream({ focusInput: false });
+            return null;
         }
         if (response.status === 403) {
             cleanupFailedStream();
@@ -2864,7 +2860,8 @@ function sendMessage(messageText, options = {}) {
 
         removeLoadingIndicator();
         // Reset text field to original size
-        document.getElementById('message-text').style.height = 'auto';
+        const input = document.getElementById('message-text');
+        if (!input.value) input.style.height = 'auto';
         addLoadingIndicator(multiAiLoadingText, isInPlaceChronoReply ? scratchpadTurn.container : null);
         scrollTurnIntoView(true);
 
@@ -2896,7 +2893,6 @@ function sendMessage(messageText, options = {}) {
             }
             if (queuedForActivePhone && botMessageElement?.parentNode) botMessageElement.remove();
             streamSucceeded = true;
-            toggleSendButton(false);
             initializeNewImages(botMessageElement);
             if (updatedChatName) updateActiveChatName(updatedChatName);
         }
@@ -3228,11 +3224,10 @@ function sendMessage(messageText, options = {}) {
         timeSpan.title = localBotTimestamp;
 
         return readStream().then(() => {
-            removeLoadingIndicator();
-            document.getElementById('message-text').disabled = false;
-            const submitBtnEl = document.querySelector('#form-message button[type="submit"]');
-            if (submitBtnEl) submitBtnEl.disabled = false;
-            document.getElementById('message-text').focus();
+            if (!conversationIdsMatch(currentConversationId, sendConversationId)) return;
+            resetSendUiForActiveConversation();
+            const input = document.getElementById('message-text');
+            if (!input.disabled && !endConversation) input.focus();
             scrollTurnIntoView(true);
 
             if (streamSucceeded) {
@@ -3240,10 +3235,7 @@ function sendMessage(messageText, options = {}) {
                 if (endConversation) {
                     document.getElementById('message-text').disabled = true;
                     document.getElementById('send-button').disabled = true;
-                    toggleSendButton(false);
                     document.getElementById('send-button').onclick = null;
-                } else {
-                    toggleSendButton(false);
                 }
 
                 // Update the bot message ID
@@ -3306,7 +3298,7 @@ function sendMessage(messageText, options = {}) {
                         }
                     });
                 });
-            } else if (scratchpadTurn && window.AurvekScratchpad) {
+            } else if (!persistedByServer && scratchpadTurn && window.AurvekScratchpad) {
                 window.AurvekScratchpad.onTurnFailed(scratchpadTurn, null);
             }
         });
@@ -3318,11 +3310,15 @@ function sendMessage(messageText, options = {}) {
             renderedAttachmentElements = error.renderedAttachmentElements;
             uploadedAttachmentRefs = getAttachmentRefsFromUploadElements(renderedAttachmentElements);
         }
-        cleanupFailedStream({ keepResponse: streamContentReceived });
-        if (!persistedByServer && scratchpadTurn && window.AurvekScratchpad) {
+        const sessionExpired = error.code === 'session_expired';
+        const expiryNoticeShown = sessionExpired && (window.AurvekEmbed?.isExpired?.() || window.SessionManager?._modalShown);
+        // Stop or a broken connection can lose the acknowledgement after a partial turn was saved.
+        const preservePartialTurn = streamContentReceived && !persistenceErrorOccurred && !streamErrorOccurred;
+        cleanupFailedStream({ keepResponse: streamContentReceived, focusInput: !sessionExpired, preservePartialTurn });
+        if (!persistedByServer && !preservePartialTurn && scratchpadTurn && window.AurvekScratchpad) {
             window.AurvekScratchpad.onTurnFailed(scratchpadTurn, null);
         }
-        if (error.name === 'AbortError') return;
+        if (error.name === 'AbortError' || expiryNoticeShown) return;
         if (error.uploadFailed) {
             NotificationModal.error(() => window.AurvekI18n.t('chat.upload_failed'),
                 window.AurvekEmbed ? () => window.AurvekI18n.t('chat.upload_before_send')
@@ -8146,7 +8142,8 @@ function initializeReasoningControl() {
                 button.className = 'preset-btn';
                 button.textContent = labels[mode];
                 button.classList.toggle('active', selection.mode === mode);
-                button.addEventListener('click', () => {
+                button.addEventListener('click', (event) => {
+                    event.stopPropagation();
                     if (mode === 'custom') {
                         const budget = selection.mode === 'custom'
                             ? selection.budget_tokens

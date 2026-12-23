@@ -29,6 +29,102 @@ function extract(source, startMarker, endMarker) {
     return source.slice(start, end);
 }
 
+function composerFixture() {
+    const source = fs.readFileSync(mainPath, 'utf8');
+    const input = { value: 'Draft', events: [], dispatchEvent(event) { input.events.push(event.type); },
+        addEventListener: (_, callback) => { input.keydown = callback; } };
+    const button = { disabled: false, dataset: { streaming: 'false' } };
+    const form = { requestSubmit() { form.requests += 1; form.onsubmit({ preventDefault() {} }); }, requests: 0 };
+    const sent = [];
+    const validations = [];
+    const context = vm.createContext({
+        window: {}, currentConversationId: 42, Event,
+        document: { getElementById: id => ({ 'form-message': form, 'message-text': input, 'send-button': button })[id] },
+        SessionManager: { validateSession(force) {
+            assert.equal(force, true);
+            return new Promise(resolve => validations.push(resolve));
+        } },
+        sendMessage(text) { sent.push(text); return true; },
+        console: { error() {} },
+    });
+    vm.runInContext(extract(source,
+        "document.getElementById('form-message').onsubmit = function(e)",
+        "    document.addEventListener('keydown', function(event)"), context);
+    vm.runInContext(extract(source,
+        "document.getElementById('message-text').addEventListener('keydown', function(e)",
+        '    let dragTimeout;'), context);
+    const submit = () => form.onsubmit({ preventDefault() {} });
+    const key = (fields = {}) => {
+        let prevented = false;
+        input.keydown({ key: 'Enter', shiftKey: false, isComposing: false, keyCode: 13,
+            preventDefault() { prevented = true; }, ...fields });
+        return prevented;
+    };
+    return { context, input, button, form, sent, validations, submit, key };
+}
+
+test('Enter uses native form submission and preserves Shift+Enter and IME composition', async () => {
+    const h = composerFixture();
+    for (const fields of [{ shiftKey: true }, { isComposing: true }, { keyCode: 229 }]) {
+        assert.equal(h.key(fields), false);
+    }
+    assert.equal(h.form.requests, 0);
+    assert.equal(h.key(), true);
+    assert.equal(h.form.requests, 1);
+    h.validations[0](true);
+    await new Promise(setImmediate);
+    assert.deepEqual(h.sent, ['Draft']);
+    assert.equal(h.input.value, '');
+    assert.deepEqual(h.input.events, ['input']);
+});
+
+test('Send and Enter share the session check and cannot duplicate an in-flight submission', async () => {
+    const h = composerFixture();
+    h.submit();
+    h.key();
+    assert.equal(h.validations.length, 1);
+    h.validations[0](true);
+    await new Promise(setImmediate);
+    assert.deepEqual(h.sent, ['Draft']);
+    assert.equal(h.context.window._aurvekSendValidationInFlight, false);
+});
+
+test('disabled controls and streaming do not start another message, including during session validation', async () => {
+    const h = composerFixture();
+    h.button.disabled = true;
+    h.submit();
+    h.key();
+    h.button.disabled = false;
+    h.button.dataset.streaming = 'true';
+    h.submit();
+    h.key();
+    assert.equal(h.validations.length, 0);
+    for (const state of ['disabled', 'streaming']) {
+        const pending = composerFixture();
+        pending.submit();
+        if (state === 'disabled') pending.button.disabled = true;
+        else pending.button.dataset.streaming = 'true';
+        pending.validations[0](true);
+        await new Promise(setImmediate);
+        assert.deepEqual(pending.sent, []);
+        assert.equal(pending.input.value, 'Draft');
+    }
+});
+
+test('failed sessions and changed conversations preserve the draft, and a newer draft is not cleared', async () => {
+    for (const scenario of ['invalid', 'navigation', 'new-draft']) {
+        const h = composerFixture();
+        h.submit();
+        if (scenario === 'navigation') h.context.currentConversationId = 43;
+        if (scenario === 'new-draft') h.input.value = 'Next draft';
+        h.validations[0](scenario !== 'invalid');
+        await new Promise(setImmediate);
+        assert.equal(h.input.value, scenario === 'new-draft' ? 'Next draft' : 'Draft');
+        assert.deepEqual(h.sent, scenario === 'new-draft' ? ['Draft'] : []);
+        assert.equal(h.context.window._aurvekSendValidationInFlight, false);
+    }
+});
+
 function loadBackgroundUpdates(source, context) {
     vm.runInContext(extract(source, 'let backgroundUpdates = null;', 'function notifyConversationChannelControls()'), context);
 }
@@ -1452,6 +1548,8 @@ test('disabled-model refusals restore the draft without overwriting another chat
             filesForRetry: [new File(['chapter'], 'pasted-text-1.txt')],
             detachedPreviews: [{}],
             persistedByServer: false,
+            streamContentReceived: false,
+            persistenceErrorOccurred: false,
             draftRestored: false,
             Event,
             resetSendUiForActiveConversation() {},
@@ -1482,6 +1580,129 @@ test('disabled-model refusals restore the draft without overwriting another chat
         assert.doesNotMatch(warnings.at(-1)[1], /Re-attach/);
         context.restoreUnsentDraft();
         assert.equal(cleanup.filter(item => item === 'files').length, Number(activeId === 91));
+    }
+});
+
+test('stream cleanup distinguishes interrupted partial turns from explicit server failures', () => {
+    const source = fs.readFileSync(chatPath, 'utf8');
+    for (const [partial, saved, preservePartialTurn, restore] of [
+        [false, false, false, true], [true, false, true, false],
+        [true, true, false, false], [true, false, false, true],
+    ]) {
+        const actions = [];
+        const input = { value: '', style: { height: 'auto' }, focus() {},
+            dispatchEvent() { this.style.height = '240px'; } };
+        const context = vm.createContext({
+            window: {},
+            currentConversationId: 42, sendConversationId: 42, isCurrentConversationLocked: false,
+            persistedByServer: saved, streamContentReceived: partial,
+            draftRestored: false, detachedPreviews: ['preview'], filesForRetry: ['file'],
+            messageText_raw: 'Line one\nLine two', Event,
+            restoreAttachedFileBatch: () => actions.push('restore files'),
+            restoreOutgoingAnnotations() {},
+            discardUploadedRefs: () => actions.push('discard refs'),
+            removeOutgoingEcho: () => actions.push('remove echo'),
+            botMessageElement: { remove: () => actions.push('remove reply') },
+            removeLoadingIndicator() {}, toggleSendButton() {},
+            conversationIdsMatch: (a, b) => a === b,
+            document: { getElementById: () => input, querySelector: () => ({}) },
+        });
+        vm.runInContext(extract(source, 'function restoreUnsentDraft()', 'function removeOutgoingEcho()'), context);
+        context.cleanupFailedStream({ keepResponse: partial, preservePartialTurn });
+        assert.equal(input.value, restore ? 'Line one\nLine two' : '');
+        assert.equal(actions.includes('restore files'), restore);
+        assert.equal(actions.includes('discard refs'), restore);
+        assert.equal(actions.includes('remove echo'), restore);
+        assert.equal(actions.includes('remove reply'), restore && !partial);
+        assert.equal(input.style.height, restore ? '240px' : 'auto');
+    }
+});
+
+test('cleanup cannot enable an expired embedded composer or steal focus from another conversation', () => {
+    const source = fs.readFileSync(chatPath, 'utf8');
+    let focused = 0;
+    const input = { value: 'New draft\non two lines', style: { height: '100px' }, focus() { focused += 1; } };
+    const button = {};
+    const context = vm.createContext({
+        window: { AurvekEmbed: { isExpired: () => true } },
+        currentConversationId: 43, sendConversationId: 42, isCurrentConversationLocked: false,
+        persistedByServer: true, streamContentReceived: true,
+        removeLoadingIndicator() {}, toggleSendButton() {},
+        conversationIdsMatch: (a, b) => a === b,
+        document: { getElementById: () => input, querySelector: () => button },
+    });
+    vm.runInContext(extract(source, 'function cleanupFailedStream(', 'function removeOutgoingEcho()'), context);
+    context.cleanupFailedStream();
+    assert.equal(input.disabled, true);
+    assert.equal(button.disabled, true);
+    assert.equal(input.style.height, '100px');
+    assert.equal(focused, 0);
+});
+
+test('expired-session errors preserve the session notice while network-only validation failures stay visible', async () => {
+    const source = fs.readFileSync(chatPath, 'utf8').replace(/\r\n/g, '\n');
+    const failure = extract(source, ".catch(error => {\n        markChatPerf('client_error'", '    return true;');
+    for (const modalShown of [true, false]) {
+        const notices = [];
+        const cleanup = [];
+        const context = vm.createContext({
+            error: { code: 'session_expired' },
+            window: { SessionManager: { _modalShown: modalShown }, AurvekI18n: { t: key => key } },
+            streamContentReceived: false, persistedByServer: false, scratchpadTurn: null,
+            markChatPerf() {}, finishChatPerf() {}, console: { error() {} },
+            cleanupFailedStream: options => cleanup.push(options),
+            showProviderAwareError: () => notices.push('error'),
+        });
+        await vm.runInContext('Promise.reject(error)' + failure, context);
+        assert.equal(cleanup[0].focusInput, false);
+        assert.equal(notices.length, modalShown ? 0 : 1);
+    }
+});
+
+test('transport interruptions preserve partial turns but reported server errors restore them', async () => {
+    const source = fs.readFileSync(chatPath, 'utf8').replace(/\r\n/g, '\n');
+    const failure = extract(source, ".catch(error => {\n        markChatPerf('client_error'", '    return true;');
+    for (const [partial, saveError, streamError, preserve] of [
+        [false, false, false, false], [true, false, false, true],
+        [true, true, false, false], [true, false, true, false],
+    ]) {
+        let cleanup;
+        const context = vm.createContext({
+            error: { name: 'AbortError' }, window: {},
+            streamContentReceived: partial, persistenceErrorOccurred: saveError,
+            streamErrorOccurred: streamError, persistedByServer: false, scratchpadTurn: null,
+            markChatPerf() {}, finishChatPerf() {},
+            cleanupFailedStream: options => { cleanup = options; },
+        });
+        await vm.runInContext('Promise.reject(error)' + failure, context);
+        assert.equal(cleanup.preservePartialTurn, preserve);
+    }
+});
+
+test('stream finalization cannot reopen a locked, expired or different conversation', () => {
+    const source = fs.readFileSync(chatPath, 'utf8');
+    const finalizer = extract(source, 'return readStream().then(() => {', '            if (streamSucceeded) {')
+        .replace('return readStream().then(() => {', '');
+    for (const [active, locked, expired, ended, enabled] of [
+        [42, false, false, false, true], [42, true, false, false, false],
+        [42, false, true, false, false], [43, false, false, false, false],
+        [42, false, false, true, false],
+    ]) {
+        let focused = 0;
+        const input = { value: 'Next draft', disabled: true, style: {}, focus() { focused++; } };
+        const button = { disabled: true };
+        const context = vm.createContext({
+            window: { AurvekEmbed: { isExpired: () => expired } },
+            currentConversationId: active, sendConversationId: 42,
+            isCurrentConversationLocked: locked, endConversation: ended,
+            removeLoadingIndicator() {}, toggleSendButton() {}, scrollTurnIntoView() {},
+            conversationIdsMatch: (a, b) => a === b,
+            document: { getElementById: () => input, querySelector: () => button },
+        });
+        vm.runInContext(extract(source, 'function resetSendUiForActiveConversation()', 'function removeOutgoingEcho()'), context);
+        vm.runInContext(`(function () { ${finalizer} })()`, context);
+        assert.equal(focused, Number(enabled));
+        if (!ended) assert.equal(button.disabled, !enabled);
     }
 });
 
@@ -2111,6 +2332,40 @@ test('a burst of long pastes keeps ten distinct texts and identifies renamed dup
         assert.equal(file.name, `pasted-text-${i + 1}.txt`);
         assert.equal(await file.text(), 'ABCDEFGHIJ'[i].repeat(5000));
     }
+});
+
+test('image preparation waits for its preview and rejects unreadable files without queuing them', async () => {
+    const readers = [];
+    const notices = [];
+    const previews = [];
+    const image = new File(['image'], 'example.png', { type: 'image/png' });
+    const context = createChatContext({
+        Config: { can_send_files: true }, attachedFiles: [],
+        document: { getElementById: id => id === 'message-text' ? { focus() {} } : null },
+        FileReader: class { readAsDataURL() { readers.push(this); } },
+        NotificationModal: { error: () => notices.push('error') }, console: { error() {} },
+    });
+    vm.runInContext(fs.readFileSync(fileHandlingPath, 'utf8'), context);
+    context.maybeCompressImage = async file => file;
+    context.appendImageAttachmentPreview = (file, url) => previews.push([file, url]);
+    const prepared = context.queueSelectedFiles([image]);
+    await new Promise(setImmediate);
+    assert.equal(vm.runInContext('compressionInProgress', context), 1);
+    assert.equal(context.attachedFiles.length, 0);
+    readers[0].result = 'data:image/png;base64,aW1hZ2U=';
+    readers[0].onload();
+    await prepared;
+    assert.deepEqual(previews, [[image, readers[0].result]]);
+    assert.deepEqual(Array.from(context.attachedFiles), [image]);
+    assert.equal(vm.runInContext('compressionInProgress', context), 0);
+    const rejected = context.queueSelectedFiles([image]);
+    await new Promise(setImmediate);
+    readers[1].error = new Error('Unreadable image');
+    readers[1].onerror();
+    await rejected;
+    assert.deepEqual(notices, ['error']);
+    assert.equal(context.attachedFiles.length, 1);
+    assert.equal(vm.runInContext('compressionInProgress', context), 0);
 });
 
 test('attachment previews render a per-item X remove button and ignore clicks while uploading', () => {

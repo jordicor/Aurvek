@@ -791,19 +791,6 @@
                                 </button>
                             </div>
                         </div>
-                        <!-- Reasoning popup (standalone, position: fixed in CSS) -->
-                        <div id="reasoning-control">
-                            <div id="reasoning-popup" class="thinking-tokens-popup" data-label="{{ t('chat_ui.reasoning.label') }}" style="display: none;">
-                                <h4>{{ t('chat_ui.reasoning.label') }}</h4>
-                                <p id="reasoning-description">{{ t('chat_ui.reasoning.provider_default') }}</p>
-                                <div id="reasoning-modes" class="thinking-tokens-presets"></div>
-                                <div id="reasoning-custom-value" class="thinking-tokens-value" hidden>
-                                    <label for="reasoning-budget-input">{{ t('chat_ui.reasoning.tokens') }}</label>
-                                    <input type="number" id="reasoning-budget-input" required>
-                                </div>
-                                <button id="reasoning-apply" class="btn btn-sm btn-primary" hidden>{{ t('chat_ui.action.apply') }}</button>
-                            </div>
-                        </div>
                     </div>
                     <!-- Hidden audio button for audio.js compatibility -->
                     <i class="fas fa-microphone" id="audio-button" style="display: none;"></i>
@@ -818,6 +805,19 @@
                 <input id="chat-files" type="file" class="hidden" accept="image/*,application/pdf,.txt,.md,.csv,.json,.xml,.html,.htm,.py,.js,.ts,.css,.sql,.yaml,.yml,.toml,.ini,.cfg,.conf,.log,.sh,.bash,.java,.c,.cpp,.h,.hpp,.go,.rs,.rb,.php,.r,.swift,.kt,.lua" multiple disabled>
                 <audio id="audioPlayer" style="display: none;"></audio>
             </form>
+            <!-- Reasoning settings validate independently of message submission. -->
+            <div id="reasoning-control">
+                <div id="reasoning-popup" class="thinking-tokens-popup" data-label="{{ t('chat_ui.reasoning.label') }}" style="display: none;">
+                    <h4>{{ t('chat_ui.reasoning.label') }}</h4>
+                    <p id="reasoning-description">{{ t('chat_ui.reasoning.provider_default') }}</p>
+                    <div id="reasoning-modes" class="thinking-tokens-presets"></div>
+                    <div id="reasoning-custom-value" class="thinking-tokens-value" hidden>
+                        <label for="reasoning-budget-input">{{ t('chat_ui.reasoning.tokens') }}</label>
+                        <input type="number" id="reasoning-budget-input" required>
+                    </div>
+                    <button type="button" id="reasoning-apply" class="btn btn-sm btn-primary" hidden>{{ t('chat_ui.action.apply') }}</button>
+                </div>
+            </div>
             <div id="audio-recording-controls" class="hidden">
                 <div id="time-counter">00:00</div>
                 <div class="audio-buttons">

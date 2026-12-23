@@ -547,7 +547,7 @@ document.addEventListener('DOMContentLoaded', function() {
         e.preventDefault();
         // Prevent sending while AI is streaming or another send validation is in flight
         const sendButton = document.getElementById('send-button');
-        if (sendButton.dataset.streaming === 'true' || window._aurvekSendValidationInFlight) return;
+        if (sendButton.disabled || sendButton.dataset.streaming === 'true' || window._aurvekSendValidationInFlight) return;
         const input = document.getElementById('message-text');
         const messageText = input.value;
         const convIdAtSubmit = typeof currentConversationId !== 'undefined' ? currentConversationId : null;
@@ -559,9 +559,13 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (typeof currentConversationId !== 'undefined' && currentConversationId !== convIdAtSubmit) {
                     return;
                 }
+                if (sendButton.disabled || sendButton.dataset.streaming === 'true') return;
                 // Session is valid, send message and clear form
                 try {
-                    if (sendMessage(messageText) && input.value === messageText) input.value = '';
+                    if (sendMessage(messageText) && input.value === messageText) {
+                        input.value = '';
+                        input.dispatchEvent(new Event('input', { bubbles: true }));
+                    }
                 } catch (error) {
                     console.error('Error sending message:', error);
                     // Don't clear form if there was an error
@@ -601,9 +605,9 @@ document.addEventListener('DOMContentLoaded', function() {
     });
 
     document.getElementById('message-text').addEventListener('keydown', function(e) {
-        if (e.key === 'Enter' && !e.shiftKey) {
+        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
             e.preventDefault();
-            document.getElementById('form-message').dispatchEvent(new Event('submit', {cancelable: true}));
+            document.getElementById('form-message').requestSubmit();
         }
     });
 

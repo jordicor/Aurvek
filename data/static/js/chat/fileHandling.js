@@ -1226,16 +1226,14 @@ async function stageSelectedFiles(files) {
         } else {
             // Image: compress before preview
             const processed = await maybeCompressImage(file);
+            const previewUrl = await new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = () => resolve(reader.result);
+                reader.onerror = () => reject(reader.error);
+                reader.readAsDataURL(processed);
+            });
             attachedFiles.push(processed);
-
-            const reader = new FileReader();
-            reader.onload = function (e) {
-                appendImageAttachmentPreview(processed, e.target.result, imagePreviews);
-            };
-            reader.onerror = function (e) {
-                console.error('Error reading file:', e);
-            };
-            reader.readAsDataURL(processed);
+            appendImageAttachmentPreview(processed, previewUrl, imagePreviews);
 
             if (processed !== file && processed.size < file.size) {
                 compressedCount++;
