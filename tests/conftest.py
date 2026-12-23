@@ -9,7 +9,8 @@ import asyncio
 import os
 import sqlite3
 import tempfile
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import aiosqlite
@@ -214,6 +215,15 @@ CREATE INDEX IF NOT EXISTS idx_watchdog_events_type_severity ON WATCHDOG_EVENTS(
 CREATE INDEX IF NOT EXISTS idx_watchdog_events_prompt ON WATCHDOG_EVENTS(prompt_id);
 CREATE INDEX IF NOT EXISTS idx_messages_conv_type_id ON MESSAGES(conversation_id, type, id);
 """
+
+
+@pytest.fixture
+def aurvek_db(tmp_path):
+    """Give each integration test its own database with the current application schema."""
+    path = tmp_path / "Aurvek.db"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.executescript((Path(__file__).parents[1] / "aurvek_schema.sql").read_text(encoding="utf-8"))
+    return path
 
 
 @pytest.fixture(scope="session")

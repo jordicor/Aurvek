@@ -706,4 +706,3 @@ async def test_application_write_only_tools_reject_parallel_while_read_only_tool
     assert hasattr(ApplicationHTTPToolService, "parallel_safe_tool_names")
     assert AssistantConfig(assistant_id="a", display_name="A", prompt_id=1, max_tool_rounds=3).max_tool_rounds == 3
     assert configuration(name="app_http_read").effect == "read"
-

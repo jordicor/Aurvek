@@ -1,6 +1,7 @@
 """Shared settings preserve choices and never dispatch an unconfigured model."""
 
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -96,6 +97,7 @@ async def test_speech_eagerness_persists_and_reaches_web_and_phone(context_db):
     from integrations.realtime.configuration import save_settings, validate_settings
     from integrations.telephony.live_session import NativeLivePhoneSession
     from integrations.telephony.snapshot import _resolve_phone_model_selection
+    from tests.test_telephony_session import context
 
     await context_db.execute("UPDATE LLM SET model='gpt-live-1.2' WHERE id=3")
     saved = await save_settings(context_db, 10, llm_id=3, backend_llm_id=1,
@@ -117,14 +119,16 @@ async def test_speech_eagerness_persists_and_reaches_web_and_phone(context_db):
     async def connection(**_kwargs):
         yield context_db
 
-    phone = object.__new__(NativeLivePhoneSession)
-    phone.repository = SimpleNamespace(connection_factory=connection)
-    phone.context = SimpleNamespace(conversation_id=1, owner_user_id=5, call_snapshot={
+    ctx = context()
+    ctx = replace(ctx, conversation_id=1, owner_user_id=5, call_snapshot={
+        **ctx.call_snapshot, "conversation_id": 1, "owner_user_id": 5, "prompt_id": 10, "llm_id": 1,
         "runtime_llm_id": 3, "runtime_model": "gpt-live-1.2", "runtime_kind": "openai_live",
         "backend_llm_id": 1, "phone_realtime_voice": "senda", "realtime_speech_eagerness": "low",
     })
-    phone.settings = SimpleNamespace(stt_locale=None)
-    phone._gemini = False
+    phone = NativeLivePhoneSession(
+        ctx, repository=SimpleNamespace(connection_factory=connection),
+        current_user_loader=AsyncMock(), hangup_call=AsyncMock(),
+    )
     phone_config = await phone._configuration()
     assert phone_config["model"] == "gpt-live-1.2" and phone_config["speech_eagerness"] == "low"
 

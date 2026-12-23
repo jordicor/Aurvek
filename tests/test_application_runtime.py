@@ -235,14 +235,13 @@ async def test_message_entrypoint_denies_before_spend_or_provider(monkeypatch, c
 
 
 @pytest.mark.asyncio
-async def test_process_save_message_reuses_native_admission_and_protects_direct_calls(tmp_path, monkeypatch):
+async def test_process_save_message_reuses_native_admission_and_protects_direct_calls(aurvek_db, monkeypatch):
     from ai_runtime import messages
     from integrations.applications import runtime as application_runtime
     from integrations.applications.service import ApplicationService
     from integrations.embed import identity
 
-    path = tmp_path / "native_admission.sqlite"
-    with sqlite3.connect(path) as connection:
+    with sqlite3.connect(aurvek_db) as connection:
         connection.executescript("""
         CREATE TABLE APPLICATION_CONVERSATIONS (
             conversation_id INTEGER PRIMARY KEY, app_id TEXT, subject TEXT,
@@ -250,17 +249,10 @@ async def test_process_save_message_reuses_native_admission_and_protects_direct_
         CREATE TABLE EMBED_INTERVIEWS (
             conversation_id INTEGER PRIMARY KEY, app_id TEXT, subject TEXT,
             user_id INTEGER, external_project_id TEXT, brief_json TEXT);
-        CREATE TABLE CONVERSATIONS (
-            id INTEGER PRIMARY KEY, locked INTEGER, llm_id INTEGER, user_id INTEGER,
-            chat_name TEXT, role_id INTEGER, active_extension_id INTEGER, is_incognito INTEGER);
-        CREATE TABLE LLM (
-            id INTEGER PRIMARY KEY, machine TEXT, model TEXT, input_token_cost REAL,
-            output_token_cost REAL, max_output_tokens INTEGER, capabilities_json TEXT, enabled INTEGER);
-        CREATE TABLE USER_DETAILS (user_id INTEGER PRIMARY KEY, current_prompt_id INTEGER);
-        CREATE TABLE PROMPTS (
-            id INTEGER PRIMARY KEY, enable_moderation INTEGER, is_paid INTEGER, gransabio_enabled INTEGER);
-        CREATE TABLE MESSAGES (id INTEGER PRIMARY KEY, conversation_id INTEGER);
         """)
+
+    async with aiosqlite.connect(aurvek_db) as connection:
+        await messages.ensure_conversation_privacy_schema(connection)
 
     executed_sql: list[str] = []
 
@@ -277,7 +269,7 @@ async def test_process_save_message_reuses_native_admission_and_protects_direct_
 
     @asynccontextmanager
     async def connect(readonly=False):
-        async with aiosqlite.connect(path) as connection:
+        async with aiosqlite.connect(aurvek_db) as connection:
             connection.row_factory = aiosqlite.Row
             yield CountingConnection(connection)
 
@@ -322,7 +314,7 @@ async def test_process_save_message_reuses_native_admission_and_protects_direct_
     assert admit_spy.await_count == 3
 
     # Broken schema stays visible rather than silently returning None.
-    with sqlite3.connect(path) as connection:
+    with sqlite3.connect(aurvek_db) as connection:
         connection.execute("ALTER TABLE APPLICATION_CONVERSATIONS RENAME COLUMN conversation_id TO broken_id")
     async with connect(readonly=True) as conn:
         with pytest.raises(sqlite3.OperationalError):

@@ -365,7 +365,19 @@ def test_legacy_websocket_is_not_exposed_on_embed_host(surface):
     assert error.value.code == 4403
 
 
-def test_unknown_host_cannot_reach_chat_or_socket_through_forwarded_host(surface):
+def _bind_route_database(monkeypatch, db_path):
+    import database
+
+    @asynccontextmanager
+    async def connection_factory(readonly=False):
+        async with aiosqlite.connect(db_path) as connection:
+            yield connection
+
+    monkeypatch.setattr(database, "get_db_connection", connection_factory)
+
+
+def test_unknown_host_cannot_reach_chat_or_socket_through_forwarded_host(surface, monkeypatch, aurvek_db):
+    _bind_route_database(monkeypatch, aurvek_db)
     client, _ = surface
     response = client.get("https://unregistered.example/api/conversations/101/messages", headers={
         **scoped_headers(), "X-Forwarded-Host": HOST,
@@ -378,7 +390,6 @@ def test_unknown_host_cannot_reach_chat_or_socket_through_forwarded_host(surface
 
 
 def test_private_attachment_resolves_resource_conversation_before_serving(surface, monkeypatch, tmp_path):
-    import database
     client, store = surface
     db_path = tmp_path / "attachments.db"
     with sqlite3.connect(db_path) as connection:
@@ -387,12 +398,7 @@ def test_private_attachment_resolves_resource_conversation_before_serving(surfac
             ("file-a", 1, 101), ("file-b", 1, 102), ("file-c", 2, 101),
         ])
 
-    @asynccontextmanager
-    async def connection_factory(readonly=False):
-        async with aiosqlite.connect(db_path) as connection:
-            yield connection
-
-    monkeypatch.setattr(database, "get_db_connection", connection_factory)
+    _bind_route_database(monkeypatch, db_path)
     assert client.get(f"/api/attachments/file-b/content?embed_frame={FRAME_A}").status_code == 404
     assert client.get(f"/api/attachments/file-c/content?embed_frame={FRAME_A}").status_code == 404
     assert client.get(f"/api/attachments/missing/content?embed_frame={FRAME_A}").status_code == 404

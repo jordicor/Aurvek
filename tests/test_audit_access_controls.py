@@ -851,43 +851,19 @@ async def test_prompt_editor_loads_deprecated_current_voice_for_repair(
 
 @pytest.mark.asyncio
 async def test_real_prompt_creation_uses_exact_voice_and_rejects_ambiguous_legacy(
-    tmp_path,
+    aurvek_db,
     monkeypatch,
 ):
-    db_path = tmp_path / "create-prompt.db"
+    db_path = aurvek_db
     async with aiosqlite.connect(db_path) as conn:
         await conn.executescript(
             """
-            CREATE TABLE SERVICES(id INTEGER PRIMARY KEY,name TEXT);
-            CREATE TABLE VOICES(
-                id INTEGER PRIMARY KEY,voice_code TEXT,is_default INTEGER DEFAULT 0,
-                tts_service INTEGER,deprecated INTEGER DEFAULT 0
-            );
-            CREATE TABLE PROMPTS(
-                id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT,prompt TEXT,
-                description TEXT,voice_id INTEGER,created_by_user_id INTEGER,
-                created_at TEXT,public INTEGER,is_paid INTEGER,
-                markup_per_mtokens REAL,forced_llm_id INTEGER,
-                forced_reasoning_json TEXT,realtime_llm_id INTEGER,
-                realtime_reasoning_json TEXT,realtime_voice TEXT,realtime_backend_llm_id INTEGER,
-                hide_llm_name INTEGER,disable_web_search INTEGER,
-                force_web_search INTEGER,enable_moderation INTEGER,
-                watchdog_config TEXT,allowed_llms TEXT,extensions_enabled INTEGER,
-                extensions_auto_advance INTEGER,extensions_free_selection INTEGER,
-                gransabio_enabled INTEGER,gransabio_config TEXT
-            );
-            CREATE TABLE PROMPT_PERMISSIONS(
-                prompt_id INTEGER,user_id INTEGER,permission_level TEXT
-            );
-            CREATE TABLE PROMPT_CATEGORIES(
-                prompt_id INTEGER,category_id INTEGER
-            );
-            INSERT INTO SERVICES VALUES(10,'TTS-FUTURE');
-            INSERT INTO VOICES VALUES(5,'voice-code',1,10,0);
-            INSERT INTO VOICES VALUES(6,'voice-code',0,10,0);
+            INSERT INTO USERS(id, username) VALUES (2, 'creator');
+            INSERT INTO SERVICES(id, name, unit, type) VALUES (50, 'TTS-FUTURE', 'character', 'TTS');
+            INSERT INTO VOICES(id, name, voice_code, is_default, tts_service) VALUES
+                (5, 'Default', 'voice-code', 1, 50), (6, 'Alternate', 'voice-code', 0, 50);
             """
         )
-        await conn.commit()
 
     @asynccontextmanager
     async def real_connection(readonly=False):

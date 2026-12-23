@@ -2,7 +2,6 @@
 
 import sqlite3
 from contextlib import asynccontextmanager, closing
-from pathlib import Path
 
 import aiosqlite
 import pytest
@@ -34,13 +33,11 @@ def bind_usage_reservations(monkeypatch, db_path):
 
 
 @pytest.fixture
-def billing_db(monkeypatch, tmp_path):
+def billing_db(monkeypatch, aurvek_db):
     """Use the current schema and a funded account for live usage tests."""
-    db_path = tmp_path / "billing.db"
-    with closing(sqlite3.connect(db_path)) as conn, conn:
-        conn.executescript((Path(__file__).parents[1] / "aurvek_schema.sql").read_text(encoding="utf-8"))
+    with closing(sqlite3.connect(aurvek_db)) as conn, conn:
         conn.execute("INSERT INTO USERS (id, username) VALUES (1, 'alice')")
         conn.execute("INSERT INTO USER_DETAILS (user_id, balance) VALUES (1, 1.0)")
         fund_existing_wallets(conn)
-    bind_usage_reservations(monkeypatch, db_path)
-    return db_path
+    bind_usage_reservations(monkeypatch, aurvek_db)
+    return aurvek_db
